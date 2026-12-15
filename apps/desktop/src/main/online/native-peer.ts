@@ -19,7 +19,9 @@ const signalSchema = z.discriminatedUnion("kind", [
 ]);
 export type PeerSignal = z.infer<typeof signalSchema>;
 
-class NativeChannelStream extends EventTarget implements ByteStream {
+const DRAIN_THRESHOLD = 256 * 1024;
+
+export class NativeChannelStream extends EventTarget implements ByteStream {
   maxReadBufferLength = 2 * 1024 * 1024;
   maxWriteBufferLength = 1024 * 1024;
   private queue: Buffer[] = [];
@@ -27,11 +29,20 @@ class NativeChannelStream extends EventTarget implements ByteStream {
   private closed = false;
   private wake?: () => void;
   private nextSend = 0;
+  private drainWaiters = new Set<() => void>();
+  private readonly lowBufferEvents: boolean;
   constructor(
     private readonly channel: DataChannel,
     private readonly resource = false,
   ) {
     super();
+    this.lowBufferEvents =
+      typeof channel.setBufferedAmountLowThreshold === "function" &&
+      typeof channel.onBufferedAmountLow === "function";
+    if (this.lowBufferEvents) {
+      channel.setBufferedAmountLowThreshold(DRAIN_THRESHOLD - 1);
+      channel.onBufferedAmountLow(() => this.wakeDrain());
+    }
     channel.onMessage((message) => {
       if (this.closed) return;
       if (typeof message === "string") return this.abort(Error("数据通道需要二进制消息"));
@@ -47,6 +58,30 @@ class NativeChannelStream extends EventTarget implements ByteStream {
     channel.onClosed(() => this.abort(Error("数据通道关闭")));
     channel.onError((message) => this.abort(Error(message)));
   }
+  private wakeDrain() {
+    for (const wake of [...this.drainWaiters]) wake();
+  }
+  private waitDrain(signal: AbortSignal, delayMs?: number) {
+    return new Promise<void>((resolve) => {
+      let done = false;
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      const finish = () => {
+        if (done) return;
+        done = true;
+        if (timer !== undefined) clearTimeout(timer);
+        this.drainWaiters.delete(finish);
+        signal.removeEventListener("abort", finish);
+        resolve();
+      };
+      this.drainWaiters.add(finish);
+      signal.addEventListener("abort", finish, { once: true });
+      if (signal.aborted || this.closed) {
+        finish();
+        return;
+      }
+      if (delayMs !== undefined) timer = setTimeout(finish, Math.max(1, Math.ceil(delayMs)));
+    });
+  }
   send(data: Uint8Array) {
     if (this.closed || !this.channel.isOpen()) throw Error("数据通道不可用");
     if (this.channel.bufferedAmount() + data.length > this.maxWriteBufferLength)
@@ -56,16 +91,22 @@ class NativeChannelStream extends EventTarget implements ByteStream {
     if (this.resource)
       this.nextSend =
         Math.max(performance.now(), this.nextSend) + (data.length / (2 * 1024 * 1024)) * 1000;
-    return !this.resource && this.channel.bufferedAmount() < 256 * 1024;
+    return !this.resource && this.channel.bufferedAmount() < DRAIN_THRESHOLD;
   }
   async onDrain({ signal }: { signal: AbortSignal }) {
-    while (
-      this.channel.bufferedAmount() >= 256 * 1024 ||
-      (this.resource && performance.now() < this.nextSend)
-    ) {
+    while (true) {
       signal.throwIfAborted();
       if (this.closed) throw Error("等待发送时数据通道关闭");
-      await Bun.sleep(5);
+      if (this.channel.bufferedAmount() >= DRAIN_THRESHOLD) {
+        await this.waitDrain(signal, this.lowBufferEvents ? undefined : 5);
+        continue;
+      }
+      const remaining = this.resource ? this.nextSend - performance.now() : 0;
+      if (remaining > 0) {
+        await this.waitDrain(signal, remaining);
+        continue;
+      }
+      return;
     }
   }
   async *[Symbol.asyncIterator]() {
@@ -88,6 +129,7 @@ class NativeChannelStream extends EventTarget implements ByteStream {
     this.queue = [];
     this.buffered = 0;
     this.wake?.();
+    this.wakeDrain();
     this.channel.close();
     this.dispatchEvent(new Event("close"));
   }
@@ -118,10 +160,13 @@ export class NativePeer extends EventTarget {
   private resolve!: (port: StreamPort) => void;
   private reject!: (error: Error) => void;
   private timer?: ReturnType<typeof setTimeout>;
+  private disconnectTimer?: ReturnType<typeof setTimeout>;
   constructor(options: {
     initiator: boolean;
     iceServers: string[];
     onSignal: (signal: PeerSignal) => void;
+    disconnectGraceMs?: number;
+    createPeer?: (iceServers: string[]) => PeerConnection;
   }) {
     super();
     this.resourcesReady = new Promise((resolve, reject) => {
@@ -135,7 +180,10 @@ export class NativePeer extends EventTarget {
     });
     // 调用方可能在交换信令后才等待 ready。
     void this.ready.catch(() => undefined);
-    this.peer = new PeerConnection("tarp-rpc", { iceServers: options.iceServers });
+    this.peer =
+      options.createPeer?.(options.iceServers) ??
+      new PeerConnection("tarp-rpc", { iceServers: options.iceServers });
+    const disconnectGraceMs = Math.max(0, options.disconnectGraceMs ?? 10_000);
     this.timer = setTimeout(
       () =>
         this.close(
@@ -169,7 +217,23 @@ export class NativePeer extends EventTarget {
     });
     this.peer.onStateChange((state) => {
       this.state = state;
-      if (["failed", "closed", "disconnected"].includes(state))
+      if (state === "connected") {
+        if (this.disconnectTimer !== undefined) {
+          clearTimeout(this.disconnectTimer);
+          this.disconnectTimer = undefined;
+        }
+        return;
+      }
+      if (state === "disconnected") {
+        if (this.closed || this.disconnectTimer !== undefined) return;
+        this.disconnectTimer = setTimeout(() => {
+          this.disconnectTimer = undefined;
+          if (!this.closed && this.state !== "connected")
+            this.close(Error(`对端连接已断开；${this.diagnostics()}`));
+        }, disconnectGraceMs);
+        return;
+      }
+      if (state === "failed" || state === "closed")
         this.close(Error(`对端连接已断开；${this.diagnostics()}`));
     });
     this.peer.onDataChannel((channel) => this.attach(channel));
@@ -191,9 +255,17 @@ export class NativePeer extends EventTarget {
     const port = new StreamPort(new NativeChannelStream(channel, resource));
     if (resource) this.resourcePort = port;
     else this.port = port;
-    port.addEventListener("close", () => this.close(), { once: true });
+    if (resource) {
+      port.addEventListener("close", () => this.rejectResources(Error("资源通道已关闭")), {
+        once: true,
+      });
+    } else {
+      port.addEventListener("close", () => this.close(), { once: true });
+    }
+    let didOpen = false;
     const opened = () => {
-      if (this.closed) return;
+      if (didOpen || this.closed) return;
+      didOpen = true;
       if (++this.opened === 2) {
         clearTimeout(this.timer);
         this.timer = undefined;
@@ -259,6 +331,8 @@ export class NativePeer extends EventTarget {
     this.closed = true;
     if (this.timer !== undefined) clearTimeout(this.timer);
     this.timer = undefined;
+    if (this.disconnectTimer !== undefined) clearTimeout(this.disconnectTimer);
+    this.disconnectTimer = undefined;
     this.candidates = [];
     this.reject(error);
     this.rejectResources(error);

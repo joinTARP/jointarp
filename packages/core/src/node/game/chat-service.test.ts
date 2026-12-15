@@ -1760,6 +1760,18 @@ describe("房间聊天业务", () => {
     try {
       assert.deepEqual((await first.chat.history({ roomId: f.room.id, limit: 50 })).messages, []);
       assert.equal((await first.steering.get({ roomId: f.room.id })).isHost, false);
+      await assert.rejects(first.launch.open({ roomId: f.room.id }), {
+        code: "FORBIDDEN",
+        message: /只有房主/,
+      });
+      await assert.rejects(
+        first.launch.chooseStart({
+          roomId: f.room.id,
+          messageId: randomUUID(),
+          startId: "default",
+        }),
+        { code: "FORBIDDEN", message: /只有房主/ },
+      );
       await assert.rejects(
         first.steering.setEnabled({ roomId: f.room.id, enabled: true }),
         /只有房主/,

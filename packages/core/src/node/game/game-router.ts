@@ -32,11 +32,13 @@ export const gameRouter = game.router({
       await context.chat.confirmReady(input.roomId, context.player, input.messageId);
     }),
     chooseStart: game.launch.chooseStart.handler(async ({ context, input }) => {
+      assertHost(context.isHost === true);
       await context.chat.chooseStart(input.roomId, context.player, input.messageId, input.startId);
     }),
-    open: game.launch.open.handler(({ context, input }) =>
-      context.chat.openLaunch(input.roomId, context.player),
-    ),
+    open: game.launch.open.handler(({ context, input }) => {
+      assertHost(context.isHost === true);
+      return context.chat.openLaunch(input.roomId, context.player);
+    }),
   },
   dice: {
     roll: game.dice.roll.handler(({ context, input }) =>

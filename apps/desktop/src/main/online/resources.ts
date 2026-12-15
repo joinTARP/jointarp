@@ -3,6 +3,12 @@ import { randomUUID } from "node:crypto";
 import { os, ORPCError, type RouterClient } from "@orpc/server";
 import { z } from "zod";
 
+const MAX_OPEN_HANDLES = 4;
+const MAX_INFLIGHT_READS = 8;
+const CLIENT_PREFETCH_WINDOW = 4;
+const CHUNK_SIZE = 256 * 1024;
+const HANDLE_IDLE_TIMEOUT_MS = 30_000;
+
 const resourceInput = z.object({
   path: z.string().min(1).max(4096),
   method: z.enum(["GET", "HEAD"]),
@@ -38,13 +44,13 @@ export function resourceRouter(
     open: procedure.input(resourceInput).handler(async ({ input }) => {
       const token = authorize();
       if (stopped) throw new ORPCError("PRECONDITION_FAILED");
-      if (handles.size + opening >= 4) throw new ORPCError("TOO_MANY_REQUESTS");
       if (
         !/^\/(module|media)\//.test(input.path) ||
         input.path.includes("\\") ||
         input.path.includes("#")
       )
         throw new ORPCError("FORBIDDEN");
+      if (handles.size + opening >= MAX_OPEN_HANDLES) throw new ORPCError("TOO_MANY_REQUESTS");
       opening++;
       try {
         const response = await request(
@@ -66,7 +72,7 @@ export function resourceRouter(
           const handle: Handle = {
             reader: response.body.getReader(),
             pending: new Uint8Array(),
-            timer: setTimeout(() => close(id), 30_000),
+            timer: setTimeout(() => close(id), HANDLE_IDLE_TIMEOUT_MS),
             reads: 0,
             tail: Promise.resolve(),
             done: false,
@@ -85,7 +91,7 @@ export function resourceRouter(
     read: procedure.input(handleInput).handler(async ({ input }) => {
       authorize();
       const handle = handles.get(input.id);
-      if (!handle || handle.reads >= 4)
+      if (!handle || handle.reads >= MAX_INFLIGHT_READS)
         throw new ORPCError("PRECONDITION_FAILED", { message: "资源读取已失效" });
       handle.reads++;
       const previous = handle.tail;
@@ -93,17 +99,17 @@ export function resourceRouter(
       handle.tail = new Promise<void>((resolve) => {
         release = resolve;
       });
-      await previous;
-      clearTimeout(handle.timer);
-      handle.timer = setTimeout(() => close(input.id), 30_000);
       try {
+        await previous;
         authorize();
         if (stopped || handles.get(input.id) !== handle) throw new ORPCError("PRECONDITION_FAILED");
+        clearTimeout(handle.timer);
+        handle.timer = setTimeout(() => close(input.id), HANDLE_IDLE_TIMEOUT_MS);
         if (handle.done) return { data: new Blob(), done: true };
         const chunks: Uint8Array[] = [];
         let size = 0;
         let done = false;
-        while (size < 256 * 1024) {
+        while (size < CHUNK_SIZE) {
           if (!handle.pending.length) {
             const next = await handle.reader.read();
             if (next.done) {
@@ -113,12 +119,12 @@ export function resourceRouter(
             }
             handle.pending = next.value;
           }
-          const count = Math.min(handle.pending.length, 256 * 1024 - size);
+          const count = Math.min(handle.pending.length, CHUNK_SIZE - size);
           chunks.push(handle.pending.subarray(0, count));
           handle.pending = handle.pending.subarray(count);
           size += count;
         }
-        return { data: new Blob([new Uint8Array(Buffer.concat(chunks))]), done };
+        return { data: new Blob(chunks as BlobPart[]), done };
       } catch (error) {
         close(input.id);
         throw error;
@@ -162,7 +168,7 @@ export async function fetchResource(
   type Chunk = Awaited<ReturnType<ResourceClient["read"]>>;
   const pending: Promise<{ chunk: Chunk } | { error: unknown }>[] = [];
   const fill = () => {
-    while (!ended && !eof && pending.length < 4) {
+    while (!ended && !eof && pending.length < CLIENT_PREFETCH_WINDOW) {
       pending.push(
         client.read({ id }, { signal }).then(
           (chunk) => {
@@ -204,9 +210,11 @@ export async function fetchResource(
           const chunk = result.chunk;
           if (ended) return;
           if (!chunk.done) fill();
-          const bytes = new Uint8Array(await chunk.data.arrayBuffer());
-          if (ended) return;
-          if (bytes.length) controller.enqueue(bytes);
+          if (chunk.data.size > 0) {
+            const bytes = await chunk.data.bytes();
+            if (ended) return;
+            if (bytes.length) controller.enqueue(bytes);
+          }
           if (chunk.done) {
             close();
             controller.close();

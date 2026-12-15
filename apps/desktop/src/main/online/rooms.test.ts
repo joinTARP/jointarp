@@ -312,7 +312,7 @@ test("房主回收只建立加密通道而不认证的玩家，轮询不能延�
       roomId,
       context: { player: { id: randomUUID(), nickname: "房主" } },
       members,
-      nativeOwners: new Map(),
+      peerOwners: new Map(),
       request: async () => new Response(null, { status: 403 }),
       admit: async (_player: unknown, proof: string) => {
         let member = members.get("token");
@@ -383,3 +383,143 @@ test("旧服务欢迎消息或 ICE 请求失败时给出具体错误，不冒充
     }
   }
 });
+
+test("P2P 并发超过 4 张图全部 200 成功、三种断线原因准确传递、host 取消与互斥对称", async () => {
+  const fixture = await createTestModule();
+  const firstRequested = Promise.withResolvers<void>();
+  const firstRelease = Promise.withResolvers<void>();
+  let createCalls = 0;
+  const coordinator = coordinatorFixture({
+    beforeCreate: async () => {
+      createCalls++;
+      if (createCalls === 1) {
+        firstRequested.resolve();
+        await firstRelease.promise;
+      }
+    },
+  });
+  const options = { coordinatorUrl: coordinator.base, iceServers: [] };
+  const metadata = await Bun.file(join(fixture.modulePath, "module.json")).json();
+  delete metadata.gameStarts;
+  delete metadata.preludeFlow;
+  await writeTestFile(join(fixture.modulePath, "module.json"), JSON.stringify(metadata));
+  const images = Array.from({ length: 8 }, (_, index) => Buffer.alloc(32 * 1024, (index + 1) * 17));
+  for (let i = 0; i < images.length; i++) {
+    await writeTestFile(join(fixture.modulePath, `img-${i}.png`), images[i]!);
+  }
+  const room = await createSession(fixture.sessions, fixture.modulePath, "P2P 稳定性验证");
+  const chat = new ChatService(fixture.sessions, { run: async () => {} }, async () => {
+    throw Error("禁止访问模型网络");
+  });
+  const hostPlayer = { id: randomUUID(), nickname: "房主" };
+  const guestPlayer = { id: randomUUID(), nickname: "玩家" };
+  const hostContext = {
+    sessionsRoot: fixture.sessions,
+    player: hostPlayer,
+    isHost: true,
+    chat,
+  } as DesktopRpcContext;
+  const host = new LanService(fixture.root, async () => hostContext, router, options);
+  const guestDir = join(fixture.root, "guest");
+  const guestContext = {
+    ...hostContext,
+    sessionsRoot: join(guestDir, "sessions"),
+    player: guestPlayer,
+  };
+  await mkdir(guestContext.sessionsRoot, { recursive: true });
+  const guest = new LanService(guestDir, async () => guestContext, router, options);
+  const waitUntil = async (predicate: () => boolean, timeoutMs = 2000) => {
+    const deadline = Date.now() + timeoutMs;
+    while (!predicate()) {
+      if (Date.now() > deadline) throw Error("等待条件超时");
+      await Bun.sleep(10);
+    }
+  };
+  try {
+    // 1. 内网与互联网互斥对称
+    await host.host(room.id);
+    await assert.rejects(host.online.host(room.id), /请先停止内网联机，再开放互联网房间/);
+    host.stop(room.id);
+
+    // 2. host() 在 Coordinator.create 期间被 stop() 取消不残留僵尸 Hosted
+    const cancelledHost = host.online.host(room.id);
+    await firstRequested.promise;
+    // cancelJoin() 不得误取消正在进行的 host()
+    host.online.cancelJoin();
+    assert.equal(host.online.progress(room.id)?.stage, "service");
+    host.online.stop(room.id);
+    firstRelease.resolve();
+    await assert.rejects(cancelledHost, /开放房间已取消/);
+    // 无僵尸 Hosted：可直接开放内网或互联网房间
+    await host.host(room.id);
+    host.stop(room.id);
+
+    // 3. cancelJoin() 与进行中的 host() 并发时，host() 正常成功，且反向互斥正确
+    const opening = host.online.host(room.id);
+    host.online.cancelJoin();
+    await opening;
+    await assert.rejects(host.host(room.id), /请先停止互联网联机，再开放内网房间/);
+
+    // 4. 访客审批入房后并发请求 8 张未缓存图片，全部 200 且内容一致
+    assert.equal((await guest.online.join(coordinator.code)).status, "pending");
+    await host.decide(room.id, host.status(room.id).pending[0]!.id, true);
+    assert.equal((await guest.online.join(coordinator.code)).status, "approved");
+
+    const results = await Promise.all(
+      images.map(async (_, index) => {
+        const response = await guest.media(
+          `tarp://document/${encodeURIComponent(`room:${room.id}`)}?path=&image=img-${index}.png`,
+          "GET",
+        );
+        assert(response);
+        const bytes = Buffer.from(await response.arrayBuffer());
+        return { status: response.status, bytes };
+      }),
+    );
+    for (let i = 0; i < results.length; i++) {
+      assert.equal(results[i]!.status, 200);
+      assert(results[i]!.bytes.equals(images[i]!));
+    }
+
+    // 5. 断线原因一：被房主踢出 -> kicked
+    await host.removeMember(room.id, guestPlayer.id);
+    await waitUntil(() => guest.status(room.id).connection === "disconnected");
+    assert.equal(guest.status(room.id).disconnectReason, "kicked");
+
+    // 6. 重新入房，断线原因二：网络断开 -> network
+    assert.equal((await guest.online.join(coordinator.code)).status, "pending");
+    await host.decide(room.id, host.status(room.id).pending[0]!.id, true);
+    assert.equal((await guest.online.join(coordinator.code)).status, "approved");
+    const activeGuest = (
+      guest.online as unknown as { guest: { peer: import("./native-peer").NativePeer } }
+    ).guest;
+    activeGuest.peer.close();
+    await waitUntil(() => guest.status(room.id).connection === "disconnected");
+    assert.equal(guest.status(room.id).disconnectReason, "network");
+
+    // 7. 重新入房，验证 Coordinator 掉线触发 subscribe 通知，且房主关闭 -> host_closed
+    assert.equal((await guest.online.join(coordinator.code)).status, "approved");
+    let notified = 0;
+    const unsubscribe = host.subscribe(room.id, () => {
+      notified++;
+    });
+    try {
+      coordinator.disconnect();
+      await waitUntil(() => host.status(room.id).online?.connected === false);
+      assert(notified > 0);
+    } finally {
+      unsubscribe();
+    }
+
+    host.stop(room.id);
+    await waitUntil(() => guest.status(room.id).connection === "disconnected");
+    assert.equal(guest.status(room.id).disconnectReason, "host_closed");
+  } finally {
+    firstRelease.resolve();
+    guest.close();
+    host.close();
+    await coordinator.close();
+    await chat.close();
+    await fixture.cleanup();
+  }
+}, 20_000);

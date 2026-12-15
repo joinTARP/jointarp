@@ -7,9 +7,12 @@ import {
   sign,
   verify,
 } from "node:crypto";
-import { join } from "node:path";
+import { mkdir, readFile } from "node:fs/promises";
+import { dirname, join } from "node:path";
 
-import { structuredFile } from "@jointarp/core/node/storage/structured-file";
+import { isMissingFile, withFileMutation } from "@jointarp/core/node/storage/file-queue";
+import { StructuredFileError } from "@jointarp/core/node/storage/structured-file";
+import { writeFileAtomic } from "@jointarp/core/node/storage/write-file-atomic";
 import { playerSchema, type Player } from "@jointarp/core/shared/game";
 import { z } from "zod";
 
@@ -59,23 +62,53 @@ export function verifyProof(input: IdentityProof, challenge: IdentityChallenge, 
     throw Error("玩家身份签名无效");
   }
 }
+const identitySchema = z.object({ privateKey: z.string().max(4096) });
+
+function parseIdentity(source: string, path: string) {
+  let raw: unknown;
+  try {
+    raw = JSON.parse(source) as unknown;
+  } catch {
+    throw new StructuredFileError(path, "JSON 格式无效。");
+  }
+  const parsed = identitySchema.safeParse(raw);
+  if (!parsed.success) {
+    const fields = [
+      ...new Set(parsed.error.issues.map((issue) => issue.path.join(".") || "根节点")),
+    ];
+    throw new StructuredFileError(
+      path,
+      `字段校验失败${fields.length ? `：${fields.join("、")}` : ""}。`,
+    );
+  }
+  return parsed.data;
+}
+
 export function roomIdentity(directory: string) {
-  const store = structuredFile(join(directory, "room-identity.json"), {
-    validate: z.object({ privateKey: z.string().max(4096) }).parse,
-    missing: () => ({
-      privateKey: generateKeyPairSync("ed25519")
-        .privateKey.export({ format: "pem", type: "pkcs8" })
-        .toString(),
-    }),
-    fileMode: 0o600,
-  });
+  const path = join(directory, "room-identity.json");
+  const loadOrCreate = () =>
+    withFileMutation(path, async () => {
+      try {
+        return parseIdentity(await readFile(path, "utf8"), path);
+      } catch (error) {
+        if (!isMissingFile(error)) throw error;
+      }
+      const identity = identitySchema.parse({
+        privateKey: generateKeyPairSync("ed25519")
+          .privateKey.export({ format: "pem", type: "pkcs8" })
+          .toString(),
+      });
+      await mkdir(dirname(path), { recursive: true });
+      await writeFileAtomic(path, `${JSON.stringify(identity, null, 2)}\n`, { mode: 0o600 });
+      return identity;
+    });
   return {
     async prove(
       player: Player,
       challenge: IdentityChallenge,
       binding: string,
     ): Promise<IdentityProof> {
-      const identity = await store.update((value) => value);
+      const identity = await loadOrCreate();
       const key = createPrivateKey(identity.privateKey);
       if (key.asymmetricKeyType !== "ed25519") throw Error("本机联机身份密钥无效");
       return {

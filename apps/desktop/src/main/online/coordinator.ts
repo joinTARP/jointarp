@@ -35,14 +35,64 @@ export function coordinatorUrl(value: string) {
   return url.origin;
 }
 
+export interface CoordinatorTimingOptions {
+  heartbeatMs?: number;
+  pingIntervalMs?: number;
+  pongTimeoutMs?: number;
+  reconnectWindowMs?: number;
+  reconnectBackoffMs?: number[];
+  connectTimeoutMs?: number;
+}
+
+const DEFAULT_TIMING = {
+  heartbeatMs: 60_000,
+  pingIntervalMs: 25_000,
+  pongTimeoutMs: 10_000,
+  reconnectWindowMs: 60_000,
+  reconnectBackoffMs: [1_000, 2_000, 4_000, 8_000, 15_000],
+  connectTimeoutMs: 10_000,
+};
+
+const RECONNECTING_ERROR = "协调连接已断开，正在尝试重连；现有直连仍可继续";
+const DISCONNECTED_ERROR = "协调连接已断开，现有直连仍可继续；新玩家需要重新开放房间";
+
+class CoordinatorError extends Error {
+  readonly terminal: boolean;
+  constructor(message: string, options?: { terminal?: boolean }) {
+    super(message);
+    this.name = "CoordinatorError";
+    this.terminal = options?.terminal ?? false;
+  }
+}
+
+function rejectStatus(event: Event): number | undefined {
+  const message =
+    "message" in event && typeof event.message === "string"
+      ? event.message
+      : "error" in event && event.error instanceof Error
+        ? event.error.message
+        : "";
+  const match = message.match(/(?:status code|server response)[:\s]+(\d{3})/i);
+  return match ? Number(match[1]) : undefined;
+}
+
 /** 仅实现公开协调协议；游戏数据不会通过该连接发送。 */
 export class Coordinator {
   readonly peers = new Map<string, NativePeer>();
   private socket?: WebSocket;
   private heartbeat?: ReturnType<typeof setInterval>;
+  private pingTimer?: ReturnType<typeof setInterval>;
+  private pongTimer?: ReturnType<typeof setTimeout>;
+  private reconnectTimer?: ReturnType<typeof setTimeout>;
+  private reconnectDeadline?: number;
+  private reconnectAttempt = 0;
+  private lastPongAt = 0;
+  private connectedOnce = false;
+  private terminalDisconnect = false;
   private stopped = false;
   private ice: string[] = [];
   private tail: Promise<void> = Promise.resolve();
+  private readonly timing: Required<CoordinatorTimingOptions>;
   online = false;
   error?: string;
   private constructor(
@@ -53,7 +103,10 @@ export class Coordinator {
     private readonly onPeer: (peer: NativePeer) => void,
     private readonly iceOverride?: string[],
     private readonly onProgress?: (stage: OnlineStage) => void,
-  ) {}
+    timing?: CoordinatorTimingOptions,
+  ) {
+    this.timing = { ...DEFAULT_TIMING, ...timing };
+  }
   private async http(path: string, method: string, body?: unknown) {
     const response = await fetch(`${this.base}${path}`, {
       method,
@@ -62,7 +115,7 @@ export class Coordinator {
       body: body === undefined ? undefined : JSON.stringify(body),
       signal: AbortSignal.timeout(8000),
     });
-    if (!response.ok) throw Error(`协调服务请求失败（${response.status}）`);
+    if (!response.ok) throw new CoordinatorError(`协调服务请求失败（${response.status}）`);
     return response.json();
   }
   static async create(
@@ -70,6 +123,7 @@ export class Coordinator {
     onPeer: (peer: NativePeer) => void,
     ice?: string[],
     onProgress?: (stage: OnlineStage) => void,
+    timing?: CoordinatorTimingOptions,
   ) {
     base = coordinatorUrl(base);
     const response = await fetch(`${base}/v1/rooms`, {
@@ -89,6 +143,7 @@ export class Coordinator {
       onPeer,
       ice,
       onProgress,
+      timing,
     );
     try {
       await room.connect();
@@ -104,6 +159,7 @@ export class Coordinator {
     onPeer: (peer: NativePeer) => void,
     ice?: string[],
     onProgress?: (stage: OnlineStage) => void,
+    timing?: CoordinatorTimingOptions,
   ) {
     base = coordinatorUrl(base);
     if (!/^\d{6}$/.test(code)) throw Error("请输入六位房间码");
@@ -122,6 +178,7 @@ export class Coordinator {
       onPeer,
       ice,
       onProgress,
+      timing,
     );
     try {
       await room.connect();
@@ -131,27 +188,90 @@ export class Coordinator {
       throw error;
     }
   }
-  private async loadIce() {
-    this.onProgress?.("ice");
+  private async loadIce(reportProgress = true) {
+    if (reportProgress) this.onProgress?.("ice");
     if (this.iceOverride !== undefined) {
       this.ice = this.iceOverride;
       return;
     }
-    const result = iceSchema.parse(await this.http(`/v1/rooms/${this.code}/ice`, "POST"));
+    const result = iceSchema.safeParse(await this.http(`/v1/rooms/${this.code}/ice`, "POST"));
+    if (!result.success) throw new CoordinatorError("协调服务返回了无效的 ICE 配置");
     // 本阶段只使用 STUN，服务器 TURN 留待后续收费中继接入。
-    this.ice = result.iceServers
+    this.ice = result.data.iceServers
       .flatMap((entry) => (typeof entry.urls === "string" ? [entry.urls] : entry.urls))
       .filter((url) => /^stun:[^\s]+$/.test(url));
     if (!this.ice.length)
       this.ice = ["stun:stun.miwifi.com:3478", "stun:stun.chat.bilibili.com:3478"];
   }
-  private connect() {
-    this.onProgress?.("coordinator");
+  private clearSocketTimers() {
+    if (this.heartbeat !== undefined) clearInterval(this.heartbeat);
+    this.heartbeat = undefined;
+    if (this.pingTimer !== undefined) clearInterval(this.pingTimer);
+    this.pingTimer = undefined;
+    if (this.pongTimer !== undefined) clearTimeout(this.pongTimer);
+    this.pongTimer = undefined;
+  }
+  private startLiveness(socket: WebSocket) {
+    this.clearSocketTimers();
+    this.lastPongAt = Date.now();
+    if (this.host) {
+      this.heartbeat = setInterval(() => {
+        if (!this.stopped && this.socket === socket && socket.readyState === WebSocket.OPEN)
+          socket.send(JSON.stringify({ type: "heartbeat" }));
+      }, this.timing.heartbeatMs);
+    }
+    this.pingTimer = setInterval(() => {
+      if (this.stopped || this.socket !== socket || socket.readyState !== WebSocket.OPEN) return;
+      const sentAt = Date.now();
+      socket.send("ping");
+      if (this.pongTimer === undefined) {
+        this.pongTimer = setTimeout(() => {
+          this.pongTimer = undefined;
+          if (this.stopped || this.socket !== socket) return;
+          if (this.lastPongAt < sentAt) socket.close();
+        }, this.timing.pongTimeoutMs);
+      }
+    }, this.timing.pingIntervalMs);
+  }
+  private scheduleReconnect() {
+    if (this.stopped || !this.host || !this.connectedOnce || this.terminalDisconnect) return false;
+    if (this.reconnectTimer !== undefined) return true;
+    const now = Date.now();
+    this.reconnectDeadline ??= now + this.timing.reconnectWindowMs;
+    const remaining = this.reconnectDeadline - now;
+    const backoffs = this.timing.reconnectBackoffMs;
+    const delay = backoffs[Math.min(this.reconnectAttempt, backoffs.length - 1)] ?? 15_000;
+    if (remaining <= 0 || delay > remaining) {
+      this.reconnectDeadline = undefined;
+      this.reconnectAttempt = 0;
+      return false;
+    }
+    this.reconnectAttempt++;
+    this.reconnectTimer = setTimeout(() => {
+      this.reconnectTimer = undefined;
+      if (this.stopped || this.terminalDisconnect) return;
+      void this.connect(true).catch(() => undefined);
+    }, delay);
+    return true;
+  }
+  private connect(reconnect = false) {
+    if (!reconnect) this.onProgress?.("coordinator");
     return new Promise<void>((resolve, reject) => {
-      const timer = setTimeout(() => {
-        reject(Error(`协调连接超时（${this.base}）；请检查协调服务及 WebSocket 网络连通性`));
-        this.close();
-      }, 10_000);
+      let settled = false;
+      let handledClose = false;
+      let handshakeStatus: number | undefined;
+      const finishResolve = () => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        resolve();
+      };
+      const finishReject = (error: Error) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        reject(error);
+      };
       const Socket = WebSocket as unknown as new (
         url: string,
         options: Bun.WebSocketOptions,
@@ -161,47 +281,126 @@ export class Coordinator {
         { headers: { Authorization: `Bearer ${this.token}` } },
       );
       this.socket = socket;
+      const handleClose = () => {
+        if (handledClose) return;
+        handledClose = true;
+        clearTimeout(timer);
+        if (this.socket === socket) {
+          this.clearSocketTimers();
+          this.online = false;
+        }
+        if (this.stopped) {
+          finishReject(Error("协调连接已关闭"));
+          return;
+        }
+        if (this.socket !== socket) {
+          finishReject(Error("协调连接已替换"));
+          return;
+        }
+        if (handshakeStatus === 401 || handshakeStatus === 404) {
+          this.terminalDisconnect = true;
+          this.reconnectDeadline = undefined;
+          this.reconnectAttempt = 0;
+          this.error = `协调房间已失效（${handshakeStatus}），现有直连仍可继续；新玩家需要重新开放房间`;
+        } else if (this.host && this.connectedOnce && !this.terminalDisconnect) {
+          if (this.scheduleReconnect()) {
+            this.error =
+              this.error && this.error !== RECONNECTING_ERROR ? this.error : RECONNECTING_ERROR;
+          } else {
+            this.error =
+              this.error && this.error !== RECONNECTING_ERROR ? this.error : DISCONNECTED_ERROR;
+          }
+        } else if (!this.error) {
+          this.error =
+            handshakeStatus !== undefined
+              ? `协调服务请求失败（${handshakeStatus}）`
+              : DISCONNECTED_ERROR;
+        }
+        finishReject(Error(this.error ?? "协调连接已关闭"));
+        // 保留已建立的 P2P；握手中的连接由 NativePeer 超时清理。
+      };
+      const timer = setTimeout(() => {
+        if (this.socket === socket) socket.close();
+        if (!reconnect) {
+          this.error = `协调连接超时（${this.base}）；请检查协调服务及 WebSocket 网络连通性`;
+          finishReject(Error(this.error));
+        }
+        handleClose();
+      }, this.timing.connectTimeoutMs);
       socket.addEventListener("message", (event) => {
+        if (this.stopped || this.socket !== socket) return;
+        if (event.data === "pong") {
+          this.lastPongAt = Date.now();
+          if (this.pongTimer !== undefined) {
+            clearTimeout(this.pongTimer);
+            this.pongTimer = undefined;
+          }
+          return;
+        }
         this.tail = this.tail
           .then(async () => {
-            if (this.stopped) return;
+            if (this.stopped || this.socket !== socket) return;
             if (typeof event.data !== "string" || Buffer.byteLength(event.data) > 64 * 1024)
-              throw Error("协调信令格式无效");
-            if (event.data === "pong") return;
-            const data = JSON.parse(event.data);
+              throw new CoordinatorError("协调信令格式无效");
+            let data: Record<string, unknown>;
+            try {
+              data = JSON.parse(event.data) as Record<string, unknown>;
+            } catch {
+              throw new CoordinatorError("协调信令格式无效");
+            }
             if (data.type === "welcome") {
               const parsed = welcomeSchema.safeParse(data);
-              if (!parsed.success) throw Error("协调服务协议不匹配，请更新协调服务后重试");
+              if (!parsed.success)
+                throw new CoordinatorError("协调服务协议不匹配，请更新协调服务后重试", {
+                  terminal: true,
+                });
               const welcome = parsed.data;
-              if ((welcome.peerId === "host") !== this.host) throw Error("协调身份不符");
-              this.online = true;
+              if ((welcome.peerId === "host") !== this.host)
+                throw new CoordinatorError("协调身份不符", { terminal: true });
               if (this.host) {
-                await this.loadIce();
-                this.heartbeat = setInterval(() => {
-                  if (socket.readyState === WebSocket.OPEN)
-                    socket.send(JSON.stringify({ type: "heartbeat" }));
-                }, 60_000);
+                if (!this.ice.length) await this.loadIce(!reconnect);
+                if (this.stopped || this.socket !== socket) return;
+                this.online = true;
+                this.error = undefined;
+                this.connectedOnce = true;
+                this.reconnectDeadline = undefined;
+                this.reconnectAttempt = 0;
+                this.startLiveness(socket);
                 for (const id of welcome.peers)
                   await this.accept(id, welcome.pending?.includes(id) ?? false);
-              } else if (welcome.approved) {
-                await this.loadIce();
-                this.makePeer("host");
+              } else {
+                this.online = true;
+                this.error = undefined;
+                this.connectedOnce = true;
+                this.startLiveness(socket);
+                if (welcome.approved) {
+                  if (!this.ice.length) await this.loadIce(!reconnect);
+                  if (this.stopped || this.socket !== socket) return;
+                  this.makePeer("host");
+                } else {
+                  this.onProgress?.("waiting");
+                }
               }
-              if (!this.host && !welcome.approved) this.onProgress?.("waiting");
-              clearTimeout(timer);
-              resolve();
+              finishResolve();
             } else if (data.type === "peer-joined" && this.host) {
               if (typeof data.peerId !== "string" || !/^[a-f0-9-]{36}$/.test(data.peerId))
-                throw Error("协调玩家身份无效");
+                throw new CoordinatorError("协调玩家身份无效");
               await this.accept(data.peerId, true);
             } else if (data.type === "approved" && !this.host) {
-              await this.loadIce();
+              if (!this.ice.length) await this.loadIce();
+              if (this.stopped || this.socket !== socket) return;
               this.makePeer("host");
             } else if (data.type === "signal") {
-              const peer = this.peers.get(data.from);
-              if (!peer) return;
+              const from = typeof data.from === "string" ? data.from : undefined;
+              const peer = from ? this.peers.get(from) : undefined;
+              if (!peer || !from) return;
               try {
-                const signal = data.data;
+                const signal = data.data as
+                  | {
+                      description?: { type: "offer" | "answer"; sdp: string };
+                      candidate?: { candidate: string; sdpMid?: string };
+                    }
+                  | undefined;
                 if (signal?.description && !signal.candidate)
                   peer.receiveSignal({ kind: "description", ...signal.description });
                 else if (signal?.candidate && !signal.description)
@@ -213,42 +412,41 @@ export class Coordinator {
                 else throw Error("无效协商消息");
               } catch {
                 peer.close(Error("对端信令无效"));
-                this.peers.delete(data.from);
+                this.peers.delete(from);
               }
-            } else if (["room-closed", "rejected", "error"].includes(data.type)) {
-              throw Error("房间协调已中断，请重新开放或加入房间");
+            } else if (data.type === "room-closed") {
+              throw new CoordinatorError("房间协调已中断，请重新开放或加入房间", {
+                terminal: true,
+              });
+            } else if (data.type === "rejected") {
+              throw new CoordinatorError("房间加入请求已被拒绝", { terminal: true });
+            } else if (data.type === "error") {
+              if (data.error === "PEER_OFFLINE") return;
+              throw new CoordinatorError("房间协调已中断，请重新开放或加入房间", {
+                terminal: true,
+              });
             }
           })
           .catch((error: unknown) => {
-            // 不输出校验原文，避免把信令和凭证带入日志。
+            if (this.stopped || this.socket !== socket) return;
+            // 仅保留受控安全错误，不输出 SDP、凭证或原始校验文本。
             this.error =
-              error instanceof Error &&
-              [
-                "协调服务协议不匹配，请更新协调服务后重试",
-                "协调身份不符",
-                "协调信令格式无效",
-                "房间协调已中断，请重新开放或加入房间",
-              ].includes(error.message)
+              error instanceof CoordinatorError
                 ? error.message
-                : error instanceof Error && /^协调服务请求失败（\d{3}）$/.test(error.message)
-                  ? error.message
-                  : "连接协调失败，请重新开放或加入房间";
-            clearTimeout(timer);
-            reject(Error(this.error));
+                : "连接协调失败，请重新开放或加入房间";
+            if (error instanceof CoordinatorError && error.terminal) {
+              this.terminalDisconnect = true;
+            }
+            finishReject(Error(this.error));
             socket.close();
           });
       });
-      const closed = () => {
-        clearTimeout(timer);
-        clearInterval(this.heartbeat);
-        this.online = false;
-        if (!this.stopped)
-          this.error ??= "协调连接已断开，现有直连仍可继续；新玩家需要重新开放房间";
-        reject(Error(this.error ?? "协调连接已关闭"));
-        // 保留已建立的 P2P；握手中的连接由 NativePeer 超时清理。
-      };
-      socket.addEventListener("close", closed);
-      socket.addEventListener("error", closed);
+      socket.addEventListener("error", (event) => {
+        const status = rejectStatus(event);
+        if (status !== undefined) handshakeStatus = status;
+        handleClose();
+      });
+      socket.addEventListener("close", handleClose);
     });
   }
   private async accept(id: string, pending: boolean) {
@@ -264,7 +462,7 @@ export class Coordinator {
   }
   private makePeer(id: string) {
     if (this.peers.has(id)) return;
-    if (this.peers.size >= 16) throw Error("房间连接已满");
+    if (this.peers.size >= 16) throw new CoordinatorError("房间连接已满");
     const peer = new NativePeer({
       initiator: !this.host,
       iceServers: this.ice,
@@ -283,7 +481,7 @@ export class Coordinator {
       "close",
       () => {
         if (this.peers.get(id) === peer) this.peers.delete(id);
-        if (this.host && !this.stopped)
+        if (this.host && !this.stopped && this.online)
           void this.http(`/v1/rooms/${this.code}/decision`, "POST", {
             peerId: id,
             approve: false,
@@ -311,7 +509,10 @@ export class Coordinator {
     if (this.stopped) return;
     this.stopped = true;
     this.online = false;
-    clearInterval(this.heartbeat);
+    this.clearSocketTimers();
+    if (this.reconnectTimer !== undefined) clearTimeout(this.reconnectTimer);
+    this.reconnectTimer = undefined;
+    this.reconnectDeadline = undefined;
     this.socket?.close();
     for (const peer of this.peers.values()) peer.close();
     this.peers.clear();

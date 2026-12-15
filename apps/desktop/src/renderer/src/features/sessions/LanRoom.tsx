@@ -2,7 +2,7 @@ import { privacyPolicyUrl } from "@shared/brand";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useNavigate } from "@tanstack/react-router";
 import { Check, Copy, Globe, LoaderCircle, Network } from "lucide-react";
-import { useEffect, useId, useState } from "react";
+import { useEffect, useId, useRef, useState } from "react";
 
 import { Button } from "../../components/ui/button";
 import {
@@ -15,6 +15,7 @@ import {
 import { Input } from "../../components/ui/input";
 import { desktopOrpc, desktopRpc } from "../../desktop-rpc";
 import { ConnectionError } from "./ConnectionError";
+import { reconnectDelay } from "./game-client";
 import { localRoomModuleLoader } from "./local-room-module";
 import { OnlineConnectionProgress } from "./OnlineConnectionProgress";
 import { roomConnection } from "./room-connection";
@@ -64,10 +65,14 @@ function JoinForm({
   onConnected?: () => void;
 }) {
   const [address, setAddress] = useState(target);
-  const [submitted, setSubmitted] = useState(target);
+  const [submitted, setSubmitted] = useState("");
   const id = useId();
   const navigate = useNavigate();
   const client = useQueryClient();
+  const onConnectedRef = useRef(onConnected);
+  useEffect(() => {
+    onConnectedRef.current = onConnected;
+  }, [onConnected]);
   const join = useQuery({
     queryKey: ["lan-join", submitted, roomId],
     queryFn: async ({ signal }) => {
@@ -89,19 +94,24 @@ function JoinForm({
   });
   useEffect(() => {
     if (join.data?.status !== "approved") return;
-    const roomId = join.data.roomId;
-    client.setQueryData(desktopOrpc.lan.status.queryOptions({ input: { roomId } }).queryKey, {
-      remote: true,
-      connection: "connected",
-      hosting: false,
-      online: null,
-      addresses: [],
-      pending: [],
-    });
+    const connectedRoomId = join.data.roomId;
+    client.setQueryData(
+      desktopOrpc.lan.status.queryOptions({ input: { roomId: connectedRoomId } }).queryKey,
+      {
+        remote: true,
+        connection: "connected",
+        disconnectReason: null,
+        syncProgress: null,
+        hosting: false,
+        online: null,
+        addresses: [],
+        pending: [],
+      },
+    );
     void client.invalidateQueries({ queryKey: desktopOrpc.lan.recent.queryOptions().queryKey });
-    roomConnection(desktopRpc.game, roomId, localRoomModuleLoader).reconnect();
-    onConnected?.();
-    void navigate({ to: "/game/$roomId", params: { roomId } });
+    roomConnection(desktopRpc.game, connectedRoomId, localRoomModuleLoader).reconnect();
+    onConnectedRef.current?.();
+    void navigate({ to: "/game/$roomId", params: { roomId: connectedRoomId } });
   }, [join.data, client, navigate]);
   useEffect(() => {
     if (!/^\d{6}$/.test(submitted)) return;
@@ -115,8 +125,10 @@ function JoinForm({
       className="space-y-4"
       onSubmit={(event) => {
         event.preventDefault();
-        if (submitted === address.trim()) void join.refetch();
-        else setSubmitted(address.trim());
+        const next = address.trim();
+        if (!next) return;
+        if (submitted === next) void join.refetch();
+        else setSubmitted(next);
       }}
     >
       <label htmlFor={id} className="block space-y-2 text-sm">
@@ -124,7 +136,10 @@ function JoinForm({
         <Input
           id={id}
           value={address}
-          onChange={(event) => setAddress(event.target.value)}
+          onChange={(event) => {
+            setAddress(event.target.value);
+            if (submitted && (join.error || join.data?.status === "rejected")) setSubmitted("");
+          }}
           placeholder="六位房间码 / 192.168.1.10:8765"
           autoComplete="off"
           spellCheck={false}
@@ -142,7 +157,11 @@ function JoinForm({
       {join.error ? (
         <div>
           <p className="mb-2 text-sm">暂不可连接，请确认房主已开房；房间码变更后可在此更新。</p>
-          <ConnectionError key={join.error.message} message={join.error.message} />
+          <ConnectionError
+            key={join.error.message}
+            message={join.error.message}
+            error={join.error}
+          />
         </div>
       ) : null}
       {join.data?.status === "rejected" ? (
@@ -197,11 +216,39 @@ function RoomInvite({ value, online }: { value: string; online: boolean }) {
   );
 }
 
+function useWatchLanStatus(roomId: string) {
+  const client = useQueryClient();
+  useEffect(() => {
+    const controller = new AbortController();
+    const { signal } = controller;
+    const queryKey = desktopOrpc.lan.status.queryOptions({ input: { roomId } }).queryKey;
+    void (async () => {
+      let attempt = 0;
+      while (!signal.aborted) {
+        try {
+          const stream = await desktopRpc.lan.watchStatus({ roomId }, { signal });
+          for await (const next of stream) {
+            if (signal.aborted) return;
+            attempt = 0;
+            client.setQueryData(queryKey, next);
+          }
+        } catch {
+          if (signal.aborted) return;
+        }
+        if (signal.aborted) return;
+        await reconnectDelay(signal, Math.min(1000 * 2 ** attempt++, 5000));
+      }
+    })();
+    return () => controller.abort();
+  }, [client, roomId]);
+}
+
 export function LanRoom({ roomId }: { roomId: string }) {
   const [open, setOpen] = useState(false);
   const [confirmStop, setConfirmStop] = useState(false);
   const query = desktopOrpc.lan.status.queryOptions({ input: { roomId } });
-  const status = useQuery({ ...query, refetchInterval: 1500, refetchIntervalInBackground: true });
+  const status = useQuery(query);
+  useWatchLanStatus(roomId);
   const client = useQueryClient();
   const action = useMutation({
     mutationFn: async (
@@ -220,17 +267,24 @@ export function LanRoom({ roomId }: { roomId: string }) {
     },
     onError: () => client.invalidateQueries({ queryKey: query.queryKey }),
   });
-  if (status.data?.remote)
+  if (status.data?.remote) {
+    const disconnected = status.data.connection === "disconnected";
+    const disconnectMessage =
+      status.data.disconnectReason === "kicked"
+        ? "你已被房主移出房间"
+        : status.data.disconnectReason === "host_closed"
+          ? "房主已关闭联机"
+          : "房间连接已断开";
     return (
       <div className="text-muted-foreground px-2 py-2 text-xs">
-        <p>
-          {status.data.connection === "disconnected"
-            ? "房间连接已断开"
-            : "已加入房间 · 存档保存在房主电脑"}
-        </p>
-        {status.data.connection === "disconnected" ? <ReconnectRoom roomId={roomId} /> : null}
+        <p>{disconnected ? disconnectMessage : "已加入房间 · 存档保存在房主电脑"}</p>
+        {disconnected && status.data.disconnectReason === "kicked" ? (
+          <p className="mt-1">如需重新加入，需经房主再次同意。</p>
+        ) : null}
+        {disconnected ? <ReconnectRoom roomId={roomId} /> : null}
       </div>
     );
+  }
   const pending = status.data?.pending ?? [];
   const online = status.data?.online;
   const unavailable = online && !online.connected;
@@ -429,6 +483,7 @@ export function LanRoom({ roomId }: { roomId: string }) {
             <div className="space-y-2 text-sm">
               <ConnectionError
                 message={action.error?.message ?? status.error?.message ?? "联机操作失败"}
+                error={action.error ?? status.error}
               />
               {status.error ? (
                 <Button variant="outline" onClick={() => void status.refetch()}>

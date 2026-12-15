@@ -38,6 +38,17 @@ import { RoomNotes } from "./RoomNotes";
 import { useRoomLaunch, useRoomSession } from "./use-room-state";
 import { WorldStateCard } from "./WorldStateCard";
 
+function formatBytes(bytes: number): string {
+  const safe = Math.max(0, bytes);
+  if (safe < 1024) return `${Math.round(safe)} B`;
+  if (safe < 1024 * 1024) {
+    const kb = safe / 1024;
+    return `${kb < 10 ? kb.toFixed(1) : Math.round(kb)} KB`;
+  }
+  if (safe < 1024 * 1024 * 1024) return `${(safe / (1024 * 1024)).toFixed(1)} MB`;
+  return `${(safe / (1024 * 1024 * 1024)).toFixed(2)} GB`;
+}
+
 /** 冒险与持续保存的游戏日志。 */
 export function GamePage() {
   const chatActions = useRef<ChatPanelHandle>(null);
@@ -98,6 +109,11 @@ export function GamePage() {
   const shellPending = session.isPending || launch.isPending;
   const chatPending = session.isSuccess && active && !launch.isPending && !chatSettled;
   const booting = (shellPending || chatPending) && !session.error && !launch.error;
+  const syncProgress = lan.data?.syncProgress;
+  const bootLabel =
+    syncProgress && syncProgress.total > 0
+      ? `正在同步模组（${syncProgress.completed}/${syncProgress.total}，${formatBytes(syncProgress.bytes)} / ${formatBytes(syncProgress.totalBytes)}）…`
+      : "正在读取冒险…";
   const coverStage = atGate;
 
   const seenRoom = useRef(roomId);
@@ -458,7 +474,7 @@ export function GamePage() {
           <Outlet />
           {booting ? (
             <div className="bg-background absolute inset-0 z-[80] grid place-items-center">
-              <LoadingIndicator label="正在读取冒险…" />
+              <LoadingIndicator label={bootLabel} />
             </div>
           ) : null}
         </main>

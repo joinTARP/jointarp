@@ -115,8 +115,8 @@ export async function startDesktop(modulePath?: string, importUrl?: string): Pro
   importLinkHandler = receiveImport;
   // 实例锁初始化时到达的原生事件也必须交给当前任务服务。
   pendingImports.push(...earlyImportLinks.splice(0));
-  let lan: LanService;
-  const media = createMediaServer((source, method) => lan.media(source, method));
+  let lan: LanService | undefined;
+  const media = createMediaServer(async (source, method) => lan?.media(source, method));
   const agyCli = resolveAgyCli();
   const grokCli = resolveGrokCli();
   const acpPresets = acpProviderPresets({ agyCli, grokCli });
@@ -142,7 +142,7 @@ export async function startDesktop(modulePath?: string, importUrl?: string): Pro
     { narrationGap: narrationGapMs },
   );
   const sessionLifecycle = new LocalSessionLifecycle(sessionsRoot, chat, (roomId) => {
-    lan.stop(roomId);
+    lan?.stop(roomId);
     closeModuleReference(roomId);
   });
   function showRoom(roomId?: string | null) {
@@ -268,7 +268,7 @@ export async function startDesktop(modulePath?: string, importUrl?: string): Pro
     window.on("close", () => {
       if (mainWindow === window) {
         mainWindow = null;
-        lan.close();
+        lan?.close();
       }
       closeAllModuleReferences();
       if (process.platform !== "darwin" && !shuttingDown) Utils.quit();
@@ -278,7 +278,7 @@ export async function startDesktop(modulePath?: string, importUrl?: string): Pro
   function shutdown(): Promise<void> {
     if (shutdownPromise) return shutdownPromise;
     shuttingDown = true;
-    lan.close();
+    lan?.close();
     tts.close();
     closeAllModuleReferences();
     shutdownPromise = Promise.allSettled([
