@@ -256,28 +256,7 @@ export class OnlineRooms {
     );
   }
   private watchCoordinator(roomId: string, coordinator: Coordinator) {
-    let online = coordinator.online;
-    let error = coordinator.error;
-    Object.defineProperty(coordinator, "online", {
-      configurable: true,
-      enumerable: true,
-      get: () => online,
-      set: (value: boolean) => {
-        if (online === value) return;
-        online = value;
-        this.rooms.notify(roomId);
-      },
-    });
-    Object.defineProperty(coordinator, "error", {
-      configurable: true,
-      enumerable: true,
-      get: () => error,
-      set: (value: string | undefined) => {
-        if (error === value) return;
-        error = value;
-        this.rooms.notify(roomId);
-      },
-    });
+    coordinator.onStateChange = () => this.rooms.notify(roomId);
   }
   private readonly base: string;
   private readonly ice?: string[];
@@ -295,7 +274,12 @@ export class OnlineRooms {
   status(roomId: string) {
     const host = this.hosted?.roomId === roomId ? this.hosted.coordinator : undefined;
     return host
-      ? { code: host.online ? host.code : null, connected: host.online, error: host.error ?? null }
+      ? {
+          code: host.online || host.reconnecting ? host.code : null,
+          connected: host.online,
+          reconnecting: host.reconnecting,
+          error: host.error ?? null,
+        }
       : null;
   }
   async host(roomId: string) {
@@ -526,6 +510,7 @@ export class OnlineRooms {
     if (this.hosted?.roomId === roomId) {
       const coordinator = this.hosted.coordinator;
       this.hosted = undefined;
+      coordinator.onStateChange = undefined;
       for (const [id, peer] of coordinator.peers) {
         if (this.gracefullyClosing.has(peer)) coordinator.peers.delete(id);
       }

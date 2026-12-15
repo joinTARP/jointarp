@@ -1,8 +1,52 @@
 import { useMutation } from "@tanstack/react-query";
 import { Check, Copy } from "lucide-react";
+import { useEffect, useRef, useState } from "react";
 
 import type { OnlineDiagnosticData, OnlineErrorCode } from "../../../../shared/online-progress";
 import { Button } from "../../components/ui/button";
+
+export const COPY_FEEDBACK_RESET_MS = 2000;
+
+export type CopyFeedbackTimers = {
+  setTimeout: (callback: () => void, ms: number) => ReturnType<typeof setTimeout>;
+  clearTimeout: (timer: ReturnType<typeof setTimeout>) => void;
+};
+
+export function createCopyFeedbackController(
+  onChange: (copied: boolean) => void,
+  delayMs = COPY_FEEDBACK_RESET_MS,
+  timers: CopyFeedbackTimers = globalThis,
+) {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  let disposed = false;
+
+  const clear = () => {
+    if (timer === undefined) return;
+    timers.clearTimeout(timer);
+    timer = undefined;
+  };
+
+  return {
+    start() {
+      if (disposed) return;
+      clear();
+      onChange(false);
+    },
+    succeed() {
+      if (disposed) return;
+      clear();
+      onChange(true);
+      timer = timers.setTimeout(() => {
+        timer = undefined;
+        if (!disposed) onChange(false);
+      }, delayMs);
+    },
+    dispose() {
+      disposed = true;
+      clear();
+    },
+  };
+}
 
 const diagnosticSummaries: Record<OnlineErrorCode, string> = {
   HANDSHAKE_TIMEOUT: "没能连上对方的电脑，请尝试让一方切换到手机热点后重试。",
@@ -27,7 +71,28 @@ function readDiagnostic(error: unknown): OnlineDiagnosticData | undefined {
 export function ConnectionError({ message, error }: { message: string; error?: unknown }) {
   const diagnostic = readDiagnostic(error);
   const detail = diagnostic?.detail ?? message;
-  const copy = useMutation({ mutationFn: () => navigator.clipboard.writeText(detail) });
+  const [copiedDetail, setCopiedDetail] = useState<string | null>(null);
+  const feedbackRef = useRef<ReturnType<typeof createCopyFeedbackController> | null>(null);
+  useEffect(() => {
+    const controller = createCopyFeedbackController((next) =>
+      setCopiedDetail(next ? detail : null),
+    );
+    feedbackRef.current = controller;
+    return () => {
+      controller.dispose();
+      if (feedbackRef.current === controller) feedbackRef.current = null;
+    };
+  }, [detail]);
+  const copy = useMutation({
+    mutationFn: (text: string) => navigator.clipboard.writeText(text),
+    onMutate: () => {
+      feedbackRef.current?.start();
+    },
+    onSuccess: (_data, text) => {
+      if (text === detail) feedbackRef.current?.succeed();
+    },
+  });
+  const copied = copiedDetail === detail;
   const summary = diagnostic
     ? diagnosticSummaries[diagnostic.code]
     : message.startsWith("联机握手超时；")
@@ -55,11 +120,11 @@ export function ConnectionError({ message, error }: { message: string; error?: u
               type="button"
               variant="outline"
               size="sm"
-              onClick={() => copy.mutate()}
+              onClick={() => copy.mutate(detail)}
               disabled={copy.isPending}
             >
-              {copy.isSuccess ? <Check /> : <Copy />}
-              {copy.isSuccess ? "已复制" : "复制诊断信息"}
+              {copied ? <Check /> : <Copy />}
+              {copied ? "已复制" : "复制诊断信息"}
             </Button>
             {copy.error ? (
               <p role="alert" className="text-xs">

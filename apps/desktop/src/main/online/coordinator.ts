@@ -86,15 +86,32 @@ export class Coordinator {
   private reconnectTimer?: ReturnType<typeof setTimeout>;
   private reconnectDeadline?: number;
   private reconnectAttempt = 0;
+  private reconnectInFlight = false;
   private lastPongAt = 0;
   private connectedOnce = false;
   private terminalDisconnect = false;
   private stopped = false;
+  private lastStateKey = "false|false|";
   private ice: string[] = [];
   private tail: Promise<void> = Promise.resolve();
   private readonly timing: Required<CoordinatorTimingOptions>;
   online = false;
   error?: string;
+  onStateChange?: () => void;
+  get reconnecting(): boolean {
+    return (
+      !this.stopped &&
+      !this.terminalDisconnect &&
+      !this.online &&
+      (this.reconnectTimer !== undefined || this.reconnectInFlight)
+    );
+  }
+  private emitStateChange() {
+    const key = `${this.online}|${this.reconnecting}|${this.error ?? ""}`;
+    if (key === this.lastStateKey) return;
+    this.lastStateKey = key;
+    this.onStateChange?.();
+  }
   private constructor(
     readonly base: string,
     readonly code: string,
@@ -104,8 +121,10 @@ export class Coordinator {
     private readonly iceOverride?: string[],
     private readonly onProgress?: (stage: OnlineStage) => void,
     timing?: CoordinatorTimingOptions,
+    onStateChange?: () => void,
   ) {
     this.timing = { ...DEFAULT_TIMING, ...timing };
+    this.onStateChange = onStateChange;
   }
   private async http(path: string, method: string, body?: unknown) {
     const response = await fetch(`${this.base}${path}`, {
@@ -124,6 +143,7 @@ export class Coordinator {
     ice?: string[],
     onProgress?: (stage: OnlineStage) => void,
     timing?: CoordinatorTimingOptions,
+    onStateChange?: () => void,
   ) {
     base = coordinatorUrl(base);
     const response = await fetch(`${base}/v1/rooms`, {
@@ -144,6 +164,7 @@ export class Coordinator {
       ice,
       onProgress,
       timing,
+      onStateChange,
     );
     try {
       await room.connect();
@@ -249,8 +270,17 @@ export class Coordinator {
     this.reconnectAttempt++;
     this.reconnectTimer = setTimeout(() => {
       this.reconnectTimer = undefined;
-      if (this.stopped || this.terminalDisconnect) return;
-      void this.connect(true).catch(() => undefined);
+      if (this.stopped || this.terminalDisconnect) {
+        this.emitStateChange();
+        return;
+      }
+      this.reconnectInFlight = true;
+      void this.connect(true).catch(() => {
+        if (this.reconnectInFlight) {
+          this.reconnectInFlight = false;
+          this.emitStateChange();
+        }
+      });
     }, delay);
     return true;
   }
@@ -290,6 +320,8 @@ export class Coordinator {
           this.online = false;
         }
         if (this.stopped) {
+          this.reconnectInFlight = false;
+          this.emitStateChange();
           finishReject(Error("协调连接已关闭"));
           return;
         }
@@ -299,23 +331,30 @@ export class Coordinator {
         }
         if (handshakeStatus === 401 || handshakeStatus === 404) {
           this.terminalDisconnect = true;
+          this.reconnectInFlight = false;
           this.reconnectDeadline = undefined;
           this.reconnectAttempt = 0;
           this.error = `协调房间已失效（${handshakeStatus}），现有直连仍可继续；新玩家需要重新开放房间`;
         } else if (this.host && this.connectedOnce && !this.terminalDisconnect) {
           if (this.scheduleReconnect()) {
+            this.reconnectInFlight = false;
             this.error =
               this.error && this.error !== RECONNECTING_ERROR ? this.error : RECONNECTING_ERROR;
           } else {
+            this.reconnectInFlight = false;
             this.error =
               this.error && this.error !== RECONNECTING_ERROR ? this.error : DISCONNECTED_ERROR;
           }
-        } else if (!this.error) {
-          this.error =
-            handshakeStatus !== undefined
-              ? `协调服务请求失败（${handshakeStatus}）`
-              : DISCONNECTED_ERROR;
+        } else {
+          this.reconnectInFlight = false;
+          if (!this.error) {
+            this.error =
+              handshakeStatus !== undefined
+                ? `协调服务请求失败（${handshakeStatus}）`
+                : DISCONNECTED_ERROR;
+          }
         }
+        this.emitStateChange();
         finishReject(Error(this.error ?? "协调连接已关闭"));
         // 保留已建立的 P2P；握手中的连接由 NativePeer 超时清理。
       };
@@ -363,8 +402,10 @@ export class Coordinator {
                 this.online = true;
                 this.error = undefined;
                 this.connectedOnce = true;
+                this.reconnectInFlight = false;
                 this.reconnectDeadline = undefined;
                 this.reconnectAttempt = 0;
+                this.emitStateChange();
                 this.startLiveness(socket);
                 for (const id of welcome.peers)
                   await this.accept(id, welcome.pending?.includes(id) ?? false);
@@ -372,6 +413,8 @@ export class Coordinator {
                 this.online = true;
                 this.error = undefined;
                 this.connectedOnce = true;
+                this.reconnectInFlight = false;
+                this.emitStateChange();
                 this.startLiveness(socket);
                 if (welcome.approved) {
                   if (!this.ice.length) await this.loadIce(!reconnect);
@@ -435,7 +478,17 @@ export class Coordinator {
                 ? error.message
                 : "连接协调失败，请重新开放或加入房间";
             if (error instanceof CoordinatorError && error.terminal) {
+              this.online = false;
+              this.clearSocketTimers();
               this.terminalDisconnect = true;
+              this.reconnectInFlight = false;
+              this.reconnectDeadline = undefined;
+              this.reconnectAttempt = 0;
+              if (this.reconnectTimer !== undefined) {
+                clearTimeout(this.reconnectTimer);
+                this.reconnectTimer = undefined;
+              }
+              this.emitStateChange();
             }
             finishReject(Error(this.error));
             socket.close();
@@ -509,10 +562,12 @@ export class Coordinator {
     if (this.stopped) return;
     this.stopped = true;
     this.online = false;
+    this.reconnectInFlight = false;
     this.clearSocketTimers();
     if (this.reconnectTimer !== undefined) clearTimeout(this.reconnectTimer);
     this.reconnectTimer = undefined;
     this.reconnectDeadline = undefined;
+    this.emitStateChange();
     this.socket?.close();
     for (const peer of this.peers.values()) peer.close();
     this.peers.clear();

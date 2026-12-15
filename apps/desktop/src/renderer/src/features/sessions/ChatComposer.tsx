@@ -10,6 +10,7 @@ import {
   SelectLabel,
   SelectTrigger,
 } from "../../components/ui/select";
+import { Tooltip } from "../../components/ui/tooltip";
 import { distanceText, summarizePlan, useRoomMaps } from "../maps/map-model";
 import { mapUi } from "../maps/map-ui";
 import { SpeechControls } from "../tts/SpeechControls";
@@ -77,6 +78,7 @@ export function ChatComposer({
     openingPending,
     activeMessage,
     busy,
+    openingInterrupted,
     canContinueOpening,
     continueOpening,
     send,
@@ -123,6 +125,7 @@ export function ChatComposer({
         ? "插话"
         : "发送消息";
   const stopLabel = stopping ? "正在停止生成" : "停止生成";
+  const submissionModeLabel = submissionMode === "auto" ? "自动提交" : "手动提交";
   function stop() {
     const messageId = activeMessage?.runId ?? composer.queuedMessage?.messageId;
     if (messageId) void actOnRun(messageId);
@@ -267,25 +270,29 @@ export function ChatComposer({
         ) : null}
         {pendingIds.size && !composer.pendingInput ? (
           <div
-            className={`${styles.composerSurface} mb-2 flex items-center justify-between gap-3 rounded-xl py-1.5 pr-1.5 pl-3.5`}
+            className={`${styles.composerSurface} mb-2 flex items-center justify-between gap-3 rounded-xl ${composer.isHost ? "py-1.5 pr-1.5 pl-3.5" : "px-3.5 py-2"}`}
           >
             <p role="status" className="text-muted-foreground text-xs">
-              已标记 {pendingIds.size} 条消息，等待交给主持人
+              {composer.isHost
+                ? `已标记 ${pendingIds.size} 条消息，等待交给主持人`
+                : `已标记 ${pendingIds.size} 条消息，等待房主交给主持人`}
             </p>
-            <Button
-              type="button"
-              size="sm"
-              className="rounded-full"
-              disabled={continueDisabled}
-              onMouseDown={keepComposerFocus}
-              onClick={() => {
-                focusComposer();
-                void continueTurn();
-              }}
-            >
-              <Play className="size-3.5 fill-current" />
-              {continuing ? "正在提交…" : "继续"}
-            </Button>
+            {composer.isHost ? (
+              <Button
+                type="button"
+                size="sm"
+                className="rounded-full"
+                disabled={continueDisabled}
+                onMouseDown={keepComposerFocus}
+                onClick={() => {
+                  focusComposer();
+                  void continueTurn();
+                }}
+              >
+                <Play className="size-3.5 fill-current" />
+                {continuing ? "正在提交…" : "继续"}
+              </Button>
+            ) : null}
           </div>
         ) : null}
         <div className={`${styles.composerSurface} ${styles.composer} rounded-2xl p-2.5`}>
@@ -299,22 +306,31 @@ export function ChatComposer({
               ) : null}
             </div>
           ) : null}
-          {canContinueOpening ? (
+          {openingInterrupted ? (
             <div className="mb-3 flex items-center justify-between gap-3 text-sm">
-              <span>开场尚未完成。将从当前游戏状态继续。</span>
-              <Button
-                type="button"
-                variant="outline"
-                size="sm"
-                disabled={openingPending}
-                onMouseDown={keepComposerFocus}
-                onClick={() => {
-                  focusComposer();
-                  void continueOpening();
-                }}
+              <span
+                role="status"
+                className={canContinueOpening ? undefined : "text-muted-foreground"}
               >
-                {openingPending ? "正在开始…" : "继续开场"}
-              </Button>
+                {canContinueOpening
+                  ? "开场尚未完成。将从当前游戏状态继续。"
+                  : "开场尚未完成，等待房主继续…"}
+              </span>
+              {canContinueOpening ? (
+                <Button
+                  type="button"
+                  variant="outline"
+                  size="sm"
+                  disabled={openingPending}
+                  onMouseDown={keepComposerFocus}
+                  onClick={() => {
+                    focusComposer();
+                    void continueOpening();
+                  }}
+                >
+                  {openingPending ? "正在开始…" : "继续开场"}
+                </Button>
+              ) : null}
             </div>
           ) : null}
           {failedSends.map((failedSend) => (
@@ -441,49 +457,61 @@ export function ChatComposer({
                 ) : null}
               </div>
               <div className="ml-auto flex shrink-0 items-center justify-end gap-2">
-                <Select
-                  value={submissionMode}
-                  items={submissionModeOptions}
-                  disabled={submissionDisabled}
-                  onValueChange={(value) => {
-                    if (value === "auto" || value === "manual") void changeSubmissionMode(value);
-                  }}
-                >
-                  <SelectTrigger
-                    type="button"
-                    aria-label={`提交方式：${submissionMode === "auto" ? "自动提交" : "手动提交"}`}
-                    className="text-muted-foreground h-8 px-2.5 text-xs"
+                {composer.isHost ? (
+                  <Select
+                    value={submissionMode}
+                    items={submissionModeOptions}
+                    disabled={submissionDisabled}
+                    onValueChange={(value) => {
+                      if (value === "auto" || value === "manual") void changeSubmissionMode(value);
+                    }}
                   >
-                    {submissionMode === "auto" ? "自动提交" : "手动提交"}
-                  </SelectTrigger>
-                  <SelectContent
-                    side="top"
-                    align="end"
-                    alignItemWithTrigger={false}
-                    sideOffset={8}
-                    className="w-72 max-w-[calc(100vw-2rem)] min-w-0 p-1"
-                  >
-                    <SelectGroup>
-                      <SelectLabel>提交方式</SelectLabel>
-                      <SelectItem value="auto" className="items-start px-2.5 py-2.5 pr-8">
-                        <span className="flex min-w-0 flex-col whitespace-normal">
-                          <span className="font-medium">自动提交</span>
-                          <span className="text-muted-foreground mt-0.5 text-xs leading-5">
-                            普通发言发送后立即交给主持；AI 队友的待裁定行动也会自动提交。
+                    <SelectTrigger
+                      type="button"
+                      aria-label={`提交方式：${submissionModeLabel}`}
+                      className="text-muted-foreground h-8 px-2.5 text-xs"
+                    >
+                      {submissionModeLabel}
+                    </SelectTrigger>
+                    <SelectContent
+                      side="top"
+                      align="end"
+                      alignItemWithTrigger={false}
+                      sideOffset={8}
+                      className="w-72 max-w-[calc(100vw-2rem)] min-w-0 p-1"
+                    >
+                      <SelectGroup>
+                        <SelectLabel>提交方式</SelectLabel>
+                        <SelectItem value="auto" className="items-start px-2.5 py-2.5 pr-8">
+                          <span className="flex min-w-0 flex-col whitespace-normal">
+                            <span className="font-medium">自动提交</span>
+                            <span className="text-muted-foreground mt-0.5 text-xs leading-5">
+                              普通发言发送后立即交给主持；AI 队友的待裁定行动也会自动提交。
+                            </span>
                           </span>
-                        </span>
-                      </SelectItem>
-                      <SelectItem value="manual" className="items-start px-2.5 py-2.5 pr-8">
-                        <span className="flex min-w-0 flex-col whitespace-normal">
-                          <span className="font-medium">手动提交</span>
-                          <span className="text-muted-foreground mt-0.5 text-xs leading-5">
-                            发言先留在聊天中；点击「继续」后，待提交消息和队友最后一条行动一起交给主持。
+                        </SelectItem>
+                        <SelectItem value="manual" className="items-start px-2.5 py-2.5 pr-8">
+                          <span className="flex min-w-0 flex-col whitespace-normal">
+                            <span className="font-medium">手动提交</span>
+                            <span className="text-muted-foreground mt-0.5 text-xs leading-5">
+                              发言先留在聊天中；点击「继续」后，待提交消息和队友最后一条行动一起交给主持。
+                            </span>
                           </span>
-                        </span>
-                      </SelectItem>
-                    </SelectGroup>
-                  </SelectContent>
-                </Select>
+                        </SelectItem>
+                      </SelectGroup>
+                    </SelectContent>
+                  </Select>
+                ) : (
+                  <Tooltip content={`当前为${submissionModeLabel}，由房主切换`}>
+                    <span
+                      tabIndex={0}
+                      aria-label={`提交方式：${submissionModeLabel}，由房主切换`}
+                      className="text-muted-foreground bg-muted/60 focus-visible:ring-ring inline-flex h-8 cursor-default items-center rounded-lg px-2.5 text-xs outline-none select-none focus-visible:ring-1"
+                    >
+                      {submissionModeLabel}
+                    </span>
+                  </Tooltip>
+                )}
                 {canStop && canSendWhileRunning && draftText.trim() ? (
                   <Button
                     type="submit"

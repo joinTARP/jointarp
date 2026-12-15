@@ -175,7 +175,12 @@ export type LanStatus = {
   connection: "connected" | "disconnected" | "local";
   disconnectReason?: DisconnectReason | null;
   syncProgress?: ModuleSyncProgress | null;
-  online: { code: string | null; connected: boolean; error: string | null } | null;
+  online: {
+    code: string | null;
+    connected: boolean;
+    reconnecting?: boolean;
+    error: string | null;
+  } | null;
   addresses: string[];
   pending: Array<{ id: string; nickname: string }>;
 };

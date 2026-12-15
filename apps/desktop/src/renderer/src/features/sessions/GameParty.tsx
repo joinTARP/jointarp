@@ -23,14 +23,32 @@ import { CharacterCardDialog } from "./CharacterCardDialog";
 import { playerLabel } from "./player-role";
 import { useRoomCompanions } from "./use-room-companions";
 
+function MemberBadge({ label, tone = "muted" }: { label: string; tone?: "primary" | "muted" }) {
+  return (
+    <span
+      className={`mt-0.5 inline-flex max-w-full items-center truncate rounded px-1.5 py-px text-[10px] leading-4 font-medium ${
+        tone === "primary" ? "bg-primary/10 text-primary" : "bg-muted text-muted-foreground"
+      }`}
+    >
+      {label}
+    </span>
+  );
+}
+
 function PartyMember({
   character,
   nickname,
+  badge,
+  badgeTone,
+  offline = false,
   onClick,
   onMention,
 }: {
   character: Character;
   nickname?: string;
+  badge?: string;
+  badgeTone?: "primary" | "muted";
+  offline?: boolean;
   onClick: () => void;
   onMention?: () => void;
 }) {
@@ -44,7 +62,7 @@ function PartyMember({
       name={label}
       onOpenCard={onClick}
       onMention={onMention}
-      className="hover:bg-sidebar-accent focus-visible:outline-ring flex w-full max-w-full min-w-0 items-center gap-2.5 rounded-lg px-2 py-2 text-left transition-colors outline-none focus-visible:outline-1 focus-visible:outline-offset-2"
+      className={`hover:bg-sidebar-accent focus-visible:outline-ring flex w-full max-w-full min-w-0 items-center gap-2.5 rounded-lg px-2 py-2 text-left transition-colors outline-none focus-visible:outline-1 focus-visible:outline-offset-2 ${offline ? "opacity-55 grayscale" : ""}`}
     >
       <span className="bg-muted text-muted-foreground flex size-9 shrink-0 items-center justify-center overflow-hidden rounded-full">
         {portrait.src ? (
@@ -59,11 +77,14 @@ function PartyMember({
           <UserRound className="size-4" aria-hidden="true" />
         )}
       </span>
-      <Tooltip content={label} overflowOnly>
-        <span data-overflow-text className="min-w-0 flex-1 truncate text-[13px] font-medium">
-          {label}
-        </span>
-      </Tooltip>
+      <span className="min-w-0 flex-1">
+        <Tooltip content={label} overflowOnly>
+          <span data-overflow-text className="block truncate text-[13px] leading-tight font-medium">
+            {label}
+          </span>
+        </Tooltip>
+        {badge ? <MemberBadge label={badge} tone={badgeTone} /> : null}
+      </span>
     </CharacterAvatarMenu>
   );
 }
@@ -100,33 +121,50 @@ export function GameParty({
       .filter((character) => character.playerId)
       .map((character) => [character.id, character]),
   );
+  const companionCharacterIds = new Set<string>();
   for (const seat of party.data?.seats ?? []) {
     if (!seat.companion) continue;
     const character = party.data?.characters.find(
       (item) => item.id === seat.companion?.characterId,
     )?.card;
-    if (character) members.set(character.id, character);
+    if (character) {
+      members.set(character.id, character);
+      if (!character.playerId) companionCharacterIds.add(character.id);
+    }
   }
   const players = party.data?.members ?? [];
   const unbound = players.filter(
     (member) => ![...members.values()].some((character) => character.playerId === member.id),
   );
+  const identityBadge = (memberId: string | null | undefined) => {
+    if (!memberId || memberId !== player?.id) return undefined;
+    return isHost ? "我 · 房主" : "我";
+  };
   const controls = (id: string, hasCharacter: boolean) => {
     const member = players.find((item) => item.id === id);
     if (!member) return null;
     return (
       <div className="flex min-h-6 flex-wrap items-center gap-2 px-2 pb-2 text-xs">
-        <span className="text-muted-foreground">
-          {member.online ? "在线" : "离线"}
-          {member.relay ? " · AI 接力中" : ""}
+        <span className="text-muted-foreground inline-flex items-center gap-1.5">
+          <span
+            aria-hidden="true"
+            className={`size-1.5 shrink-0 rounded-full ${member.online ? "bg-emerald-500" : "bg-muted-foreground/40"}`}
+          />
+          <span>
+            {member.online ? "在线" : "离线"}
+            {member.relay ? " · AI 接力中" : ""}
+          </span>
         </span>
         {member.relay && id === player?.id ? (
-          <button
+          <Button
+            type="button"
+            size="xs"
+            variant="outline"
             disabled={action.isPending}
             onClick={() => action.mutate({ id, kind: "reclaim" })}
           >
             {action.isPending ? "等待当前行动结束…" : "接回角色"}
-          </button>
+          </Button>
         ) : null}
         {isHost && id !== player?.id ? (
           <Menu.Root>
@@ -181,48 +219,69 @@ export function GameParty({
       </div>
       <div>
         <ul className="space-y-0.5">
-          {[...members.values()].map((character) => (
-            <li
-              key={character.id}
-              className={
-                players.some((member) => member.id === character.playerId && !member.online)
-                  ? "opacity-50 grayscale"
-                  : undefined
-              }
-            >
-              <PartyMember
-                character={character}
-                nickname={
-                  players.find((member) => member.id === character.playerId)?.nickname ??
-                  (player && character.playerId === player.id ? player.nickname : undefined)
-                }
-                onMention={
-                  onMention && character.playerId !== player?.id
-                    ? (() => {
-                        const id =
-                          party.data?.seats.find(
-                            (seat) => seat.companion?.characterId === character.id,
-                          )?.id ?? character.playerId;
-                        return id ? () => onMention(id) : undefined;
-                      })()
-                    : undefined
-                }
-                onClick={() => setSelectedId(character.id)}
-              />
-              {character.playerId ? controls(character.playerId, true) : null}
-            </li>
-          ))}
-          {unbound.map((member) => (
-            <li key={member.id} className={member.online ? "" : "opacity-50 grayscale"}>
-              <div className="flex items-center gap-2.5 px-2 py-2">
-                <span className="bg-muted flex size-9 items-center justify-center rounded-full">
-                  <UserRound className="size-4" />
-                </span>
-                <span className="truncate text-[13px]">{member.nickname} · 未选角色</span>
-              </div>
-              {controls(member.id, false)}
-            </li>
-          ))}
+          {[...members.values()].map((character) => {
+            const offline = players.some(
+              (member) => member.id === character.playerId && !member.online,
+            );
+            const identity = identityBadge(character.playerId);
+            const isCompanion = !character.playerId && companionCharacterIds.has(character.id);
+            const badge = identity ?? (isCompanion ? "AI 队友" : undefined);
+            const badgeTone = identity ? "primary" : "muted";
+            return (
+              <li key={character.id}>
+                <PartyMember
+                  character={character}
+                  nickname={
+                    players.find((member) => member.id === character.playerId)?.nickname ??
+                    (player && character.playerId === player.id ? player.nickname : undefined)
+                  }
+                  badge={badge}
+                  badgeTone={badgeTone}
+                  offline={offline}
+                  onMention={
+                    onMention && character.playerId !== player?.id
+                      ? (() => {
+                          const id =
+                            party.data?.seats.find(
+                              (seat) => seat.companion?.characterId === character.id,
+                            )?.id ?? character.playerId;
+                          return id ? () => onMention(id) : undefined;
+                        })()
+                      : undefined
+                  }
+                  onClick={() => setSelectedId(character.id)}
+                />
+                {character.playerId ? controls(character.playerId, true) : null}
+              </li>
+            );
+          })}
+          {unbound.map((member) => {
+            const identity = identityBadge(member.id);
+            const label = `${member.nickname} · 未选角色`;
+            return (
+              <li key={member.id}>
+                <div
+                  className={`flex min-w-0 items-center gap-2.5 px-2 py-2 ${member.online ? "" : "opacity-55 grayscale"}`}
+                >
+                  <span
+                    aria-hidden="true"
+                    className="bg-muted text-muted-foreground flex size-9 shrink-0 items-center justify-center rounded-full"
+                  >
+                    <UserRound className="size-4" aria-hidden="true" />
+                  </span>
+                  <div className="min-w-0 flex-1">
+                    <Tooltip content={label} overflowOnly>
+                      <span data-overflow-text className="block truncate text-[13px] leading-tight">
+                        {label}
+                      </span>
+                    </Tooltip>
+                    {identity ? <MemberBadge label={identity} tone="primary" /> : null}
+                  </div>
+                </div>
+                {controls(member.id, false)}
+              </li>
+            );
+          })}
         </ul>
         {action.error ? (
           <p role="alert" className="text-destructive px-2 text-xs">

@@ -88,6 +88,8 @@ test("六位码原生房间：审批与权限、模组图片、身份恢复，�
     assert.equal(hosted.hosting, true);
     assert.equal(host.online.progress(room.id)?.stage, "connected");
     assert.equal(hosted.online?.code, "012345");
+    assert.equal(hosted.online?.connected, true);
+    assert.equal(hosted.online?.reconnecting, false);
     assert.deepEqual(hosted.addresses, []);
     assert.equal((await guest.online.join(coordinator.code)).status, "pending");
     assert.equal(guest.remote(room.id), undefined);
@@ -497,7 +499,7 @@ test("P2P 并发超过 4 张图全部 200 成功、三种断线原因准确传�
     await waitUntil(() => guest.status(room.id).connection === "disconnected");
     assert.equal(guest.status(room.id).disconnectReason, "network");
 
-    // 7. 重新入房，验证 Coordinator 掉线触发 subscribe 通知，且房主关闭 -> host_closed
+    // 7. 重新入房，验证 Coordinator 掉线进入重连态触发 subscribe 通知、保留房间码，恢复后清除重连态，且房主关闭 -> host_closed
     assert.equal((await guest.online.join(coordinator.code)).status, "approved");
     let notified = 0;
     const unsubscribe = host.subscribe(room.id, () => {
@@ -507,6 +509,13 @@ test("P2P 并发超过 4 张图全部 200 成功、三种断线原因准确传�
       coordinator.disconnect();
       await waitUntil(() => host.status(room.id).online?.connected === false);
       assert(notified > 0);
+      assert.equal(host.status(room.id).online?.reconnecting, true);
+      assert.equal(host.status(room.id).online?.code, coordinator.code);
+      coordinator.restore();
+      await waitUntil(() => host.status(room.id).online?.connected === true, 5000);
+      assert.equal(host.status(room.id).online?.reconnecting, false);
+      assert.equal(host.status(room.id).online?.code, coordinator.code);
+      assert.equal(host.status(room.id).online?.error, null);
     } finally {
       unsubscribe();
     }
@@ -523,3 +532,51 @@ test("P2P 并发超过 4 张图全部 200 成功、三种断线原因准确传�
     await fixture.cleanup();
   }
 }, 20_000);
+
+test("Coordinator 重连态 reconnecting 与 onStateChange 在断连、恢复、终态间准确切换", async () => {
+  const fixture = coordinatorFixture();
+  let coordinator: Coordinator | undefined;
+  const snapshots: Array<{ online: boolean; reconnecting: boolean }> = [];
+  const waitUntil = async (predicate: () => boolean, timeoutMs = 2000) => {
+    const deadline = Date.now() + timeoutMs;
+    while (!predicate()) {
+      if (Date.now() > deadline) throw Error("等待条件超时");
+      await Bun.sleep(10);
+    }
+  };
+  try {
+    coordinator = await Coordinator.create(
+      fixture.base,
+      () => {},
+      [],
+      undefined,
+      { reconnectBackoffMs: [25, 40], reconnectWindowMs: 500 },
+      () => {
+        if (coordinator)
+          snapshots.push({ online: coordinator.online, reconnecting: coordinator.reconnecting });
+      },
+    );
+    assert.equal(coordinator.online, true);
+    assert.equal(coordinator.reconnecting, false);
+
+    fixture.disconnect();
+    await waitUntil(() => !coordinator!.online);
+    assert.equal(coordinator.reconnecting, true);
+
+    fixture.restore();
+    await waitUntil(() => coordinator!.online);
+    assert.equal(coordinator.reconnecting, false);
+
+    // 终态断开（404）后不再处于重连中
+    fixture.dropHost(404);
+    await waitUntil(() => !coordinator!.online && !coordinator!.reconnecting);
+    assert.equal(coordinator.reconnecting, false);
+    assert(coordinator.error?.includes("404"));
+    assert(snapshots.some((item) => !item.online && item.reconnecting));
+    assert(snapshots.some((item) => item.online && !item.reconnecting));
+    assert(snapshots.some((item) => !item.online && !item.reconnecting));
+  } finally {
+    coordinator?.close();
+    await fixture.close();
+  }
+}, 10_000);

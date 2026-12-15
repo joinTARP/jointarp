@@ -21,6 +21,10 @@ export const DiceCard = memo(function DiceCard({
   const dice = message.dice;
   const reduced = useReducedMotion();
   const [now, setNow] = useState(Date.now);
+  const [countdownBase, setCountdownBase] = useState(() => ({
+    deadline: dice.deadline,
+    totalSeconds: Math.max(30, Math.ceil((dice.deadline - now) / 1000)),
+  }));
   const [busy, setBusy] = useState(false);
   const [rolled, setRolled] = useState(false);
   const [error, setError] = useState("");
@@ -31,6 +35,11 @@ export const DiceCard = memo(function DiceCard({
   const failed = message.status === "failed";
   const canRoll = pending && player?.id === dice.targetPlayerId;
   const remaining = Math.max(0, Math.ceil((dice.deadline - now) / 1000));
+  const totalSeconds =
+    countdownBase.deadline === dice.deadline
+      ? Math.max(countdownBase.totalSeconds, remaining)
+      : Math.max(30, remaining);
+  const progress = totalSeconds > 0 ? Math.min(1, Math.max(0, remaining / totalSeconds)) : 0;
   const { count, sides, modifier } = parseDice(dice.expression);
   const phase: DiceTrayPhase = pending
     ? busy || rolled || remaining === 0
@@ -41,10 +50,20 @@ export const DiceCard = memo(function DiceCard({
       : "settled";
   useEffect(() => {
     if (!pending) return;
-    setNow(Date.now());
+    const current = Date.now();
+    setNow(current);
+    setCountdownBase((prev) => {
+      const initial = Math.max(30, Math.ceil((dice.deadline - current) / 1000));
+      if (prev.deadline === dice.deadline) {
+        return initial > prev.totalSeconds
+          ? { deadline: dice.deadline, totalSeconds: initial }
+          : prev;
+      }
+      return { deadline: dice.deadline, totalSeconds: initial };
+    });
     const timer = setInterval(() => setNow(Date.now()), 200);
     return () => clearInterval(timer);
-  }, [pending]);
+  }, [pending, dice.deadline]);
   useLayoutEffect(() => {
     if (pending || failed || !dice.resolvedAt || animated.current) return;
     animated.current = true;
@@ -147,7 +166,7 @@ export const DiceCard = memo(function DiceCard({
         <div className="bg-muted mt-4 h-1 overflow-hidden rounded-full" aria-hidden="true">
           <motion.div
             className="bg-primary/50 h-full origin-left"
-            animate={{ scaleX: remaining / 30 }}
+            animate={{ scaleX: progress }}
             transition={{ duration: reduced ? 0 : 0.3, ease: "linear" }}
           />
         </div>

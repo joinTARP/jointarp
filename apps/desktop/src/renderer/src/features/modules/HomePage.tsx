@@ -1,8 +1,7 @@
 import { useQuery } from "@tanstack/react-query";
 
 import { desktopOrpc } from "../../desktop-rpc";
-import { LanJoin } from "../sessions/LanRoom";
-import { RecentJoinedRooms } from "../sessions/LanRoom";
+import { LanJoin, RecentJoinedRooms } from "../sessions/LanRoom";
 import { RoomList } from "../sessions/RoomList";
 import { ModuleCardList } from "./ModuleCardList";
 
@@ -17,7 +16,10 @@ export function HomePage({ section = "home" }: { section?: "home" | "modules" })
     <>
       {!isLibrary ? (
         <>
-          <LanJoin />
+          <div className="mb-6 flex flex-wrap items-center justify-between gap-3">
+            <p className="text-muted-foreground text-sm">开始或加入一场冒险</p>
+            <LanJoin />
+          </div>
           <RoomList />
           <RecentJoinedRooms />
         </>

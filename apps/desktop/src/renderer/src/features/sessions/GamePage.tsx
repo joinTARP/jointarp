@@ -24,6 +24,7 @@ import {
 } from "../../components/ui/dialog";
 import { LoadingIndicator } from "../../components/ui/loading-indicator";
 import { ScrollAreaPane } from "../../components/ui/scroll-area";
+import { Tooltip } from "../../components/ui/tooltip";
 import { desktopOrpc, desktopRpc } from "../../desktop-rpc";
 import { useMapUi } from "../maps/map-ui";
 import { MapDialog, MapPanel } from "../maps/MapPanel";
@@ -32,7 +33,7 @@ import { CharacterSummary } from "./CharacterSummary";
 import { ChatPanel, type ChatPanelHandle } from "./ChatPanel";
 import { GameParty } from "./GameParty";
 import { GameToolDialog } from "./GameToolDialog";
-import { LanRoom, ReconnectRoom } from "./LanRoom";
+import { LanRoom, ReconnectRoom, RoomLanBanner } from "./LanRoom";
 import { RoomDocumentScope } from "./room-document";
 import { RoomNotes } from "./RoomNotes";
 import { useRoomLaunch, useRoomSession } from "./use-room-state";
@@ -79,6 +80,8 @@ export function GamePage() {
   const panelId = useId();
   const [chatStatusSlot, setChatStatusSlot] = useState<HTMLDivElement | null>(null);
   const [confirmLeave, setConfirmLeave] = useState(false);
+  const [slowBoot, setSlowBoot] = useState(false);
+  const [cancelingBoot, setCancelingBoot] = useState(false);
   useEffect(() => {
     const desktop = window.desktopEvents;
     desktop?.setGamePage(true);
@@ -110,10 +113,25 @@ export function GamePage() {
   const chatPending = session.isSuccess && active && !launch.isPending && !chatSettled;
   const booting = (shellPending || chatPending) && !session.error && !launch.error;
   const syncProgress = lan.data?.syncProgress;
+  const syncRatio =
+    syncProgress && syncProgress.total > 0
+      ? Math.min(
+          1,
+          Math.max(
+            0,
+            syncProgress.totalBytes > 0
+              ? syncProgress.bytes / syncProgress.totalBytes
+              : syncProgress.completed / syncProgress.total,
+          ),
+        )
+      : null;
+  const syncPercent = syncRatio === null ? null : Math.round(syncRatio * 100);
   const bootLabel =
     syncProgress && syncProgress.total > 0
       ? `正在同步模组（${syncProgress.completed}/${syncProgress.total}，${formatBytes(syncProgress.bytes)} / ${formatBytes(syncProgress.totalBytes)}）…`
       : "正在读取冒险…";
+  const showBootCancel = Boolean(lan.data?.remote || syncProgress || slowBoot);
+  const roomTitle = session.data?.room.name?.trim() || "聊天";
   const coverStage = atGate;
 
   const seenRoom = useRef(roomId);
@@ -123,11 +141,27 @@ export function GamePage() {
     setAtGate(false);
     setChatSettled(false);
     setEntranceSettled(false);
+    setSlowBoot(false);
+    setCancelingBoot(false);
   }
   const finishBoot = useCallback((lobby: boolean) => {
     setAtGate(lobby);
     setChatSettled(true);
   }, []);
+  useEffect(() => {
+    if (!booting) {
+      setSlowBoot(false);
+      return;
+    }
+    const timer = setTimeout(() => setSlowBoot(true), 2500);
+    return () => clearTimeout(timer);
+  }, [booting, roomId]);
+  const cancelBoot = async () => {
+    if (cancelingBoot) return;
+    setCancelingBoot(true);
+    await desktopRpc.lan.stop({ roomId }).catch(() => undefined);
+    void navigate({ to: "/" });
+  };
   useEffect(() => {
     if (booting) return;
     const frame = requestAnimationFrame(() => setEntranceSettled(true));
@@ -272,7 +306,7 @@ export function GamePage() {
                   size="icon"
                   className={`h-11 w-full rounded-xl ${settingsPage ? "bg-sidebar-accent text-sidebar-accent-foreground" : "text-muted-foreground"}`}
                   aria-label="冒险设置"
-                  tooltip="冒险设置"
+                  tooltip={lan.data?.remote ? "冒险设置 · 仅房主可管理" : "冒险设置"}
                   aria-haspopup="dialog"
                   aria-expanded={settingsPage}
                   onClick={openRoomSettings}
@@ -288,7 +322,9 @@ export function GamePage() {
                     <DialogDescription>
                       {lan.data?.remote
                         ? "退出后断开房间连接，可从首页记录重新加入；未被移除时无需重复审核。存档保存在房主电脑。"
-                        : "这段冒险会保持进行中。退出会停止联机，其他玩家将断开连接。"}
+                        : lan.data?.hosting
+                          ? "这段冒险会保持进行中。退出会停止联机，其他玩家将断开连接。"
+                          : "这段冒险会保持进行中，随时可以回到这里继续。"}
                     </DialogDescription>
                   </DialogHeader>
                   <DialogFooter>
@@ -312,9 +348,17 @@ export function GamePage() {
                 inert={(coverStage && !session.error && !launch.error) || undefined}
                 className={`relative flex shrink-0 items-center gap-3 overflow-hidden pr-14 motion-reduce:transition-none ${entranceSettled ? "transition-[height,opacity] duration-500 ease-out" : ""} ${collapsed ? "pl-32" : "pl-5"} ${coverStage ? "h-0 opacity-0" : "h-12 opacity-100"}`}
               >
-                <h1 className="max-w-[50%] min-w-0 truncate text-xs font-medium">聊天</h1>
+                <Tooltip content={roomTitle} overflowOnly>
+                  <h1
+                    data-overflow-text
+                    className="max-w-[50%] min-w-0 truncate text-xs font-medium"
+                  >
+                    {roomTitle}
+                  </h1>
+                </Tooltip>
                 <div ref={setChatStatusSlot} className="max-w-[70%] min-w-0" />
               </header>
+              <RoomLanBanner roomId={roomId} insetTop={coverStage} />
               <div className="flex min-h-0 min-w-0 flex-1 flex-col">
                 {session.error || (launch.data === undefined && launch.error) ? (
                   <div role="alert" className="p-8">
@@ -473,8 +517,35 @@ export function GamePage() {
           </div>
           <Outlet />
           {booting ? (
-            <div className="bg-background absolute inset-0 z-[80] grid place-items-center">
-              <LoadingIndicator label={bootLabel} />
+            <div className="bg-background absolute inset-0 z-[80] grid place-items-center p-6">
+              <div className="flex flex-col items-center gap-3">
+                <LoadingIndicator label={bootLabel} />
+                {syncRatio !== null && syncPercent !== null ? (
+                  <div
+                    role="progressbar"
+                    aria-label="模组同步进度"
+                    aria-valuenow={syncPercent}
+                    aria-valuemin={0}
+                    aria-valuemax={100}
+                    className="bg-muted h-1.5 w-64 max-w-[calc(100vw-4rem)] overflow-hidden rounded-full"
+                  >
+                    <div
+                      className="bg-primary h-full rounded-full transition-[width] duration-300 motion-reduce:transition-none"
+                      style={{ width: `${syncRatio * 100}%` }}
+                    />
+                  </div>
+                ) : null}
+                {showBootCancel ? (
+                  <Button
+                    variant="outline"
+                    size="sm"
+                    disabled={cancelingBoot}
+                    onClick={() => void cancelBoot()}
+                  >
+                    {cancelingBoot ? "正在返回…" : "取消并返回首页"}
+                  </Button>
+                ) : null}
+              </div>
             </div>
           ) : null}
         </main>
