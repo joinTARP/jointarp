@@ -71,6 +71,29 @@ test("当前消息流式播放时预先合成下一条，结束后直接播放�
   assert.equal(player.getSnapshot().status, "idle");
 });
 
+test("预取的音频停止后才完成播放，不覆盖新试听的状态", async () => {
+  const releases: (() => void)[] = [];
+  const player = new SpeechPlayer({
+    async synthesize() {
+      return audio;
+    },
+    play: () => new Promise((resolve) => releases.push(resolve)),
+  });
+  player.enqueue({ owner: "room", key: "1", text: "当前" });
+  player.enqueue({ owner: "room", key: "2", text: "预取" });
+  await tick();
+  releases.shift()!();
+  await tick();
+  assert.equal(player.getSnapshot().key, "2");
+  player.replace({ owner: "preview", key: "3", text: "试听" });
+  await tick();
+  releases.shift()!();
+  await tick();
+  assert.equal(player.getSnapshot().key, "3");
+  assert.equal(player.getSnapshot().status, "playing");
+  releases.shift()!();
+});
+
 test("停止播放会同时取消下一条的预取合成", async () => {
   let nextSignal!: AbortSignal;
   let finishNext!: (value: TtsAudio) => void;

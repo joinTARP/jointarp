@@ -14,7 +14,7 @@ TARP（the agentic roleplaying）是 Electrobun、Bun、React、Vite 和 TypeScr
 
 ## 本地开发
 
-开发环境要求 Bun 1.4.0 或更新版本，具体约束见 `package.json`。桌面仓库保留 TypeScript 7 和 Oxfmt。
+开发环境要求 Bun 1.4.5 或更新版本，具体约束见 `package.json`。类型检查与格式化使用 Bun 内置的 `bun check` 和 `bun fmt`，沿用现有的 TypeScript 和 Oxfmt 配置。
 
 在 `apps/desktop/` 中安装 workspace 依赖并启动桌面应用：
 
@@ -25,7 +25,7 @@ bun run dev
 
 本目录是 `@jointarp/desktop` workspace 子包。依赖在 monorepo 根目录统一安装，仅维护根级 `bun.lock`；需要按锁文件安装时从根目录运行 `bun install --frozen-lockfile`。本页桌面命令在 `apps/desktop/` 执行。
 
-首次运行构建、开发或类型检查时，`electrobun prepare` 下载固定的 Electrobun 2.0.4 devkit、配套 Hutch 和 Bun 1.4.0，生成忽略提交的 `.hutch/devkit/`。开发机器的 Bun 负责 workspace 和脚本，随桌面分发的 Bun 由 Electrobun 固定，两者独立。所有依赖仍从仓库根目录安装，仅维护根级 `bun.lock`；`hutch.config.ts` 明确使用 Bun，不生成 `hutch.lock`。
+首次运行构建、开发或类型检查时，`electrobun prepare` 下载固定的 Electrobun 2.0.4 devkit、配套 Hutch 和应用内嵌的 Bun 1.4.0 运行时，生成忽略提交的 `.hutch/devkit/`。开发机器的 Bun 负责 workspace 和脚本，随桌面分发的 Bun 由 Electrobun 固定，两者独立。所有依赖仍从仓库根目录安装，仅维护根级 `bun.lock`；`hutch.config.ts` 明确使用 Bun，不生成 `hutch.lock`。
 
 `dev` 使用 Vite 页面热更新，Electrobun 监听主进程与共享包源码并重启应用。发布页面固定从 `views://main/index.html` 加载，不接受开发服务器地址。
 
@@ -50,7 +50,7 @@ bun run dist
 
 测试使用 Bun 内置的 `bun:test`。日常迭代先用 `bun run test:changed` 执行当前 Git 改动影响的测试，或用 `bun run test <文件路径>` 指定功能范围。本目录的 `bun run test` 执行桌面测试；完整平台回归从仓库根目录执行 `bun run test`，包含游戏核心与模组包。模组验收在对应的独立仓库运行，见其 README。测试维护边界见[测试维护](../../docs/测试维护.md)。
 
-Git 钩子由 monorepo 根目录的 [simple-git-hooks](https://github.com/toplenboren/simple-git-hooks) 管理。从根目录运行 `bun install` 会安装钩子，提交前由 [lint-staged](https://github.com/lint-staged/lint-staged) 调用 Oxfmt 格式化暂存文件，并把格式化结果重新暂存。
+Git 钩子由 monorepo 根目录的 [simple-git-hooks](https://github.com/toplenboren/simple-git-hooks) 管理。从根目录运行 `bun install` 会安装钩子，提交前由 [lint-staged](https://github.com/lint-staged/lint-staged) 调用 `bun fmt` 格式化暂存文件，并把格式化结果重新暂存。
 
 ## 打包与分发
 

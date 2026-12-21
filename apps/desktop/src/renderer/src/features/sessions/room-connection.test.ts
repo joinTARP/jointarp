@@ -185,10 +185,8 @@ test("新冒险初始手动模式可读取，新通知不被迟到响应、重�
   }
 });
 
-test("事件流过期后刷新已加载旧消息和离线新增消息，分页期间的新通知不丢失", async () => {
-  const f = fixture();
-  const roomId = f.state.sections.room.id;
-  const message = (sequence: number): Extract<ChatMessage, { kind: "player" }> => ({
+function playerMessage(roomId: string, sequence: number): Extract<ChatMessage, { kind: "player" }> {
+  return {
     id: randomUUID(),
     roomId,
     sequence,
@@ -201,7 +199,63 @@ test("事件流过期后刷新已加载旧消息和离线新增消息，分页�
     status: "complete",
     chatOnly: false,
     ...(sequence === 1 ? { pendingAgent: true } : {}),
+  };
+}
+
+test("未加载的旧行动转为聊天时，向前翻页仍能读到中间全部消息", async () => {
+  const f = fixture();
+  const roomId = f.state.sections.room.id;
+  const chat = new RoomConnection(f.client, roomId, f.localModule).chat;
+  const page = await f.client.chat.history({ roomId });
+  const messages = [1, 2, 3, 4].map((sequence) => playerMessage(roomId, sequence));
+  const action = messages[0];
+  chat.initialize({
+    ...page,
+    messages: [messages[3]],
+    hasMore: true,
+    pendingMessageIds: [action.id],
   });
+  chat.applyEvent({
+    type: "message",
+    cursor: 1,
+    message: { ...action, revision: 2, chatOnly: true, pendingAgent: undefined },
+  });
+  f.client.chat.history = async ({ beforeSequence }) => {
+    const older = messages.filter((item) => item.sequence < beforeSequence!);
+    return { ...page, messages: older.slice(-2), hasMore: older.length > 2 };
+  };
+  await chat.loadOlder();
+  await chat.loadOlder();
+  const snapshot = chat.getSnapshot();
+  assert.deepEqual(
+    snapshot.messages.map((item) => item.sequence),
+    [1, 2, 3, 4],
+  );
+  assert.deepEqual(snapshot.pendingMessageIds, []);
+  assert.equal(snapshot.hasMore, false);
+});
+
+test("重连时历史分页重复返回同一页会停止读取并保留当前记录", async () => {
+  const f = fixture();
+  const roomId = f.state.sections.room.id;
+  const chat = new RoomConnection(f.client, roomId, f.localModule).chat;
+  const page = await f.client.chat.history({ roomId });
+  const first = playerMessage(roomId, 1);
+  chat.initialize({ ...page, messages: [first] });
+  const repeated = { ...page, messages: [playerMessage(roomId, 2)], hasMore: true };
+  let requests = 0;
+  f.client.chat.history = async () => {
+    if (++requests > 2) throw new Error("分页陷入循环");
+    return repeated;
+  };
+  await assert.rejects(chat.refresh(new AbortController().signal), /聊天历史分页未向前推进/);
+  assert.deepEqual(chat.getSnapshot().messages, [first]);
+});
+
+test("事件流过期后刷新已加载旧消息和离线新增消息，分页期间的新通知不丢失", async () => {
+  const f = fixture();
+  const roomId = f.state.sections.room.id;
+  const message = (sequence: number) => playerMessage(roomId, sequence);
   let messages = Array.from({ length: 25 }, (_, i) => message(i + 1));
   const staleMessage = messages[0];
   let streamId = randomUUID();

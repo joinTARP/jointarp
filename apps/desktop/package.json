@@ -9,9 +9,9 @@
   "scripts": {
     "dev": "bun run scripts/desktop.ts dev",
     "build": "bun run scripts/desktop.ts build",
-    "typecheck": "bun run prepare:desktop && bun --bun x --no-install tsc --noEmit",
-    "fmt": "oxfmt",
-    "fmt:check": "oxfmt --check",
+    "typecheck": "bun run prepare:desktop && bun check --no-script --all",
+    "fmt": "bun fmt --no-script",
+    "fmt:check": "bun fmt --no-script --check",
     "test": "bun ../../scripts/test.ts --scope @jointarp/desktop",
     "test:changed": "bun ../../scripts/test.ts --scope @jointarp/desktop --changed",
     "preview": "electrobun dev",
@@ -87,6 +87,6 @@
     "werift": "^0.25.2"
   },
   "engines": {
-    "bun": ">=1.4.0"
+    "bun": ">=1.4.5"
   }
 }

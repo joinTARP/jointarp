@@ -36,7 +36,7 @@ import { firstBlocked, pointInPolygon, wallSegments } from "@jointarp/module/map
 
 import { previewSight } from "../../renderer/src/features/modules/map-inspector-sight";
 for (const ext of ["toml", "json"])
-  test(ext + " 空地图建两室，切门保存后开门通行并恢复视线", async () => {
+  test(ext + " 空地图建两室，切门后独立微调门端点，保存后开门通行并恢复视线", async () => {
     const root = await mkdtemp(join(tmpdir(), "map-room-"));
     try {
       const path = "maps/test." + ext,
@@ -73,9 +73,12 @@ for (const ext of ["toml", "json"])
           ],
         },
         { kind: "door", wall: 1, segment: 0, start: 0.4, end: 0.6 },
+        { layer: "doors", index: 0, vertex: 0, at: [50, 35] },
       ]);
       const { config, revision } = openMapEdit(root, path);
       const door = config.doors[0];
+      expect(door.from).toEqual([50, 35]);
+      expect(config.walls[1].points[1]).toEqual([50, 40]);
       expect(config.walls.length).toBe(3);
       const route = [
         [25, 50],

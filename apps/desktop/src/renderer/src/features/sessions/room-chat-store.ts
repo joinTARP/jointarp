@@ -35,6 +35,8 @@ export class RoomChatStore {
   private submissionModeKnown = false;
   private listeners = new Set<() => void>();
   private historyRequest?: Promise<ChatMessage[]>;
+  // 实时通知可能更新尚未翻到的旧行动，只有历史页能推进分页边界。
+  private beforeSequence?: number;
   private historyEpoch = 0;
   private refreshRequest?: Promise<Awaited<ReturnType<GameClient["chat"]["history"]>>>;
   constructor(
@@ -53,6 +55,7 @@ export class RoomChatStore {
     for (const listener of this.listeners) listener();
   }
   initialize(page: Omit<RoomChatSnapshot, "initialized">) {
+    this.beforeSequence = page.messages[0]?.sequence;
     const submissionMode = this.acceptSubmissionMode(page.submissionMode);
     this.publish({
       messages: page.messages,
@@ -69,6 +72,7 @@ export class RoomChatStore {
   }
   reset() {
     this.historyEpoch++;
+    this.beforeSequence = undefined;
     this.submissionModeKnown = false;
     this.publish(emptyRoomChat());
   }
@@ -80,15 +84,16 @@ export class RoomChatStore {
       const first = await this.client.chat.history({ roomId: this.roomId, limit: 100 }, { signal });
       signal.throwIfAborted();
       let page = first;
-      let messages = page.messages;
+      const older: ChatMessage[] = [];
       while (
         oldestLoaded !== undefined &&
         page.hasMore &&
         page.messages[0] &&
         page.messages[0].sequence > oldestLoaded
       ) {
+        const beforeSequence = page.messages[0].sequence;
         page = await this.client.chat.history(
-          { roomId: this.roomId, limit: 100, beforeSequence: page.messages[0].sequence },
+          { roomId: this.roomId, limit: 100, beforeSequence },
           { signal },
         );
         signal.throwIfAborted();
@@ -98,10 +103,14 @@ export class RoomChatStore {
             data: { reason: "CHAT_RESYNC_REQUIRED" },
           });
         if (!page.messages.length) break;
-        messages = mergeMessages(messages, page.messages);
+        if (page.messages[0].sequence >= beforeSequence)
+          throw new Error("聊天历史分页未向前推进，请重新同步");
+        older.push(...page.messages);
       }
-      if (epoch === this.historyEpoch)
+      if (epoch === this.historyEpoch) {
+        const messages = older.length ? mergeMessages(first.messages, older) : first.messages;
         this.initialize({ ...first, messages, hasMore: page.hasMore });
+      }
       return first;
     })();
     this.refreshRequest = request;
@@ -169,8 +178,8 @@ export class RoomChatStore {
     await this.refreshRequest;
     // 所有面板共享分页边界；等待另一个面板加载时不发出重复请求。
     if (this.historyRequest) return this.historyRequest;
-    if (!this.state.hasMore || !this.state.messages.length) return [];
-    const beforeSequence = this.state.messages[0].sequence;
+    const beforeSequence = this.beforeSequence;
+    if (!this.state.hasMore || beforeSequence === undefined) return [];
     const epoch = this.historyEpoch;
     const request = (async () => {
       const page = await this.client.chat.history(
@@ -178,6 +187,7 @@ export class RoomChatStore {
         { signal },
       );
       if (signal?.aborted || epoch !== this.historyEpoch) return [];
+      this.beforeSequence = page.messages[0]?.sequence;
       this.publishMessages(
         mergeMessages(this.state.messages, page.messages),
         page.messages.map((message) => message.id),

@@ -8,14 +8,14 @@ TARP 是一款由 AI 主持的文字角色扮演应用。支持 AI 队友、自�
 
 ## 本地开发
 
-需要 Bun 1.4.0 或更新版本，在仓库根目录运行：
+需要 Bun 1.4.5 或更新版本，在仓库根目录运行：
 
 ```sh
 bun install --frozen-lockfile
 bun run dev
 ```
 
-本仓库使用 Bun workspace，仅维护根级 `bun.lock`。桌面应用位于 `apps/desktop/`，共享代码与模组 CLI 位于 `packages/`。
+本仓库使用 Bun workspace，仅维护根级 `bun.lock`。根目录的 `bun run typecheck` 会用 `bun check` 检查所有工作区，`bun run fmt:check` 可检查全仓格式。桌面应用位于 `apps/desktop/`，共享代码与模组 CLI 位于 `packages/`。
 
 [桌面开发](apps/desktop/README.md) · [模组 CLI](packages/module-cli/README.md) · [开发文档](docs/README.md) · [测试维护](docs/测试维护.md) · [发布流程](docs/发布流程.md)
 

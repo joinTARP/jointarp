@@ -5,6 +5,7 @@ import { structuredFile } from "@jointarp/core/node/storage/structured-file";
 import type { McpStatus } from "@shared/mcp";
 import { z } from "zod";
 
+import { createSerialQueue } from "../serial-queue";
 import type { PlaytestService } from "./playtest";
 import { startPlaytestMcp } from "./server";
 
@@ -20,7 +21,7 @@ export class McpService {
   private settings?: Settings;
   private server?: Awaited<ReturnType<typeof startPlaytestMcp>>;
   private connection?: { url: string; headers: { Authorization: string } };
-  private queue: Promise<unknown> = Promise.resolve();
+  private readonly serial = createSerialQueue();
   private closing = false;
   private status: McpStatus = {
     enabled: false,
@@ -46,17 +47,12 @@ export class McpService {
       directoryMode: 0o700,
     });
   }
-  private serialize<T>(operation: () => Promise<T>) {
-    const next = this.queue.then(operation, operation);
-    this.queue = next.catch(() => {});
-    return next;
-  }
   get(): McpStatus {
     return { ...this.status };
   }
 
   initialize() {
-    return this.serialize(async () => {
+    return this.serial(async () => {
       try {
         this.settings = await this.file().read();
         this.status.enabled = this.settings.enabled;
@@ -69,7 +65,7 @@ export class McpService {
   }
   setEnabled(enabled: boolean) {
     if (this.closing) return Promise.reject(new Error("应用正在退出"));
-    return this.serialize(async () => {
+    return this.serial(async () => {
       this.settings ??= await this.file().read();
       const next = { ...this.settings, enabled };
       await this.file().write(next);
@@ -150,6 +146,6 @@ export class McpService {
   }
   close() {
     this.closing = true;
-    return this.serialize(() => this.stop());
+    return this.serial(() => this.stop());
   }
 }
