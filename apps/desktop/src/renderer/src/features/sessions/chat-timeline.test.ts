@@ -399,3 +399,100 @@ test("失败骰子不显示点数、倒计时或可操作按钮，完成结果�
   assert.ok(completed.includes("掷骰结果"));
   assert.ok(completed.includes("18 = 18"));
 });
+
+test("队友流式实时分段展开、提前展示行动蓝旗，并保持终态权威字段", () => {
+  const companion = (
+    text: string,
+    overrides: Partial<Extract<ChatMessage, { kind: "assistant" }>> = {},
+  ): Extract<ChatMessage, { kind: "assistant" }> => ({
+    ...player("companion-msg", 1),
+    kind: "assistant",
+    senderId: "companion",
+    companionId: "companion",
+    nickname: "向导",
+    chatOnly: undefined,
+    status: "running",
+    agentMessages: [native(text)],
+    ...overrides,
+  });
+  const render = (
+    message: Extract<ChatMessage, { kind: "assistant" }>,
+    mentionTargetIds?: ReadonlySet<string>,
+  ) =>
+    renderToStaticMarkup(
+      createElement(
+        TooltipProvider,
+        null,
+        createElement(MessageEntry, {
+          message,
+          grouped: false,
+          speechOwner: "room",
+          speechId: message.id,
+          speechEnabled: false,
+          onOpenCharacterCard: () => {},
+          onQuickMention: () => {},
+          mentionTargetIds,
+          resolveNpcPortrait: () => undefined,
+        }),
+      ),
+    );
+
+  // 1. 仅输出 <message action> 时，运行态即渲染行动蓝旗
+  const actionOnly = render(companion("<message action>\n推开石门\n"));
+  assert.equal((actionOnly.match(/<article\b/g) ?? []).length, 1);
+  assert.equal((actionOnly.match(/aria-label="行动"/g) ?? []).length, 1);
+  assert.ok(actionOnly.includes("推开石门"));
+
+  // 2. 同时输出 <message chat> 与 <message action> 时，运行态即展开为两条独立气泡（上无蓝旗、下有蓝旗）
+  const split = render(
+    companion("<message chat>\n我来开路。\n</message>\n<message action>\n推开石门"),
+  );
+  const articles = split.split("<article").slice(1);
+  assert.equal(articles.length, 2);
+  assert.ok(articles[0].includes("我来开路。"));
+  assert.doesNotMatch(articles[0], /aria-label="行动"/);
+  assert.ok(articles[1].includes("推开石门"));
+  assert.match(articles[1], /aria-label="行动"/);
+
+  // 3. 含点名的 <message action> 在流式态降级为聊天，不误显蓝旗
+  const mentioned = render(companion("<message action>\n[@主持](#mention/agent) 这道门有锁吗？"));
+  assert.equal((mentioned.match(/<article\b/g) ?? []).length, 1);
+  assert.doesNotMatch(mentioned, /aria-label="行动"/);
+  assert.ok(mentioned.includes("这道门有锁吗？"));
+
+  // 传入 mentionTargetIds 时，仅合法目标 ID 触发降级，未知/伪造 ID 保持行动
+  const fakeMention = render(
+    companion("<message action>\n[@未知](#mention/fake-id) 推开石门"),
+    new Set(["agent"]),
+  );
+  assert.match(fakeMention, /aria-label="行动"/);
+  const knownMention = render(
+    companion("<message action>\n[@主持](#mention/agent) 这道门有锁吗？"),
+    new Set(["agent"]),
+  );
+  assert.doesNotMatch(knownMention, /aria-label="行动"/);
+
+  // 4. 刚吐出 <message action> 标签但正文仍为空时不闪出空白行动气泡
+  const emptyAction = render(companion("<message action>\n"));
+  assert.equal((emptyAction.match(/<article\b/g) ?? []).length, 1);
+  assert.doesNotMatch(emptyAction, /aria-label="行动"/);
+  assert.ok(emptyAction.includes("正在思考"));
+
+  const chatThenEmptyAction = render(
+    companion("<message chat>\n先等一下。\n</message>\n<message action>\n   \n"),
+  );
+  assert.equal((chatThenEmptyAction.match(/<article\b/g) ?? []).length, 1);
+  assert.doesNotMatch(chatThenEmptyAction, /aria-label="行动"/);
+  assert.ok(chatThenEmptyAction.includes("先等一下。"));
+
+  // 5. 结束后已保存为 chatOnly: true（如撤回行动）的消息保持按权威字段渲染
+  const withdrawn = render(
+    companion("<message action>\n推开石门\n</message>", {
+      status: "complete",
+      chatOnly: true,
+    }),
+  );
+  assert.equal((withdrawn.match(/<article\b/g) ?? []).length, 1);
+  assert.doesNotMatch(withdrawn, /aria-label="行动"/);
+  assert.ok(withdrawn.includes("推开石门"));
+});

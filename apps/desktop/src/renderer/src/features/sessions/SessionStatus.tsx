@@ -99,6 +99,10 @@ function UsageDetails({
   const contextRatio = current?.contextWindow
     ? (current.contextTokens ?? 0) / current.contextWindow
     : 0;
+  const remainingContext =
+    current?.contextWindow && current.contextTokens !== null
+      ? Math.max(0, current.contextWindow - current.contextTokens)
+      : null;
   const cacheBase = totals.input + totals.cacheRead;
   const cacheRate = cacheBase > 0 ? totals.cacheRead / cacheBase : 0;
   const statusLabel = compacting
@@ -153,6 +157,12 @@ function UsageDetails({
                 {current.contextWindow && current.contextTokens !== null
                   ? percent(contextRatio)
                   : "—"}
+                {remainingContext !== null ? (
+                  <span className="text-muted-foreground text-sm font-normal">
+                    {" "}
+                    · 剩余 {formatTokens(remainingContext)}
+                  </span>
+                ) : null}
               </p>
             </div>
             <div>
@@ -243,7 +253,9 @@ function UsageDetails({
         </div>
         <p className="text-muted-foreground mt-6 border-t pt-4 text-xs leading-5">
           {current
-            ? "上下文采用最近一次有用量的模型请求，按输入与缓存读取之和显示；压缩后等待下次调用返回新读数。"
+            ? current.contextManagedExternally
+              ? "ACP 后端优先采用外部 CLI 上报的上下文占用与窗口容量；"
+              : "上下文采用最近一次有用量的模型请求，按输入与缓存读取之和显示；压缩后等待下次调用返回新读数。"
             : ""}
           缓存命中率为缓存读取 ÷（输入 + 缓存读取）。仅显示服务商实际返回的用量。
         </p>
@@ -277,10 +289,13 @@ function SessionStatusContent({
   const action = (actor: SessionActorMetrics) => {
     const pending = compactingActorId === actor.id;
     const selected = compact.variables === actor.id;
+    const externalContext = actor.current.contextManagedExternally === true;
     return (
       <div className="relative mt-5 flex flex-wrap items-center justify-between gap-3 border-t pt-4">
         <div className="text-muted-foreground flex-1 text-xs leading-5">
-          {selected && compact.error ? (
+          {externalContext ? (
+            <p>当前使用外部 ACP CLI 托管上下文，暂不支持查看完整上下文或手动压缩。</p>
+          ) : selected && compact.error ? (
             <p role="alert" className="text-destructive">
               {compact.error.message}
             </p>
@@ -301,14 +316,25 @@ function SessionStatusContent({
             </p>
           )}
         </div>
-        <Button variant="outline" size="sm" onClick={() => setContextActor(actor)}>
+        <Button
+          variant="outline"
+          size="sm"
+          disabled={externalContext}
+          onClick={() => setContextActor(actor)}
+        >
           <Braces className="size-3.5" />
           查看上下文
         </Button>
         <Button
           variant="outline"
           size="sm"
-          disabled={!active || running || Boolean(compactingActorId) || actor.totals.attempts === 0}
+          disabled={
+            externalContext ||
+            !active ||
+            running ||
+            Boolean(compactingActorId) ||
+            actor.totals.attempts === 0
+          }
           onClick={() => compact.mutate(actor.id)}
         >
           {pending ? (

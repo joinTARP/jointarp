@@ -1,10 +1,123 @@
 import { it, onTestFinished } from "bun:test";
 import { strict as assert } from "node:assert";
-import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { chmod, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
 import { LocalGameSettings } from "./local-settings";
+
+it("检测到 agy 时注册托管 Antigravity，且不创建凭据文件", async () => {
+  const root = await mkdtemp(join(tmpdir(), "tarp-agy-settings-"));
+  onTestFinished(() => rm(root, { recursive: true, force: true }));
+  const agyCli = join(root, "agy");
+  await writeFile(agyCli, "#!/bin/sh\n");
+  await chmod(agyCli, 0o755);
+  const previousPiAgentDir = process.env.PI_CODING_AGENT_DIR;
+  const settings = new LocalGameSettings(root, { agyCli });
+  const provider = (await settings.get()).providers.find((item) => item.id === "antigravity");
+  assert.equal(provider?.managed, true);
+  assert.equal(provider?.hasKey, true);
+  const model = (await settings.availableModels()).find((item) => item.provider === "antigravity");
+  assert.ok(model);
+  const connected = await settings.connect({
+    provider: "antigravity",
+    custom: false,
+  });
+  assert.equal(connected.providers.find((item) => item.id === "antigravity")?.managed, true);
+  await settings.setDefaultModel(model.provider, model.model);
+  assert.equal((await settings.credentialsFor(model)).config.provider, "antigravity");
+  await settings.close();
+  assert.equal(process.env.PI_CODING_AGENT_DIR, previousPiAgentDir);
+});
+
+it("检测到 grok 时注册托管 Grok Build ACP", async () => {
+  const root = await mkdtemp(join(tmpdir(), "tarp-grok-settings-"));
+  onTestFinished(() => rm(root, { recursive: true, force: true }));
+  const grokCli = join(root, "grok");
+  await writeFile(grokCli, "#!/bin/sh\n");
+  await chmod(grokCli, 0o755);
+  const settings = new LocalGameSettings(root, { grokCli });
+  const provider = (await settings.get()).providers.find((item) => item.id === "grok-build");
+  assert.deepEqual(provider, {
+    id: "grok-build",
+    name: "Grok Build",
+    custom: false,
+    hasKey: true,
+    managed: true,
+  });
+  assert.ok((await settings.availableModels()).some((item) => item.provider === "grok-build"));
+  await settings.close();
+});
+
+it("快速模式能力标识仅对支持模型输出，并持久化与透传 fast", async () => {
+  const root = await mkdtemp(join(tmpdir(), "tarp-fast-settings-"));
+  onTestFinished(() => rm(root, { recursive: true, force: true }));
+  const grokCli = join(root, "grok");
+  await writeFile(
+    grokCli,
+    `#!${process.execPath}
+const readline = require("node:readline");
+const rl = readline.createInterface({ input: process.stdin });
+rl.on("line", (line) => {
+  if (!line.trim()) return;
+  const msg = JSON.parse(line);
+  if (msg.method === "initialize") {
+    process.stdout.write(JSON.stringify({
+      jsonrpc: "2.0",
+      id: msg.id,
+      result: {
+        protocolVersion: 1,
+        _meta: {
+          modelState: {
+            availableModels: [
+              { modelId: "grok-fast", name: "Grok Fast", _meta: { modelOptions: [{ id: "fast", name: "Speed", kind: "boolean", values: [{ value: "false", name: "Standard" }, { value: "true", name: "Fast" }] }] } },
+              { modelId: "grok-normal", name: "Grok Normal", _meta: {} }
+            ]
+          }
+        }
+      }
+    }) + "\\n");
+  }
+});
+`,
+  );
+  await chmod(grokCli, 0o755);
+  const settings = new LocalGameSettings(root, { grokCli });
+  await settings.connect({ provider: "openai", custom: false, apiKey: "openai-key" });
+  await settings.connect({
+    provider: "custom-chat",
+    custom: true,
+    api: "openai-completions",
+    baseUrl: "https://chat.example/v1",
+    model: "chat-model",
+    apiKey: "chat-key",
+  });
+  const available = await settings.availableModels();
+  const grokFast = available.find((m) => m.provider === "grok-build" && m.model === "grok-fast")!;
+  const grokNormal = available.find(
+    (m) => m.provider === "grok-build" && m.model === "grok-normal",
+  )!;
+  const openaiModel = available.find((m) => m.provider === "openai")!;
+  const customChat = available.find((m) => m.provider === "custom-chat")!;
+  assert.equal(grokFast.supportsFast, true);
+  assert.equal(grokNormal.supportsFast, undefined);
+  assert.equal(openaiModel.supportsFast, true);
+  assert.equal(customChat.supportsFast, undefined);
+
+  await settings.setDefaultModel(grokFast.provider, grokFast.model, "high", true);
+  const savedFast = (await settings.get()).defaultModel!;
+  assert.equal(savedFast.fast, true);
+  assert.equal((await settings.credentialsFor(savedFast)).config.fast, true);
+
+  await settings.setDefaultModel(grokNormal.provider, grokNormal.model, undefined, true);
+  const savedNormal = (await settings.get()).defaultModel!;
+  assert.equal(savedNormal.fast, undefined);
+  assert.equal((await settings.credentialsFor(savedNormal)).config.fast, undefined);
+
+  await settings.setDefaultModel(customChat.provider, customChat.model, undefined, true);
+  assert.equal((await settings.get()).defaultModel?.fast, undefined);
+  await settings.close();
+});
 
 it("身份稳定，同服务商更新覆盖原凭据，模型与密钥由 pi 提供且不回显", async () => {
   const root = await mkdtemp(join(tmpdir(), "tarp-settings-"));

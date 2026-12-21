@@ -23,7 +23,14 @@ export function RoomModelSettings({
   const models = useQuery(modelsOptions);
   const [managing, setManaging] = useState(false);
   const select = useMutation({
-    mutationFn: (model: AiConfig) => desktopRpc.sessions.ai.select({ roomId, ...model }),
+    mutationFn: (model: AiConfig) =>
+      desktopRpc.sessions.ai.select({
+        roomId,
+        provider: model.provider,
+        model: model.model,
+        thinkingLevel: model.thinkingLevel,
+        fast: model.fast,
+      }),
     onSuccess: (value) => {
       client.setQueryData(settingsOptions.queryKey, value);
       onSelected?.(value);
@@ -55,9 +62,16 @@ export function RoomModelSettings({
         只影响当前冒险，从下一次 AI 回复起生效。其他冒险保持各自的模型选择。
       </p>
       {settings.data?.selection ? (
-        <p className="text-sm">
-          当前冒险：{settings.data.selection.providerName} · {settings.data.selection.name}
-          {!settings.data.ready ? "（连接不可用，请重新配置或选择）" : ""}
+        <p className="flex flex-wrap items-center gap-1.5 text-sm">
+          <span>
+            当前冒险：{settings.data.selection.providerName} · {settings.data.selection.name}
+          </span>
+          {settings.data.selection.fast ? (
+            <span className="bg-primary/10 text-primary rounded px-1.5 py-0.5 text-[10px] leading-none font-medium">
+              快速
+            </span>
+          ) : null}
+          {!settings.data.ready ? <span>（连接不可用，请重新配置或选择）</span> : null}
         </p>
       ) : null}
       <ModelPicker

@@ -14,6 +14,7 @@ interface MessageMetrics {
   sequence: number;
   history?: PiMessageSummary;
   name: string;
+  externalContext: boolean;
   current: SessionActorMetrics["current"];
   totals: Totals;
   publicToolCalls: number;
@@ -29,6 +30,7 @@ interface RunMetadata {
   provider: string;
   model: string;
   contextWindow?: number;
+  contextTokens?: number;
 }
 function emptyTotals(): Totals {
   return {
@@ -67,20 +69,37 @@ function messageMetrics(message: Assistant, toolCalls: number): MessageMetrics {
   const last = [...message.agentMessages]
     .reverse()
     .find((item) => item.usage.input + item.usage.cacheRead > 0);
+  const externalContext = Boolean(
+    message.pi?.sessionId.startsWith("acp:") ||
+    message.agentMessages.some((item) => item.api === "tarp-acp"),
+  );
+  const contextTokens =
+    message.modelInfo?.contextTokens !== undefined
+      ? message.modelInfo.contextTokens
+      : last
+        ? last.usage.input + last.usage.cacheRead
+        : 0;
+  const createdTimestamp = Date.parse(message.createdAt);
+  const usageTimestamp =
+    message.modelInfo?.contextTokens !== undefined
+      ? Math.max(Number.isFinite(createdTimestamp) ? createdTimestamp : 0, last?.timestamp ?? 0)
+      : last?.timestamp;
   return {
     id: message.id,
     sequence: message.sequence,
     name: message.nickname,
+    externalContext,
     publicToolCalls,
     totals,
-    usageTimestamp: last?.timestamp,
+    usageTimestamp,
     current: {
       provider: message.modelInfo?.provider ?? last?.provider ?? null,
       model: message.modelInfo?.model ?? last?.model ?? null,
       status: message.status === "queued" ? "idle" : message.status,
       startedAt: message.createdAt,
-      contextTokens: last ? last.usage.input + last.usage.cacheRead : 0,
+      contextTokens,
       contextWindow: message.modelInfo?.contextWindow ?? null,
+      ...(externalContext ? { contextManagedExternally: true } : {}),
     },
   };
 }
@@ -116,6 +135,11 @@ export class RoomMetrics {
     if (message.kind !== "assistant") return;
     const metadata = this.metadata.get(message.companionId ?? "host");
     if (metadata && metadata.messageId === message.id) metadata.contextWindow = tokens;
+  }
+  contextTokens(message: ChatMessage, tokens: number) {
+    if (message.kind !== "assistant") return;
+    const metadata = this.metadata.get(message.companionId ?? "host");
+    if (metadata && metadata.messageId === message.id) metadata.contextTokens = tokens;
   }
   recordTool(messageId: string) {
     this.liveToolCalls.set(messageId, (this.liveToolCalls.get(messageId) ?? 0) + 1);
@@ -214,19 +238,30 @@ export class RoomMetrics {
       const saved = latest?.history;
       const metadata = this.metadata.get(id);
       const live = metadata?.messageId === latest?.id ? metadata : undefined;
-      const persistedContext = await this.history.contextTokens(
-        this.room,
-        id === "host" ? undefined : id,
-        latest?.current.status === "running" &&
-          latest.current.contextTokens &&
-          latest.usageTimestamp !== undefined
-          ? { tokens: latest.current.contextTokens, timestamp: latest.usageTimestamp }
-          : undefined,
-      );
+      const externalContext = Boolean(latest?.externalContext);
+      const persistedContext = externalContext
+        ? undefined
+        : await this.history.contextTokens(
+            this.room,
+            id === "host" ? undefined : id,
+            latest?.current.status === "running" &&
+              latest.current.contextTokens &&
+              latest.usageTimestamp !== undefined
+              ? { tokens: latest.current.contextTokens, timestamp: latest.usageTimestamp }
+              : undefined,
+          );
+      const fallbackMeasured =
+        actor?.lastMeasured && actor.lastMeasured.externalContext === externalContext
+          ? actor.lastMeasured.current.contextTokens
+          : 0;
       const contextTokens =
-        persistedContext !== undefined
-          ? persistedContext
-          : (actor?.lastMeasured?.current.contextTokens ?? 0);
+        live?.contextTokens !== undefined
+          ? live.contextTokens
+          : persistedContext !== undefined
+            ? persistedContext
+            : latest?.current.contextTokens
+              ? latest.current.contextTokens
+              : fallbackMeasured;
       return {
         id,
         name,
@@ -237,6 +272,7 @@ export class RoomMetrics {
           startedAt: latest?.current.startedAt ?? null,
           contextTokens,
           contextWindow: live?.contextWindow ?? latest?.current.contextWindow ?? null,
+          ...(externalContext ? { contextManagedExternally: true } : {}),
         },
         totals: { ...(actor?.totals ?? emptyTotals()) },
       };

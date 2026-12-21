@@ -203,6 +203,17 @@ export class ChatService {
             ...message,
             ...(pi ? { pi } : {}),
             status: "interrupted",
+            ...(message.kind === "assistant" && !message.companionId
+              ? {
+                  retryable:
+                    message.retryable ??
+                    (message.inputBatch?.state !== "prepared" &&
+                      message.agentMessages.length > 0 &&
+                      !message.agentMessages.some((item) =>
+                        item.content.some((part) => part.type === "toolCall"),
+                      )),
+                }
+              : {}),
             error:
               message.inputBatch?.state === "prepared"
                 ? "行动尚未送达主持，请房主重试或放弃该批次；期间可以仅聊天。"
@@ -509,6 +520,13 @@ export class ChatService {
     player: Player,
   ) {
     return this.submissions.resolveInput(input, player);
+  }
+
+  async retry(
+    input: { roomId: string; messageId: string; clientRequestId: string },
+    player: Player,
+  ) {
+    return this.submissions.retry(input, player);
   }
 
   async convertToChat(input: { roomId: string; messageId: string }, player: Player) {

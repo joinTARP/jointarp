@@ -1,9 +1,18 @@
-import { chatText, visibleAgentMessages } from "@jointarp/core/shared/agent-message";
-import { parseCompanionPerformance } from "@jointarp/core/shared/companion";
+import {
+  chatText,
+  companionSegments,
+  visibleAgentMessages,
+} from "@jointarp/core/shared/agent-message";
+import {
+  classifyCompanionSegments,
+  companionPlainText,
+  parseCompanionPerformance,
+} from "@jointarp/core/shared/companion";
 import type { ChatMessage } from "@jointarp/core/shared/game";
+import { parseMentionRefs } from "@jointarp/core/shared/mentions";
 import { parseNarrative, type NarrativeSegment } from "@jointarp/core/shared/narrative";
 import { documentIdentity } from "@jointarp/module/document-path";
-import { Flag } from "lucide-react";
+import { Flag, RotateCw } from "lucide-react";
 import {
   createContext,
   createElement,
@@ -187,8 +196,13 @@ interface MessageEntryProps {
   grouped: boolean;
   onOpenCharacterCard: (characterId: string) => void;
   onQuickMention: (id: string) => void;
+  mentionTargetIds?: ReadonlySet<string>;
   onConvertToChat?: (id: string) => void;
   convertingMessageId?: string | null;
+  isHost?: boolean;
+  onRetry?: (id: string) => void;
+  retryingMessageId?: string;
+  retryDisabled?: boolean;
   detailsMessage?: ChatMessage;
   hostName?: string;
   hostAvatar?: string;
@@ -209,7 +223,74 @@ export const MessageEntry = memo(function MessageEntry(props: MessageEntryProps)
       ),
     [roles],
   );
-  if (message.kind !== "assistant" || message.companionId) return <MessageSegment {...props} />;
+  if (message.kind !== "assistant") return <MessageSegment {...props} />;
+  if (message.companionId) {
+    // 队友已结束时由后端落盘字段权威渲染；包成单元素数组以复用流式态 key="chat"，避免结束瞬间卸载重建。
+    if (message.status !== "running") return [<MessageSegment {...props} key="chat" />];
+    const classified = classifyCompanionSegments(
+      companionSegments(visibleAgentMessages(message)),
+      (segment) => {
+        const refs = parseMentionRefs(companionPlainText(segment.text));
+        if (props.mentionTargetIds) return refs.some((ref) => props.mentionTargetIds!.has(ref.id));
+        return refs.length > 0;
+      },
+    );
+    const chatBody = classified.chatSegments
+      .map((segment) => segment.text)
+      .filter((text) => text.trim())
+      .join("\n\n");
+    const actionBody = classified.actionSegment?.text.trim()
+      ? classified.actionSegment.text
+      : undefined;
+    if (!chatBody && !actionBody)
+      return [
+        <MessageSegment
+          {...props}
+          key="chat"
+          message={{ ...message, chatOnly: undefined }}
+          textOverride=""
+        />,
+      ];
+    if (chatBody && actionBody)
+      return [
+        <MessageSegment
+          {...props}
+          key="chat"
+          speechId={`${props.speechId}:chat`}
+          message={{ ...message, status: "complete", chatOnly: true }}
+          textOverride={chatBody}
+          detailsMessage={props.detailsMessage}
+        />,
+        <MessageSegment
+          {...props}
+          key="action"
+          speechId={`${props.speechId}:action`}
+          message={{ ...message, chatOnly: false }}
+          grouped={false}
+          textOverride={actionBody}
+          detailsMessage={undefined}
+        />,
+      ];
+    if (actionBody)
+      return [
+        <MessageSegment
+          {...props}
+          key="chat"
+          speechId={`${props.speechId}:action`}
+          message={{ ...message, chatOnly: false }}
+          textOverride={actionBody}
+        />,
+      ];
+    return [
+      <MessageSegment
+        {...props}
+        key="chat"
+        speechId={`${props.speechId}:chat`}
+        message={{ ...message, chatOnly: true }}
+        textOverride={chatBody}
+      />,
+    ];
+  }
   // 开场初始化复用普通主持消息的等待与运行状态，不把内部回复当作剧情展示。
   if (message.internal && message.status === "running")
     return <MessageSegment {...props} textOverride="" />;
@@ -257,6 +338,10 @@ const MessageSegment = memo(function MessageSegment({
   speechOwner,
   speechId,
   speechEnabled,
+  isHost,
+  onRetry,
+  retryingMessageId,
+  retryDisabled,
 }: MessageEntryProps & {
   speaker?: NarrativeSegment;
   textOverride?: string;
@@ -273,6 +358,14 @@ const MessageSegment = memo(function MessageSegment({
   const scriptedNpc = message.kind === "scripted" && Boolean(message.speakerPath);
   const scriptedHost = message.kind === "scripted" && !scriptedNpc;
   const companion = Boolean(companionMessage);
+  const retryable =
+    isHost &&
+    message.kind === "assistant" &&
+    !message.companionId &&
+    message.retryable === true &&
+    Boolean(message.inputBatch) &&
+    ["failed", "interrupted"].includes(message.status) &&
+    Boolean(onRetry);
   const host = (message.kind === "assistant" && !npc && !companion) || scriptedHost;
   const roles = useContext(PlayerRolesContext);
   const speakerId =
@@ -484,9 +577,25 @@ const MessageSegment = memo(function MessageSegment({
             </>
           ) : null}
           {message.status !== "complete" && message.status !== "queued" && !live ? (
-            <p role="status" className="text-muted-foreground mt-1 text-xs">
-              {message.error || statusLabels[message.status]}
-            </p>
+            <div
+              role="status"
+              className="text-muted-foreground mt-1 flex flex-wrap items-center gap-2 text-xs"
+            >
+              <span>{message.error || statusLabels[message.status]}</span>
+              {retryable ? (
+                <Button
+                  type="button"
+                  size="xs"
+                  variant="ghost"
+                  className="h-6 px-1.5"
+                  disabled={Boolean(retryDisabled || retryingMessageId)}
+                  onClick={() => onRetry!(message.id)}
+                >
+                  <RotateCw className="size-3" />
+                  {retryingMessageId === message.id ? "正在重试…" : "重试生成"}
+                </Button>
+              ) : null}
+            </div>
           ) : null}
         </div>
       </article>

@@ -5,7 +5,7 @@ import { mkdtemp, mkdir, rm, readFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
-import type { ToolCall, TranscriptContext } from "@earendil-works/pi-ai";
+import type { TranscriptContext } from "@earendil-works/pi-ai";
 import {
   advanceTimersByTime,
   advanceTimersByTimeAsync,
@@ -17,7 +17,7 @@ import { writeTestFile as writeFile } from "@jointarp/module/testing/files";
 import { createWorldStateDefinition } from "@jointarp/module/testing/world-state";
 
 import { chatText, companionDisplayText } from "../../shared/agent-message";
-import { companionRulingFromToolCall } from "../../shared/companion";
+import { parseCompanionOutput } from "../../shared/companion";
 import { companionRoleplayInstructions } from "../../shared/companion-roleplay";
 import type { ChatMessage } from "../../shared/game";
 import type { MentionTarget } from "../../shared/mentions";
@@ -87,70 +87,33 @@ function emit(args: Args, text: string, chatFirst?: string, messageIndex = 0) {
     const metadata = { ...message, content: [] };
     args.onAgentEvent({ type: "message_start", messageIndex, message: metadata });
     if (text === "SILENT") {
+      const silentText = "<message silent>\n</message>";
+      args.onAgentEvent({ type: "text_start", messageIndex, contentIndex: 0 });
+      args.onAgentEvent({ type: "text_delta", messageIndex, contentIndex: 0, delta: silentText });
+      args.onAgentEvent({ type: "text_end", messageIndex, contentIndex: 0, content: silentText });
       args.onAgentEvent({
         type: "message_end",
         messageIndex,
-        message: { ...message, content: [], stopReason: "stop" },
+        message: { ...message, content: [{ type: "text", text: silentText }], stopReason: "stop" },
       });
       return;
     }
     const submitting = text.startsWith("TURN\n");
     const selected = selectedMessage(text.slice(submitting ? 5 : 4), args.mentionTargets ?? []);
-    const calls: ToolCall[] = [
-      ...(chatFirst
-        ? [
-            {
-              type: "toolCall" as const,
-              id: randomUUID(),
-              name: "companion_perform",
-              arguments: selectedMessage(chatFirst, args.mentionTargets ?? []),
-            },
-          ]
-        : []),
-      submitting
-        ? {
-            type: "toolCall",
-            id: randomUUID(),
-            name: "companion_request_ruling",
-            arguments: {
-              intent: selected.text,
-            },
-          }
-        : {
-            type: "toolCall",
-            id: randomUUID(),
-            name: "companion_perform",
-            arguments: selected,
-          },
-    ];
-    calls.forEach((completed, contentIndex) => {
-      const initial: ToolCall = {
-        ...completed,
-        arguments: completed.name === "companion_request_ruling" ? { intent: "" } : { text: "" },
-      };
-      args.onAgentEvent({
-        type: "toolcall_start",
-        messageIndex,
-        contentIndex,
-        toolCall: initial,
-      });
-      args.onAgentEvent({
-        type: "toolcall_delta",
-        messageIndex,
-        contentIndex,
-        toolCall: completed,
-      });
-      args.onAgentEvent({
-        type: "toolcall_end",
-        messageIndex,
-        contentIndex,
-        toolCall: completed,
-      });
-    });
+    const blocks: string[] = [];
+    if (chatFirst) {
+      const first = selectedMessage(chatFirst, args.mentionTargets ?? []);
+      blocks.push(`<message chat>\n${first.text}\n</message>`);
+    }
+    blocks.push(`<message ${submitting ? "action" : "chat"}>\n${selected.text}\n</message>`);
+    const body = blocks.join("\n");
+    args.onAgentEvent({ type: "text_start", messageIndex, contentIndex: 0 });
+    args.onAgentEvent({ type: "text_delta", messageIndex, contentIndex: 0, delta: body });
+    args.onAgentEvent({ type: "text_end", messageIndex, contentIndex: 0, content: body });
     args.onAgentEvent({
       type: "message_end",
       messageIndex,
-      message: { ...message, content: calls, stopReason: "toolUse" },
+      message: { ...message, content: [{ type: "text", text: body }], stopReason: "stop" },
     });
     return;
   }
@@ -1103,23 +1066,12 @@ test("队友请求恢复与空回复补问不重复发言，主动沉默不显�
       const system = getCurrentSystemPrompt(context.messages);
       assert.ok(system.includes("用角色台词交流，不写长篇内心独白。"));
       assert.ok(!system.includes(companionRoleplayInstructions));
-      assert.deepEqual(toolNames(context), [
-        "companion_silent",
-        "companion_perform",
-        "companion_request_ruling",
-        "companion_withdraw_action",
-      ]);
+      assert.deepEqual(toolNames(context), ["companion_withdraw_action"]);
       return fauxAssistantMessage("", { stopReason: "error", errorMessage: "fetch failed" });
     },
     fauxAssistantMessage(
-      fauxToolCall("companion_request_ruling", {
-        intent: `[@玩家角色（玩家）](#mention/${player.id}) 门边有痕迹，先别急。`,
-      }),
-      {
-        stopReason: "toolUse",
-      },
+      `<message action>\n[@玩家角色（玩家）](#mention/${player.id}) 门边有痕迹，先别急。\n</message>`,
     ),
-    fauxAssistantMessage(""),
   ]);
   await f.enable();
   await f.service.setSubmissionMode(f.roomId, "manual");
@@ -1144,7 +1096,7 @@ test("队友请求恢复与空回复补问不重复发言，主动沉默不显�
     const companions = (await f.history()).messages.filter(
       (message) => message.kind === "assistant" && message.companionId,
     );
-    assert.equal(provider.state.callCount, 3);
+    assert.equal(provider.state.callCount, 2);
     assert.equal(companions.length, 1);
     const companion = companions[0]!;
     assert(companion.kind === "assistant");
@@ -1161,33 +1113,23 @@ test("队友请求恢复与空回复补问不重复发言，主动沉默不显�
     );
     provider.setResponses([
       fauxAssistantMessage(""),
-      fauxAssistantMessage(fauxToolCall("companion_perform", { text: "补问后回应。" }), {
-        stopReason: "toolUse",
-      }),
-      fauxAssistantMessage(""),
+      fauxAssistantMessage("<message chat>\n补问后回应。\n</message>"),
     ]);
     await f.send("@阿洛 再回应一次");
     await waitFor(async () =>
       assert.equal((await f.history()).messages.at(-1)?.status, "complete"),
     );
-    assert.equal(provider.state.callCount, 6);
+    assert.equal(provider.state.callCount, 4);
     assert.equal(chatText((await f.history()).messages.at(-1)!).trim(), "补问后回应。");
     provider.setResponses([fauxAssistantMessage(""), fauxAssistantMessage("")]);
     await f.send("@阿洛 不要保持沉默");
     await waitFor(async () => assert.equal((await f.history()).messages.at(-1)?.status, "failed"));
-    assert.equal(provider.state.callCount, 8);
+    assert.equal(provider.state.callCount, 6);
     const id = (await f.service.companionSettings(f.roomId)).seats[0].companion!.id;
     await f.service.setCompanionDocumentAccess(f.roomId, id, true);
     provider.setResponses([
       (context) => {
-        assert.deepEqual(toolNames(context), [
-          "companion_silent",
-          "companion_perform",
-          "companion_request_ruling",
-          "companion_withdraw_action",
-          "find",
-          "read",
-        ]);
+        assert.deepEqual(toolNames(context), ["companion_withdraw_action", "find", "read"]);
         return fauxAssistantMessage(fauxToolCall("find", { query: "阿洛" }), {
           stopReason: "toolUse",
         });
@@ -1211,18 +1153,14 @@ test("队友请求恢复与空回复补问不重复发言，主动沉默不显�
         assert(content.type === "text");
         assert.equal(JSON.parse(content.text).title, "阿洛");
         assert.doesNotMatch(content.text, /gmSecret|秘密|\.json/);
-        return fauxAssistantMessage(
-          fauxToolCall("companion_perform", { text: "查过角色资料，我来探路。" }),
-          { stopReason: "toolUse" },
-        );
+        return fauxAssistantMessage("<message chat>\n查过角色资料，我来探路。\n</message>");
       },
-      fauxAssistantMessage(""),
     ]);
     await f.send("@阿洛 查一下资料");
     await waitFor(async () =>
       assert.equal((await f.history()).messages.at(-1)?.status, "complete"),
     );
-    assert.equal(provider.state.callCount, 12);
+    assert.equal(provider.state.callCount, 9);
     const researched = (await f.history()).messages.at(-1)!;
     assert.equal(chatText(researched).trim(), "查过角色资料，我来探路。");
     assert.doesNotMatch(JSON.stringify(researched), /"name":"find"|"name":"read"|#document/);
@@ -1233,28 +1171,19 @@ test("队友请求恢复与空回复补问不重复发言，主动沉默不显�
         const system = getCurrentSystemPrompt(context.messages);
         assert.ok(system.includes(companionRoleplayInstructions));
         assert.ok(!system.includes("用角色台词交流，不写长篇内心独白。"));
-        assert.deepEqual(toolNames(context), [
-          "companion_silent",
-          "companion_perform",
-          "companion_request_ruling",
-          "companion_withdraw_action",
-        ]);
-        return fauxAssistantMessage(fauxToolCall("companion_perform", { text: "继续讨论。" }), {
-          stopReason: "toolUse",
-        });
+        assert.deepEqual(toolNames(context), ["companion_withdraw_action"]);
+        return fauxAssistantMessage("<message chat>\n继续讨论。\n</message>");
       },
-      fauxAssistantMessage(""),
     ]);
     await f.send("@阿洛 继续讨论");
     await waitFor(async () =>
       assert.equal((await f.history()).messages.at(-1)?.status, "complete"),
     );
-    assert.equal(provider.state.callCount, 14);
+    assert.equal(provider.state.callCount, 10);
 
-    // 自动参与必须明确选择沉默；空输出补问一次，正常工具结束不补问。
+    // 自动参与必须明确选择沉默；空输出补问一次，明确沉默不补问。
     await f.service.setSubmissionMode(f.roomId, "auto");
-    const silent = () =>
-      fauxAssistantMessage(fauxToolCall("companion_silent", {}), { stopReason: "toolUse" });
+    const silent = () => fauxAssistantMessage("<message silent>\n</message>");
     provider.setResponses([silent()]);
     await f.send("先等等");
     await waitFor(async () => {
@@ -1262,20 +1191,13 @@ test("队友请求恢复与空回复补问不重复发言，主动沉默不显�
       assert(last.kind === "assistant" && last.companionId && last.status === "complete");
       assert.equal(last.internal, true);
       assert.equal(chatText(last), "");
-      assert.doesNotMatch(JSON.stringify(last), /companion_silent|等待玩家决定/);
-      const details = await f.service.details(f.roomId, last.id);
-      assert(
-        details.some((detail) => detail.text === "companion_silent" && detail.arguments === "{}"),
-      );
+      assert.doesNotMatch(JSON.stringify(last), /等待玩家决定/);
     });
-    assert.equal(provider.state.callCount, 15);
+    assert.equal(provider.state.callCount, 11);
 
     provider.setResponses([
       fauxAssistantMessage(""),
-      fauxAssistantMessage(fauxToolCall("companion_perform", { text: "我帮你照着脚下。" }), {
-        stopReason: "toolUse",
-      }),
-      fauxAssistantMessage(""),
+      fauxAssistantMessage("<message chat>\n我帮你照着脚下。\n</message>"),
     ]);
     await f.send("我准备继续走");
     await waitFor(async () => {
@@ -1289,7 +1211,7 @@ test("队友请求恢复与空回复补问不重复发言，主动沉默不显�
         ),
       );
     });
-    assert.equal(provider.state.callCount, 18);
+    assert.equal(provider.state.callCount, 13);
     const recovered = (await f.history()).messages.at(-1)!;
     assert(recovered.kind === "assistant");
     assert(
@@ -1305,7 +1227,7 @@ test("队友请求恢复与空回复补问不重复发言，主动沉默不显�
       assert(last.kind === "assistant" && last.companionId && last.status === "complete");
       assert.equal(last.internal, true);
     });
-    assert.equal(provider.state.callCount, 20);
+    assert.equal(provider.state.callCount, 15);
 
     provider.setResponses([fauxAssistantMessage(""), fauxAssistantMessage("")]);
     await f.send("继续观察");
@@ -1316,31 +1238,22 @@ test("队友请求恢复与空回复补问不重复发言，主动沉默不显�
       assert.equal(last.error, undefined);
       assert.equal(chatText(last), "");
     });
-    assert.equal(provider.state.callCount, 22);
+    assert.equal(provider.state.callCount, 17);
 
-    // 被点名不能通过沉默工具绕过回应要求。
-    provider.setResponses([silent(), fauxAssistantMessage(""), fauxAssistantMessage("")]);
+    // 被点名不能通过沉默标签绕过回应要求。
+    provider.setResponses([silent(), fauxAssistantMessage("")]);
     await f.send("@阿洛 你怎么看？");
     await waitFor(async () => {
       const last = (await f.history()).messages.at(-1)!;
       assert(last.kind === "assistant" && last.companionId && last.status === "failed");
     });
-    assert.equal(provider.state.callCount, 25);
+    assert.equal(provider.state.callCount, 19);
 
-    // 同轮先定向聊天再行动：工具不互斥，点名只属于聊天，行动成功即结束。
+    // 同轮先定向聊天再行动：单次输出按分段拆成聊天和行动，点名只属于聊天。
     await f.service.setSubmissionMode(f.roomId, "manual");
     provider.setResponses([
       fauxAssistantMessage(
-        fauxToolCall("companion_perform", {
-          text: `[@玩家](#mention/${player.id}) 你帮我照明。`,
-        }),
-        { stopReason: "toolUse" },
-      ),
-      fauxAssistantMessage(
-        fauxToolCall("companion_request_ruling", {
-          intent: "我侧身进入门缝。",
-        }),
-        { stopReason: "toolUse" },
+        `<message chat>\n[@玩家](#mention/${player.id}) 你帮我照明。\n</message>\n<message action>\n我侧身进入门缝。\n</message>`,
       ),
     ]);
     await f.send("@阿洛 进去看看");
@@ -1364,7 +1277,7 @@ test("队友请求恢复与空回复补问不重复发言，主动沉默不显�
       assert.equal(action.runId, chat.runId);
       assert.notEqual(action.id, chat.id);
     });
-    assert.equal(provider.state.callCount, 27);
+    assert.equal(provider.state.callCount, 20);
   } finally {
     useRealTimers();
   }
@@ -1900,45 +1813,33 @@ test("队友工具参数在调用完成前作为正文持续可见", async () =>
       stopReason: "pending" as const,
       timestamp: Date.now(),
     };
-    const id = randomUUID();
-    const toolCall = (text: string): ToolCall => ({
-      type: "toolCall",
-      id,
-      name: "companion_perform",
-      arguments: { text: text },
-    });
     args.onAgentEvent({ type: "message_start", messageIndex: 0, message });
+    args.onAgentEvent({ type: "text_start", messageIndex: 0, contentIndex: 0 });
     args.onAgentEvent({
-      type: "toolcall_start",
+      type: "text_delta",
       messageIndex: 0,
       contentIndex: 0,
-      toolCall: toolCall(""),
-    });
-    args.onAgentEvent({
-      type: "toolcall_delta",
-      messageIndex: 0,
-      contentIndex: 0,
-      toolCall: toolCall("我在"),
+      delta: "<message chat>\n我在",
     });
     notifyDraft();
     await waiting;
-    const completed = toolCall("我在，跟紧我。");
+    const completedText = "<message chat>\n我在，跟紧我。\n</message>";
     args.onAgentEvent({
-      type: "toolcall_delta",
+      type: "text_delta",
       messageIndex: 0,
       contentIndex: 0,
-      toolCall: completed,
+      delta: "，跟紧我。\n</message>",
     });
     args.onAgentEvent({
-      type: "toolcall_end",
+      type: "text_end",
       messageIndex: 0,
       contentIndex: 0,
-      toolCall: completed,
+      content: completedText,
     });
     args.onAgentEvent({
       type: "message_end",
       messageIndex: 0,
-      message: { ...message, content: [completed], stopReason: "toolUse" },
+      message: { ...message, content: [{ type: "text", text: completedText }], stopReason: "stop" },
     });
   });
   try {
@@ -1996,39 +1897,33 @@ test("队友可直接提交完整发言，intent 在完成前流式可见", asyn
       stopReason: "pending" as const,
       timestamp: Date.now(),
     };
-    const id = randomUUID();
-    const toolCall = (intent: string): ToolCall => ({
-      type: "toolCall",
-      id,
-      name: "companion_request_ruling",
-      arguments: { intent: intent },
-    });
     args.onAgentEvent({ type: "message_start", messageIndex: 0, message });
+    args.onAgentEvent({ type: "text_start", messageIndex: 0, contentIndex: 0 });
     args.onAgentEvent({
-      type: "toolcall_start",
+      type: "text_delta",
       messageIndex: 0,
       contentIndex: 0,
-      toolCall: toolCall(""),
-    });
-    args.onAgentEvent({
-      type: "toolcall_delta",
-      messageIndex: 0,
-      contentIndex: 0,
-      toolCall: toolCall("推开石门"),
+      delta: "<message action>\n推开石门",
     });
     notifyDraft();
     await waiting;
-    const completed = toolCall("用力推开石门");
+    const completedText = "<message action>\n推开石门并迈进去\n</message>";
     args.onAgentEvent({
-      type: "toolcall_end",
+      type: "text_delta",
       messageIndex: 0,
       contentIndex: 0,
-      toolCall: completed,
+      delta: "并迈进去\n</message>",
+    });
+    args.onAgentEvent({
+      type: "text_end",
+      messageIndex: 0,
+      contentIndex: 0,
+      content: completedText,
     });
     args.onAgentEvent({
       type: "message_end",
       messageIndex: 0,
-      message: { ...message, content: [completed], stopReason: "toolUse" },
+      message: { ...message, content: [{ type: "text", text: completedText }], stopReason: "stop" },
     });
   });
   try {
@@ -2051,8 +1946,8 @@ test("队友可直接提交完整发言，intent 在完成前流式可见", asyn
       (message): message is Extract<ChatMessage, { kind: "assistant" }> =>
         message.kind === "assistant" && Boolean(message.companionId),
     );
-    assert.equal(companionDisplayText(reply!), "用力推开石门");
-    assert.ok(calls.at(-1)?.text.includes("用力推开石门"));
+    assert.equal(companionDisplayText(reply!), "推开石门并迈进去");
+    assert.ok(calls.at(-1)?.text.includes("推开石门并迈进去"));
   } finally {
     useRealTimers();
     release();
@@ -2517,24 +2412,30 @@ test("保存的队友身份跨重开保持；不能接管真人角色", async ()
   }
 });
 
-test("只把主持提交工具转换为完整角色发言", () => {
+test("按队友分段标签解析聊天、行动与沉默，忽略标签外文本", () => {
   assert.deepEqual(
-    companionRulingFromToolCall({
-      name: "companion_request_ruling",
-      arguments: { intent: "拉起陆川" },
-    }),
-    { intent: "拉起陆川" },
+    parseCompanionOutput(
+      "内部思考不公开\n<message chat>\n先别急\n</message>\n<message action>\n拉起陆川\n</message>",
+    ),
+    {
+      segments: [
+        { kind: "chat", text: "先别急" },
+        { kind: "action", text: "拉起陆川" },
+      ],
+      silent: false,
+      hasValidTag: true,
+    },
   );
-  assert.throws(() =>
-    companionRulingFromToolCall({
-      name: "companion_request_ruling",
-      arguments: { intent: "" },
-    }),
-  );
-  assert.equal(
-    companionRulingFromToolCall({ name: "companion_perform", arguments: { text: "你好" } }),
-    undefined,
-  );
+  assert.deepEqual(parseCompanionOutput("<message silent>\n</message>"), {
+    segments: [],
+    silent: true,
+    hasValidTag: true,
+  });
+  assert.deepEqual(parseCompanionOutput("没有标签的自言自语"), {
+    segments: [],
+    silent: false,
+    hasValidTag: false,
+  });
 });
 
 test("队友上下文不注入平台推断的场景，也不附带幕后状态", async () => {

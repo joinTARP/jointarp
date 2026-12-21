@@ -167,6 +167,79 @@ export class ChatSubmissions {
     return next;
   }
 
+  async retry(
+    input: { roomId: string; messageId: string; clientRequestId: string },
+    player: Player,
+  ) {
+    const state = await this.context.state(input.roomId);
+    const request: SubmissionRequest = {
+      operation: "retry",
+      playerId: player.id,
+      requestId: input.clientRequestId,
+      fingerprint: input.messageId,
+    };
+    return this.request(state, request, () => this.retryOnce(state, input, player, request));
+  }
+
+  private async retryOnce(
+    state: RoomState,
+    input: { roomId: string; messageId: string; clientRequestId: string },
+    player: Player,
+    request: SubmissionRequest,
+  ) {
+    assertSessionActive(state.db);
+    if (this.context.activity.running(state) || this.context.activity.isConfiguring(state))
+      throw new ORPCError("CONFLICT", { message: "请等待当前生成结束后重试。" });
+    let failed = this.context.store.message(state, input.messageId);
+    if (
+      failed.kind !== "assistant" ||
+      failed.companionId ||
+      !["failed", "interrupted"].includes(failed.status)
+    )
+      throw new ORPCError("PRECONDITION_FAILED", { message: "只有失败的主持人回复可以重试。" });
+    if (!failed.retryable || !failed.inputBatch || failed.inputBatch.state === "prepared")
+      throw new ORPCError("PRECONDITION_FAILED", {
+        message: "这次回复已经执行过工具，不能自动重试，请发送新行动。",
+      });
+    const previousBatch = this.context.inputs.get(state, failed.inputBatch.id);
+    const batch = this.context.inputs.create(previousBatch.sourceIds, previousBatch.turns);
+    assertPlayerReady(state.db, player.id);
+    const auth = await this.context.credentials(input.roomId);
+    this.assertAvailable(state);
+    const repeated = this.context.store.submissionResult(state, request);
+    if (repeated) return repeated;
+    const next = this.context.store.transaction(state, () => {
+      failed = this.context.store.message(state, input.messageId);
+      if (
+        failed.kind !== "assistant" ||
+        (failed.status !== "failed" && failed.status !== "interrupted")
+      )
+        throw new ORPCError("CONFLICT", { message: "失败消息状态已变化，请刷新后重试。" });
+      const message = this.context.store.save(state, {
+        ...failed,
+        id: randomUUID(),
+        sequence: 0,
+        revision: 0,
+        createdAt: new Date().toISOString(),
+        agentMessages: [],
+        inputBatch: batch,
+        attemptId: randomUUID(),
+        runId: undefined,
+        status: "running",
+        error: undefined,
+        retryable: undefined,
+      });
+      this.context.inputs.save(state, message.id, batch);
+      this.context.store.saveSubmission(state, request, message.id);
+      return message;
+    });
+    this.context.runs.start(state, next, this.context.inputs.prompt(batch), auth, {
+      inputBatch: batch,
+      requestId: input.clientRequestId,
+    });
+    return next;
+  }
+
   async send(input: SendInput, player: Player): Promise<ChatMessage> {
     const state = await this.context.state(input.roomId, true);
     const request: SubmissionRequest = {

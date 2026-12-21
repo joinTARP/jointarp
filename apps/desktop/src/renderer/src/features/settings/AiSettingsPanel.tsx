@@ -182,11 +182,14 @@ export function AiSettingsPanel({
                       <div className="min-w-0 flex-1 space-y-1">
                         <h4 className="text-sm font-medium break-all">{service.name}</h4>
                         <p className="text-muted-foreground text-xs break-all">
-                          {service.custom
-                            ? service.baseUrl
-                            : (providers.find((provider) => provider.id === service.id)?.name ??
-                              service.id)}{" "}
-                          · {service.hasKey ? "已连接" : "需要填写密钥"}
+                          {service.managed
+                            ? `本机 ${service.name}`
+                            : service.custom
+                              ? service.baseUrl
+                              : (providers.find((provider) => provider.id === service.id)?.name ??
+                                service.id)}{" "}
+                          ·{" "}
+                          {service.managed ? "已检测" : service.hasKey ? "已连接" : "需要填写密钥"}
                         </p>
                       </div>
                       <Button
@@ -206,13 +209,15 @@ export function AiSettingsPanel({
                       >
                         管理
                       </Button>
-                      <Button
-                        variant="ghost"
-                        disabled={busy}
-                        onClick={() => openDialog({ type: "disconnect", service })}
-                      >
-                        断开
-                      </Button>
+                      {!service.managed ? (
+                        <Button
+                          variant="ghost"
+                          disabled={busy}
+                          onClick={() => openDialog({ type: "disconnect", service })}
+                        >
+                          断开
+                        </Button>
+                      ) : null}
                     </div>
                   ))}
                 </div>
@@ -358,7 +363,12 @@ function ProviderChooser({
     ...providers.map((provider) => ({
       id: provider.id,
       name: provider.name,
-      description: "API Key",
+      description:
+        provider.id === "antigravity"
+          ? "Antigravity ACP"
+          : provider.id === "grok-build"
+            ? "Grok Build ACP"
+            : "API Key",
       connected: services.some(
         (service) => !service.custom && service.id === provider.id && service.hasKey,
       ),
@@ -432,10 +442,12 @@ function ProviderForm({
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
   const retainsKey = Boolean(service?.hasKey && (!custom || service.baseUrl === baseUrl.trim()));
+  const managed =
+    service?.managed === true || ["antigravity", "grok-build"].includes(provider?.id ?? "");
   async function save() {
     if (busy) return;
     setError("");
-    if (!apiKey.trim() && !retainsKey) {
+    if (!managed && !apiKey.trim() && !retainsKey) {
       setError("请填写此服务的 API Key。");
       return;
     }
@@ -455,7 +467,7 @@ function ProviderForm({
         provider: custom ? providerId.trim() : provider!.id,
         custom,
         ...(custom ? { baseUrl: baseUrl.trim(), api, model: model.trim(), reasoning } : {}),
-        ...(apiKey.trim() ? { apiKey: apiKey.trim() } : {}),
+        ...(!managed && apiKey.trim() ? { apiKey: apiKey.trim() } : {}),
       });
       onSaved(value);
     } catch (reason) {
@@ -573,44 +585,54 @@ function ProviderForm({
             </label>
           </>
         ) : null}
-        <Field
-          name="apiKey"
-          className="space-y-2"
-          validate={(value) =>
-            String(value ?? "").trim() || retainsKey ? null : "请填写此服务的 API Key。"
-          }
-        >
-          <FieldLabel htmlFor="provider-api-key" className="text-sm">
-            API Key
-          </FieldLabel>
-          <div className="flex gap-2">
-            <Input
-              autoFocus
-              id="provider-api-key"
-              aria-required={!retainsKey}
-              value={apiKey}
-              type={showKey ? "text" : "password"}
-              onChange={(event) => setApiKey(event.target.value)}
-              autoComplete="new-password"
-              spellCheck={false}
-              placeholder={retainsKey ? "已保存，留空保留原密钥" : "粘贴服务商的 API Key"}
-            />
-            <Button
-              type="button"
-              variant="outline"
-              size="icon"
-              aria-label={showKey ? "隐藏密钥" : "显示密钥"}
-              aria-pressed={showKey}
-              onClick={() => setShowKey((value) => !value)}
-            >
-              {showKey ? <EyeOff /> : <Eye />}
-            </Button>
+        {managed ? (
+          <div className="bg-muted/50 space-y-2 rounded-lg p-3 text-sm">
+            <p className="font-medium">使用本机的 {service?.name ?? provider?.name}</p>
+            <p className="text-muted-foreground text-xs">
+              TARP 只启动本机 ACP 子进程，不读取、复制或保存登录凭据。请先在对应 CLI 中完成登录。
+            </p>
           </div>
-          <FieldDescription className="text-muted-foreground text-xs">
-            {custom ? "密钥用于此接口地址。" : "连接后即可在模型列表中选择此服务商的模型。"}
-          </FieldDescription>
-          <FieldError />
-        </Field>
+        ) : null}
+        {!managed ? (
+          <Field
+            name="apiKey"
+            className="space-y-2"
+            validate={(value) =>
+              String(value ?? "").trim() || retainsKey ? null : "请填写此服务的 API Key。"
+            }
+          >
+            <FieldLabel htmlFor="provider-api-key" className="text-sm">
+              API Key
+            </FieldLabel>
+            <div className="flex gap-2">
+              <Input
+                autoFocus
+                id="provider-api-key"
+                aria-required={!retainsKey}
+                value={apiKey}
+                type={showKey ? "text" : "password"}
+                onChange={(event) => setApiKey(event.target.value)}
+                autoComplete="new-password"
+                spellCheck={false}
+                placeholder={retainsKey ? "已保存，留空保留原密钥" : "粘贴服务商的 API Key"}
+              />
+              <Button
+                type="button"
+                variant="outline"
+                size="icon"
+                aria-label={showKey ? "隐藏密钥" : "显示密钥"}
+                aria-pressed={showKey}
+                onClick={() => setShowKey((value) => !value)}
+              >
+                {showKey ? <EyeOff /> : <Eye />}
+              </Button>
+            </div>
+            <FieldDescription className="text-muted-foreground text-xs">
+              {custom ? "密钥用于此接口地址。" : "连接后即可在模型列表中选择此服务商的模型。"}
+            </FieldDescription>
+            <FieldError />
+          </Field>
+        ) : null}
       </fieldset>
       {error ? (
         <p role="alert" className="text-destructive text-sm">

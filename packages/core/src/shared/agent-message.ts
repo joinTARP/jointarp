@@ -1,6 +1,6 @@
 import type { AssistantMessage } from "@earendil-works/pi-ai";
 
-import { companionPlainText } from "./companion";
+import { companionPlainText, parseCompanionOutput, type CompanionSegment } from "./companion";
 import {
   publicAssistantSchema,
   type ChatEvent,
@@ -37,34 +37,18 @@ export function publicAssistantText(message: AssistantMessage): string {
   let text = "";
   for (const part of message.content) {
     if (part.type === "text") text += part.text;
-    else if (part.type === "toolCall") {
-      const performance =
-        part.name === "companion_perform"
-          ? part.arguments.text
-          : part.name === "companion_request_ruling"
-            ? part.arguments.intent
-            : undefined;
-      if (typeof performance !== "string") continue;
-      if (text && !text.endsWith("\n")) text += "\n\n";
-      text += performance;
-    }
   }
   return text;
 }
 
-/** 按工具正文解析身份链接，保持聊天与行动各自的点名边界。 */
+export function companionSegments(messages: readonly AssistantMessage[]): CompanionSegment[] {
+  return messages.flatMap((message) => parseCompanionOutput(publicAssistantText(message)).segments);
+}
+
+/** 按正文分段解析身份链接，保持聊天与行动各自的点名边界。 */
 export function companionMentionRefs(messages: readonly AssistantMessage[]): unknown[] {
-  return messages.flatMap((message) =>
-    message.content.flatMap((part) => {
-      if (part.type !== "toolCall") return [];
-      const text =
-        part.name === "companion_perform"
-          ? part.arguments.text
-          : part.name === "companion_request_ruling"
-            ? part.arguments.intent
-            : undefined;
-      return typeof text === "string" ? parseMentionRefs(companionPlainText(text)) : [];
-    }),
+  return companionSegments(messages).flatMap((segment) =>
+    parseMentionRefs(companionPlainText(segment.text)),
   );
 }
 
@@ -82,7 +66,10 @@ export function visibleAgentMessages(message: Extract<ChatMessage, { kind: "assi
 
 /** 队友的玩家可见正文：纯聊天和提交行动均按原话显示。 */
 export function companionDisplayText(message: Extract<ChatMessage, { kind: "assistant" }>) {
-  return visibleAgentMessages(message).map(publicAssistantText).filter(Boolean).join("\n\n");
+  return companionSegments(visibleAgentMessages(message))
+    .map((segment) => segment.text)
+    .filter(Boolean)
+    .join("\n\n");
 }
 
 export function chatText(message: ChatMessage): string {

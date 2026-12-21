@@ -48,6 +48,7 @@ export function CompanionSettingsDialog({
   const roomOptions = desktopOrpc.sessions.ai.get.queryOptions({ input: { roomId } });
   const room = useQuery({ ...roomOptions, enabled: open });
   const label = modelLabel(model, room.data?.selection?.name, room.isPending, Boolean(room.error));
+  const showFast = Boolean(model ? model.fast : room.data?.selection?.fast);
 
   return (
     <Dialog
@@ -78,8 +79,13 @@ export function CompanionSettingsDialog({
                 <div className="flex items-center justify-between gap-6">
                   <div className="min-w-0">
                     <h3 className="text-sm font-medium">模型</h3>
-                    <p className="text-muted-foreground mt-1 text-xs leading-5 break-words">
-                      {label}
+                    <p className="text-muted-foreground mt-1 flex flex-wrap items-center gap-1.5 text-xs leading-5 break-words">
+                      <span>{label}</span>
+                      {showFast ? (
+                        <span className="bg-primary/10 text-primary rounded px-1.5 py-0.5 text-[10px] leading-none font-medium">
+                          快速
+                        </span>
+                      ) : null}
                     </p>
                     {room.error ? (
                       <p role="alert" className="text-destructive mt-1 text-xs">
@@ -160,7 +166,14 @@ function ModelDialog({
   const select = useMutation({
     mutationFn: (next: AiConfig | null) =>
       next
-        ? desktopRpc.sessions.companion.setModel({ roomId, id: companionId, ...next })
+        ? desktopRpc.sessions.companion.setModel({
+            roomId,
+            id: companionId,
+            provider: next.provider,
+            model: next.model,
+            thinkingLevel: next.thinkingLevel,
+            fast: next.fast,
+          })
         : desktopRpc.sessions.companion.clearModel({ roomId, id: companionId }),
     onSuccess: (value) => {
       client.setQueryData(companionOptions.queryKey, value);
@@ -169,6 +182,7 @@ function ModelDialog({
     },
   });
   const error = models.error ?? select.error ?? room.error;
+  const showFast = Boolean(model ? model.fast : room.data?.selection?.fast);
 
   return (
     <Dialog
@@ -203,7 +217,14 @@ function ModelDialog({
             </div>
           ) : (
             <div className="space-y-4">
-              <p className="text-sm">当前：{label}</p>
+              <p className="flex flex-wrap items-center gap-1.5 text-sm">
+                <span>当前：{label}</span>
+                {showFast ? (
+                  <span className="bg-primary/10 text-primary rounded px-1.5 py-0.5 text-[10px] leading-none font-medium">
+                    快速
+                  </span>
+                ) : null}
+              </p>
               <ModelPicker
                 models={models.data ?? []}
                 selection={model ?? null}

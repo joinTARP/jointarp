@@ -5,7 +5,7 @@ import { readFile, readdir, stat } from "node:fs/promises";
 import { createServer } from "node:http";
 import { join } from "node:path";
 
-import { fauxAssistantMessage, fauxToolCall } from "@earendil-works/pi-ai";
+import { fauxAssistantMessage } from "@earendil-works/pi-ai";
 import { ChatService, type Runtime } from "@jointarp/core/node";
 import { updateGameDocument } from "@jointarp/core/node/sessions/game-state";
 import { createSession, openSessionDatabase } from "@jointarp/core/node/sessions/session-store";
@@ -60,10 +60,7 @@ async function fixture(run?: Runtime["run"]) {
             }
           }
           const message = args.companion
-            ? fauxAssistantMessage(
-                fauxToolCall("companion_request_ruling", { intent: "检查现场" }),
-                { stopReason: "toolUse" },
-              )
+            ? fauxAssistantMessage("<message action>\n检查现场\n</message>")
             : fauxAssistantMessage(
                 `检查成功，生命减少一点。[@向导](#mention/${args.mentionTargets?.find((target) => target.kind === "companion")?.id})`,
               );
@@ -236,9 +233,7 @@ test("多队友跨单步继续轮换，全员不提交行动时停止而不额�
     args.onAgentEvent({
       type: "message_start",
       messageIndex: 0,
-      message: fauxAssistantMessage(fauxToolCall("companion_silent", {}), {
-        stopReason: "toolUse",
-      }),
+      message: fauxAssistantMessage("<message silent>\n</message>"),
     });
   });
   const { roomId } = await f.service.create({

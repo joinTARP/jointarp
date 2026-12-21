@@ -7,10 +7,16 @@ import {
   chatText,
   companionDisplayText,
   companionMentionRefs,
+  companionSegments,
   successfulAgentMessages,
   publicAssistantText,
 } from "../../../shared/agent-message";
-import { companionPlainText, companionRulingFromToolCall } from "../../../shared/companion";
+import {
+  classifyCompanionSegments,
+  companionPlainText,
+  formatCompanionSegments,
+  type CompanionSegment,
+} from "../../../shared/companion";
 import { publicAgentEventSchema } from "../../../shared/game";
 import type { AiConfig, ChatMessage } from "../../../shared/game";
 import {
@@ -237,6 +243,11 @@ export class ChatRuns {
             resources.metrics.contextWindow(buffer.latest(), tokens);
             state.events.emit("change");
           },
+          onContextTokens: (tokens) => {
+            buffer.contextTokens(auth.config.provider, auth.config.model, tokens);
+            resources.metrics.contextTokens(buffer.latest(), tokens);
+            state.events.emit("change");
+          },
           onAgentEvent: options.companion
             ? (event) => {
                 if (abort.signal.aborted) return;
@@ -244,17 +255,17 @@ export class ChatRuns {
                 companionMessages = applyAgentParts(companionMessages, [parsed]);
                 if (JSON.stringify(companionMessages).length > 100_000)
                   throw new Error("队友输出过长");
-                if (
-                  parsed.type === "toolcall_start" &&
-                  (parsed.toolCall.name === "companion_perform" ||
-                    parsed.toolCall.name === "companion_request_ruling")
-                )
+                if (companionSegments(companionMessages).some((segment) => segment.text.trim()))
                   buffer.reveal();
                 buffer.event(parsed);
               }
             : (event) => buffer.event(event),
         });
-        if (options.inputBatch && !this.context.runtime.history) {
+        const handlesInputReceipt =
+          typeof this.context.runtime.handlesInputReceipt === "function"
+            ? this.context.runtime.handlesInputReceipt(auth.config)
+            : this.context.runtime.handlesInputReceipt === true;
+        if (options.inputBatch && (!this.context.runtime.history || handlesInputReceipt)) {
           buffer.flush();
           this.context.inputs.complete(state, message.id);
           buffer.reload();
@@ -262,37 +273,63 @@ export class ChatRuns {
         if (options.companion) {
           abort.signal.throwIfAborted();
           const responses = successfulAgentMessages(companionMessages);
-          const toolCalls = responses
-            .flatMap((item) => item.content)
-            .filter((part) => part.type === "toolCall");
-          // 按工具调用分类，聊天中的点名不能把另行提交的行动降为聊天。
-          const actionIds = new Set(
-            toolCalls
-              .filter((call) => {
-                const ruling = companionRulingFromToolCall(call);
-                return (
-                  ruling &&
-                  !resolveMentionRefs(parseMentionRefs(companionPlainText(ruling.intent)), targets)
-                    .length
-                );
-              })
-              .map((call) => call.id),
+          const segments = companionSegments(responses);
+          const { chatSegments, actionSegment } = classifyCompanionSegments(
+            segments,
+            (segment) =>
+              resolveMentionRefs(parseMentionRefs(companionPlainText(segment.text)), targets)
+                .length > 0,
           );
-          const project = (action: boolean) =>
-            responses
-              .map((response) => ({
-                ...response,
-                content: response.content.filter(
-                  (part) => part.type === "toolCall" && actionIds.has(part.id) === action,
-                ),
-              }))
-              .filter((response) => response.content.length);
-          actionResponses = project(true);
-          chatResponses = project(false);
-          const ruling = [...toolCalls].reverse().find((call) => actionIds.has(call.id));
-          hostTurn = ruling ? companionRulingFromToolCall(ruling)?.intent : undefined;
+          const template = responses.at(-1);
+          const zeroUsage: (typeof responses)[number]["usage"] | undefined = template
+            ? {
+                input: 0,
+                output: 0,
+                cacheRead: 0,
+                cacheWrite: 0,
+                totalTokens: 0,
+                cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+              }
+            : undefined;
+          const totalUsage = template
+            ? responses.reduce<(typeof responses)[number]["usage"]>(
+                (acc, item) => ({
+                  input: acc.input + item.usage.input,
+                  output: acc.output + item.usage.output,
+                  cacheRead: acc.cacheRead + item.usage.cacheRead,
+                  cacheWrite: acc.cacheWrite + item.usage.cacheWrite,
+                  totalTokens: acc.totalTokens + item.usage.totalTokens,
+                  ...(acc.reasoning || item.usage.reasoning
+                    ? { reasoning: (acc.reasoning ?? 0) + (item.usage.reasoning ?? 0) }
+                    : {}),
+                  cost: {
+                    input: acc.cost.input + item.usage.cost.input,
+                    output: acc.cost.output + item.usage.cost.output,
+                    cacheRead: acc.cost.cacheRead + item.usage.cost.cacheRead,
+                    cacheWrite: acc.cost.cacheWrite + item.usage.cost.cacheWrite,
+                    total: acc.cost.total + item.usage.cost.total,
+                  },
+                }),
+                structuredClone(zeroUsage!),
+              )
+            : undefined;
+          const wrapSegments = (items: CompanionSegment[], usage = totalUsage) =>
+            template && items.length
+              ? [
+                  {
+                    ...template,
+                    usage: usage ? structuredClone(usage) : template.usage,
+                    content: [{ type: "text" as const, text: formatCompanionSegments(items) }],
+                  },
+                ]
+              : [];
+          chatResponses = wrapSegments(chatSegments);
+          actionResponses = actionSegment
+            ? wrapSegments([actionSegment], chatResponses.length ? zeroUsage : totalUsage)
+            : [];
+          hostTurn = actionSegment?.text;
           mentions = resolveMentionRefs(companionMentionRefs(chatResponses), targets);
-          if (isDirectMention(options) && !toolCalls.length && !withdrewAction)
+          if (isDirectMention(options) && !segments.length && !withdrewAction)
             throw new NoCompanionResponseError();
         }
         const persistenceError = buffer.error();
@@ -511,6 +548,12 @@ export class ChatRuns {
             this.context.store.save(state, {
               ...latest,
               status: abort.signal.aborted && !persistenceFailed ? "cancelled" : "failed",
+              ...(latest.kind === "assistant" &&
+              latest.inputBatch?.state !== "prepared" &&
+              !abort.signal.aborted &&
+              !persistenceFailed
+                ? { retryable: !buffer.hasToolCall() }
+                : {}),
               ...(error instanceof NoCompanionResponseError ? { internal: false } : {}),
               error:
                 abort.signal.aborted && !persistenceFailed

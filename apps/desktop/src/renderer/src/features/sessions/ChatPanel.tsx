@@ -1,4 +1,5 @@
 import type { ChatMessage } from "@jointarp/core/shared/game";
+import { HOST_MENTION_ID } from "@jointarp/core/shared/mentions";
 import type { GameSession, SessionModule } from "@jointarp/core/shared/session";
 import type { Character } from "@jointarp/module/character";
 import { documentIdentity } from "@jointarp/module/document-path";
@@ -25,7 +26,7 @@ import { ChatComposer } from "./ChatComposer";
 import { MessageEntry } from "./ChatMessageEntry";
 import { ChatMessageList, type ChatMessageListHandle } from "./ChatMessageList";
 import { DiceCard } from "./DiceCard";
-import type { GameClient } from "./game-client";
+import { errorMessage, type GameClient } from "./game-client";
 import { LaunchCard } from "./LaunchCard";
 import { createNpcPortraitResolver } from "./npc-portrait";
 import { PlayerRolesContext, type PlayerRole } from "./player-role";
@@ -214,6 +215,14 @@ function RoomChat({
         .map((target) => ({ ...target, name: target.label })),
     [mentionTargets.data, player?.id],
   );
+  const mentionTargetIds = useMemo(() => {
+    if (!mentionTargets.data) return undefined;
+    const ids = new Set<string>([HOST_MENTION_ID]);
+    if (player?.id) ids.add(player.id);
+    for (const target of mentionTargets.data) ids.add(target.id);
+    for (const id of roleMap.keys()) ids.add(id);
+    return ids;
+  }, [mentionTargets.data, player?.id, roleMap]);
   const [dockHeight, setDockHeight] = useState(0);
   const dockRef = useCallback((node: HTMLDivElement | null) => {
     if (!node) return;
@@ -243,6 +252,12 @@ function RoomChat({
       clearUnread();
       messageList.current?.scrollToBottom();
     },
+  });
+  const retry = useMutation({
+    mutationFn: ({ messageId }: { messageId: string }) =>
+      client.chat.retry({ roomId, messageId, clientRequestId: crypto.randomUUID() }),
+    onSuccess: (message) => log.actions.acceptMessage(message),
+    onError: (reason) => log.reportError(`重试失败：${errorMessage(reason)}`),
   });
   const { chatStatus, quickMention } = composer;
   useImperativeHandle(actionsRef, () => ({ mention: quickMention }), [quickMention]);
@@ -352,8 +367,13 @@ function RoomChat({
                     grouped={grouped}
                     onOpenCharacterCard={setOpenCharacterId}
                     onQuickMention={quickMention}
+                    mentionTargetIds={mentionTargetIds}
                     onConvertToChat={(id) => void composer.convertToChat(id)}
                     convertingMessageId={composer.convertingMessageId}
+                    isHost={log.isHost}
+                    onRetry={(messageId) => retry.mutate({ messageId })}
+                    retryingMessageId={retry.isPending ? retry.variables?.messageId : undefined}
+                    retryDisabled={retry.isPending || Boolean(log.chatActivity?.running)}
                     detailsMessage={showReasoning ? detailsMessage : undefined}
                   />
                 );

@@ -19,6 +19,18 @@ bun run dev
 
 [桌面开发](apps/desktop/README.md) · [模组 CLI](packages/module-cli/README.md) · [开发文档](docs/README.md) · [测试维护](docs/测试维护.md) · [发布流程](docs/发布流程.md)
 
+## Antigravity ACP
+
+桌面端检测到本机可执行的 `agy` 后，会在模型设置中提供 Google Antigravity（agy ACP）。TARP 只启动官方 ACP 子进程，凭据继续由 `agy` 管理，不会读取、复制或保存 Antigravity OAuth token。TARP 不启用 `--dangerously-skip-permissions`，无法展示的 ACP 权限请求会按安全策略拒绝。
+
+如果应用没有检测到 `agy`，可以在启动环境中设置 `AGY_ACP_CLI` 为可执行文件的绝对路径。使用前请先在 `agy` CLI 中完成登录。
+
+## Grok Build ACP
+
+桌面端检测到本机可执行的 `grok` 后，会在模型设置中提供 Grok Build。TARP 使用 Grok Build 官方文档提供的 `grok agent --always-approve stdio` ACP 入口，模型目录、流式回复、工具调用和会话恢复都走标准 ACP。登录凭据仍由 Grok Build 管理，TARP 不读取、复制或保存 Grok token，也不会创建工作树。
+
+如果应用没有检测到 `grok`，可以设置 `GROK_ACP_CLI` 或 `TARP_GROK_ACP_CLI` 为可执行文件的绝对路径。使用前请先在 Grok Build CLI 中完成登录。`--always-approve` 是 Grok 官方为非交互 ACP 客户端提供的自动批准模式，运行时仍应把 TARP 只用于可信的本地工作区。
+
 ## 许可证
 
 原创代码与文档采用 [GPL-3.0-only](LICENSE)，允许商业使用。版权及授权范围见 [NOTICE.md](NOTICE.md)；第三方依赖、模组、规则和素材遵循各自的授权条件。

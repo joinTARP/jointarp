@@ -39,15 +39,16 @@ it("房间独立选择并持久化模型，聊天使用各自模型，应用默�
     const store = new RoomAiSettingsStore(sessions, settings);
     assert.deepEqual(await store.get(a.id), { selection: null, ready: false });
     await assert.rejects(store.credentials(a.id));
-    await settings.setDefaultModel(provider, models[0].id, "low");
+    await settings.setDefaultModel(provider, models[0].id, "low", true);
     const c = await createSession(sessions, module, "房间 C", await settings.defaults());
     assert.equal((await store.get(c.id)).selection?.model, models[0].id);
     assert.equal((await store.get(c.id)).ready, true);
     assert.equal((await store.credentials(c.id)).config.thinkingLevel, "low");
+    assert.equal((await store.credentials(c.id)).config.fast, true);
     assert.equal((await store.get(a.id)).selection, null);
     assert.equal((await new LocalGameSettings(root).get()).defaultModel?.model, models[0].id);
-    await store.select(a.id, provider, models[0].id, "high");
-    await store.select(b.id, provider, models[1].id);
+    await store.select(a.id, provider, models[0].id, "high", true);
+    await store.select(b.id, provider, models[1].id, undefined, false);
     assert.equal((await store.credentials(a.id)).config.model, models[0].id);
     assert.equal((await store.credentials(b.id)).config.model, models[1].id);
     assert.equal(
@@ -76,6 +77,8 @@ it("房间独立选择并持久化模型，聊天使用各自模型，应用默�
     const stored = readRoomSettings(join(sessions, a.id));
     assert.equal(stored.ai?.model, models[0].id);
     assert.equal(stored.ai?.thinkingLevel, "high");
+    assert.equal(stored.ai?.fast, true);
+    assert.equal(readRoomSettings(join(sessions, b.id)).ai?.fast, undefined);
     assert.deepEqual(stored.compaction, {
       host: { thresholdTokens: null },
       companion: { thresholdTokens: 16000 },
@@ -94,11 +97,16 @@ it("房间独立选择并持久化模型，聊天使用各自模型，应用默�
               messageId: args.messageId,
               reference: { sessionId: randomUUID(), beforeEntryId: null, afterEntryId: "input" },
             });
-          if (seen.length < 2)
+          if (seen.length < 2) {
             assert.equal(
               args.config.thinkingLevel,
               args.roomDirectory === join(sessions, a.id) ? "high" : undefined,
             );
+            assert.equal(
+              args.config.fast,
+              args.roomDirectory === join(sessions, a.id) ? true : undefined,
+            );
+          }
           seen.push({ room: args.roomDirectory, model: args.config.model });
           if (args.roomDirectory === join(sessions, a.id) && !failedOnce) {
             failedOnce = true;

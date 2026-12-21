@@ -1,7 +1,8 @@
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 
-import type { AuthContext, Provider } from "@earendil-works/pi-ai";
+import type { AuthContext, Model, Provider } from "@earendil-works/pi-ai";
 import { builtinProviders } from "@earendil-works/pi-ai/providers/all";
+import { discoverAcpModels, type AcpDiscoveredModel } from "@jointarp/core/node/agent/acp-client";
 import { ModelRuntime, InMemoryModelsStore } from "@jointarp/core/node/agent/models";
 import { createIdentityId } from "@jointarp/core/node/identity";
 import { structuredFile, StructuredFileError } from "@jointarp/core/node/storage/structured-file";
@@ -26,6 +27,36 @@ import {
   type StoredGameSettings,
 } from "../config/app-settings";
 
+export const ACP_PROVIDER_ID = "antigravity";
+export const GROK_PROVIDER_ID = "grok-build";
+
+export interface AcpProviderPreset {
+  readonly id: string;
+  readonly name: string;
+  readonly command: string;
+  readonly args: readonly string[];
+}
+
+export function acpProviderPresets(options: {
+  agyCli?: string;
+  grokCli?: string;
+}): AcpProviderPreset[] {
+  const presets: (AcpProviderPreset | undefined)[] = [
+    options.agyCli
+      ? { id: ACP_PROVIDER_ID, name: "Antigravity", command: options.agyCli, args: ["acp"] }
+      : undefined,
+    options.grokCli
+      ? {
+          id: GROK_PROVIDER_ID,
+          name: "Grok Build",
+          command: options.grokCli,
+          args: ["agent", "--always-approve", "stdio"],
+        }
+      : undefined,
+  ];
+  return presets.filter((value): value is AcpProviderPreset => Boolean(value));
+}
+
 const modelDefinition = z.object({ id: z.string().min(1) }).passthrough();
 const providerDefinition = z
   .object({
@@ -39,6 +70,50 @@ const modelsSchema = z.object({ providers: z.record(z.string(), providerDefiniti
 interface ModelSettings {
   runtime: ModelRuntime;
   definitions: z.infer<typeof modelsSchema>;
+}
+interface LocalGameSettingsOptions {
+  /** 已校验的 agy 可执行文件路径。未提供时不注册 ACP provider。 */
+  agyCli?: string;
+  /** 已校验的 grok 可执行文件路径。未提供时不注册 ACP provider。 */
+  grokCli?: string;
+}
+const ACP_API = "tarp-acp";
+
+function createAcpProvider(
+  providerId: string,
+  name: string,
+  models: readonly AcpDiscoveredModel[],
+): Provider {
+  const catalog: Model<typeof ACP_API>[] = models.map((item) => ({
+    id: item.id,
+    name: item.name,
+    api: ACP_API,
+    provider: providerId,
+    baseUrl: "acp://local",
+    input: ["text"],
+    cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+    reasoning: item.reasoning ?? false,
+    contextWindow: item.contextWindow ?? 200_000,
+    maxTokens: 16_384,
+  }));
+  return {
+    id: providerId,
+    name,
+    auth: {
+      apiKey: {
+        name: `${name} CLI`,
+        check: async () => ({ type: "api_key" as const, source: "ACP CLI" }),
+        resolve: async () => ({ auth: {}, source: "ACP CLI" }),
+      },
+    },
+    getModels: () => catalog,
+    stream: () => {
+      throw new Error("ACP provider 由 TARP AgentBackend 直接运行");
+    },
+    streamSimple: () => {
+      throw new Error("ACP provider 由 TARP AgentBackend 直接运行");
+    },
+  };
 }
 export const connectProviderSchema = z
   .object({
@@ -97,10 +172,13 @@ export class LocalGameSettings {
   private readonly builtins = builtinProviders();
   private runtimePromise?: Promise<ModelRuntime>;
   private queue: Promise<unknown> = Promise.resolve();
-  constructor(root: string) {
+  private readonly acpPresets: AcpProviderPreset[];
+  private readonly acpFastModels = new Map<string, Set<string>>();
+  constructor(root: string, options: LocalGameSettingsOptions = {}) {
     this.configPath = join(root, appSettingsFileName);
     this.modelsPath = join(root, "models.json");
     this.authPath = join(root, "auth.json");
+    this.acpPresets = acpProviderPresets(options);
   }
   private serial<T>(fn: () => Promise<T>): Promise<T> {
     const next = this.queue.then(fn);
@@ -133,9 +211,34 @@ export class LocalGameSettings {
         allowModelNetwork: false,
         refreshOnCreate: false,
       })
-        .then((runtime) => {
+        .then(async (runtime) => {
           for (const provider of this.builtins)
             if (provider.auth.apiKey) runtime.registerNativeProvider(desktopProvider(provider));
+          for (const agent of this.acpPresets) {
+            try {
+              const discovered = await discoverAcpModels({
+                command: agent.command,
+                args: agent.args,
+                cwd: dirname(this.configPath),
+              });
+              this.acpFastModels.set(
+                agent.id,
+                new Set(discovered.filter((item) => item.supportsFast).map((item) => item.id)),
+              );
+              runtime.registerNativeProvider(
+                createAcpProvider(
+                  agent.id,
+                  agent.name,
+                  discovered.length ? discovered : [{ id: "default", name: agent.name }],
+                ),
+              );
+            } catch {
+              this.acpFastModels.set(agent.id, new Set());
+              runtime.registerNativeProvider(
+                createAcpProvider(agent.id, agent.name, [{ id: "default", name: agent.name }]),
+              );
+            }
+          }
           return runtime;
         })
         .catch((error) => {
@@ -194,7 +297,8 @@ export class LocalGameSettings {
       .filter(
         (provider) =>
           provider.id !== "openai-codex" &&
-          (definitions.providers[provider.id] ||
+          (this.acpPresets.some((preset) => preset.id === provider.id) ||
+            definitions.providers[provider.id] ||
             stored.some((value) => value.providerId === provider.id) ||
             runtime.hasConfiguredAuth(provider.id)),
       )
@@ -205,7 +309,10 @@ export class LocalGameSettings {
           id: provider.id,
           name: provider.name,
           custom,
-          hasKey: runtime.hasConfiguredAuth(provider.id),
+          hasKey:
+            this.acpPresets.some((preset) => preset.id === provider.id) ||
+            runtime.hasConfiguredAuth(provider.id),
+          ...(this.acpPresets.some((preset) => preset.id === provider.id) ? { managed: true } : {}),
           ...(custom
             ? {
                 baseUrl: definition?.baseUrl,
@@ -219,14 +326,15 @@ export class LocalGameSettings {
     return { providers, defaultModel: settings.defaults.ai };
   }
   providers() {
-    return this.serial(async () =>
-      this.builtins
+    return this.serial(async () => [
+      ...this.builtins
         .filter(
           (provider) =>
             provider.id !== "openai-codex" && provider.auth.apiKey && provider.getModels().length,
         )
         .map((provider) => ({ id: provider.id, name: provider.name })),
-    );
+      ...this.acpPresets.map(({ id, name }) => ({ id, name })),
+    ]);
   }
   player() {
     return this.serial(async () => ({ ...(await this.load()).player }));
@@ -251,15 +359,20 @@ export class LocalGameSettings {
   async availableModels(): Promise<AvailableAiModel[]> {
     return this.listAvailableModels(await this.modelRuntime());
   }
+  private supportsFastModel(model: Model<any>): boolean {
+    if (model.api === "openai-responses" || model.api === "openai-codex-responses") return true;
+    return this.acpFastModels.get(model.provider)?.has(model.id) ?? false;
+  }
   private async listAvailableModels(runtime: ModelRuntime): Promise<AvailableAiModel[]> {
     return (await runtime.getAvailable()).map((model) => ({
       provider: model.provider,
       model: model.id,
       name: model.name,
       providerName: runtime.getProvider(model.provider)?.name ?? model.provider,
+      ...(this.supportsFastModel(model) ? { supportsFast: true } : {}),
     }));
   }
-  setDefaultModel(provider: string, model: string, thinkingLevel?: ThinkingLevel) {
+  setDefaultModel(provider: string, model: string, thinkingLevel?: ThinkingLevel, fast?: boolean) {
     return this.serial(async () => {
       const models = await this.loadModels();
       const selected = (await this.listAvailableModels(models.runtime)).find(
@@ -271,7 +384,14 @@ export class LocalGameSettings {
         ...current,
         game: {
           ...current.game!,
-          defaults: { ...current.game!.defaults, ai: { ...selected, thinkingLevel } },
+          defaults: {
+            ...current.game!.defaults,
+            ai: {
+              ...selected,
+              ...(thinkingLevel !== undefined ? { thinkingLevel } : {}),
+              ...(fast === true && selected.supportsFast ? { fast: true } : {}),
+            },
+          },
         },
       }));
       return this.publicSettings(models);
@@ -298,6 +418,12 @@ export class LocalGameSettings {
       const parsed = connectProviderSchema.parse(input);
       const models = await this.loadModels();
       const { runtime, definitions } = models;
+      const managed = this.acpPresets.find((preset) => preset.id === parsed.provider);
+      if (managed) {
+        if (parsed.custom || !runtime.getProvider(parsed.provider))
+          throw new ORPCError("BAD_REQUEST", { message: `本机未检测到可用的 ${managed.name} CLI` });
+        return this.publicSettings(models);
+      }
       const builtin = this.builtins.find((provider) => provider.id === parsed.provider);
       if (parsed.custom ? Boolean(builtin) : !builtin?.auth.apiKey)
         throw new ORPCError("BAD_REQUEST", {
@@ -359,6 +485,7 @@ export class LocalGameSettings {
   }
   disconnect(provider: string) {
     return this.serial(async () => {
+      if (this.acpPresets.some((preset) => preset.id === provider)) return this.publicSettings();
       const models = await this.loadModels();
       const { runtime } = models;
       await runtime.logout(provider);
@@ -375,6 +502,9 @@ export class LocalGameSettings {
       return this.publicSettings(models);
     });
   }
+  async close(): Promise<void> {
+    await this.runtimePromise;
+  }
   async credentialsFor(selection: AvailableAiModel) {
     const runtime = await this.modelRuntime();
     if (
@@ -390,6 +520,7 @@ export class LocalGameSettings {
         provider: selection.provider,
         model: selection.model,
         thinkingLevel: selection.thinkingLevel,
+        fast: selection.fast,
       },
     };
   }

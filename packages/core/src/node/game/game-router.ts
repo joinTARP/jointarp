@@ -68,6 +68,10 @@ export const gameRouter = game.router({
       assertHost(context.isHost === true);
       return context.chat.resolveInput(input, context.player);
     }),
+    retry: game.chat.retry.handler(({ context, input }) => {
+      assertHost(context.isHost === true);
+      return context.chat.retry(input, context.player);
+    }),
     history: game.chat.history.handler(({ context, input }) =>
       context.chat.history(input, context.player, context.isHost === true),
     ),
