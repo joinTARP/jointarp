@@ -463,7 +463,10 @@ export class ModuleCache {
           let manifest: ModuleManifest;
           if (response.status === 304 && previous && attempt === 0) manifest = previous;
           else {
-            if (!response.ok) throw new Error("读取模组清单失败，请重试");
+            if (!response.ok) {
+              await response.body?.cancel().catch(() => {});
+              throw new Error("读取模组清单失败，请重试");
+            }
             manifest = parseManifest(
               JSON.parse(new TextDecoder().decode(await boundedBytes(response, MAX_MANIFEST))),
             );

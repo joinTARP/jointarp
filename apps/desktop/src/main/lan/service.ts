@@ -717,35 +717,16 @@ export class LanService {
         return response;
       }
       const reader = response.body.getReader();
-      let finished = false;
-      const done = () => {
-        if (finished) return;
-        finished = true;
-        release();
-      };
+      // 即使页面尚未开始读取，底层流也可能因超时或断线而结束。
+      void reader.closed.then(release, release);
       const trackedBody = new ReadableStream<Uint8Array>(
         {
           async pull(controller) {
-            try {
-              const next = await reader.read();
-              if (next.done) {
-                done();
-                controller.close();
-                return;
-              }
-              controller.enqueue(next.value);
-            } catch (error) {
-              done();
-              controller.error(error);
-            }
+            const next = await reader.read();
+            if (next.done) controller.close();
+            else controller.enqueue(next.value);
           },
-          async cancel(reason) {
-            try {
-              await reader.cancel(reason);
-            } finally {
-              done();
-            }
-          },
+          cancel: (reason) => reader.cancel(reason),
         },
         { highWaterMark: 0 },
       );

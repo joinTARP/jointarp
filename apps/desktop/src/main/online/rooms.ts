@@ -287,6 +287,10 @@ export class OnlineRooms {
       if (this.hosted.roomId !== roomId) throw Error("请先停止另一个互联网房间");
       return this.rooms.status(roomId);
     }
+    if (this.hostingRoomId) {
+      if (this.hostingRoomId !== roomId) throw Error("请先停止另一个房间的联机");
+      throw Error("正在开放互联网房间");
+    }
     const generation = this.hostGeneration;
     this.hostingRoomId = roomId;
     const { update } = this.begin(roomId);

@@ -621,6 +621,51 @@ test("LAN 成员断开连接超时后回收槽位且白名单仍可免审重连�
   }
 });
 
+test("P2P 图片未读取就中断和模组清单失败都不会占住后续下载名额", async () => {
+  const fixture = await createMinimalLanFixture();
+  const { guest, room } = fixture;
+  const streams: ReadableStreamDefaultController<Uint8Array>[] = [];
+  let cancelled = 0;
+  guest.attachRemote(room.id, {
+    transport: "p2p",
+    base: "p2p:012345",
+    token: "test",
+    link: {
+      call: async () => {
+        throw Error("测试不应调用游戏接口");
+      },
+    },
+    controller: new AbortController(),
+    closed: false,
+    request: async (path) =>
+      new Response(
+        new ReadableStream<Uint8Array>({
+          start(controller) {
+            streams.push(controller);
+          },
+          cancel() {
+            cancelled++;
+          },
+        }),
+        { status: path === "/module/manifest" ? 503 : 200 },
+      ),
+  });
+  try {
+    for (let i = 0; i < 3; i++) {
+      const image = await guest.media(
+        `tarp://document/room:${room.id}?path=&image=test.png`,
+        "GET",
+      );
+      assert.equal(image?.status, 200);
+    }
+    for (const stream of streams) stream.error(Error("传输中断"));
+    await assert.rejects(guest.moduleResources(room.id), /读取模组清单失败/);
+    assert.equal(cancelled, 1);
+  } finally {
+    await fixture.cleanup();
+  }
+});
+
 test("watchStatus 实时推送房间状态并在取消时干净退出，lanRouter 保留结构化诊断错误", async () => {
   const fixture = await createMinimalLanFixture();
   const ports = new MessageChannel();

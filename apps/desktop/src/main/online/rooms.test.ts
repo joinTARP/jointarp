@@ -446,6 +446,10 @@ test("P2P 并发超过 4 张图全部 200 成功、三种断线原因准确传�
     // 2. host() 在 Coordinator.create 期间被 stop() 取消不残留僵尸 Hosted
     const cancelledHost = host.online.host(room.id);
     await firstRequested.promise;
+    // 重复开放不能覆盖第一个请求的取消目标，也不能再申请一个房间码。
+    await assert.rejects(host.online.host(randomUUID()), /请先停止另一个房间的联机/);
+    await assert.rejects(host.online.host(room.id), /正在开放互联网房间/);
+    assert.equal(createCalls, 1);
     // cancelJoin() 不得误取消正在进行的 host()
     host.online.cancelJoin();
     assert.equal(host.online.progress(room.id)?.stage, "service");
