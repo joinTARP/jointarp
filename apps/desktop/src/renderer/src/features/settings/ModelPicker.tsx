@@ -4,7 +4,7 @@ import {
   type AvailableAiModel,
 } from "@jointarp/core/shared/game";
 import { Check, Search } from "lucide-react";
-import { useRef, useState } from "react";
+import { useId, useRef, useState } from "react";
 
 import { Button } from "../../components/ui/button";
 import { Input } from "../../components/ui/input";
@@ -16,6 +16,7 @@ import {
   SelectTrigger,
   SelectValue,
 } from "../../components/ui/select";
+import { Switch } from "../../components/ui/switch";
 
 export function SearchField({
   value,
@@ -56,11 +57,17 @@ export function ModelPicker({
   onSelect: (model: AvailableAiModel) => void;
   onConnect?: () => void;
 }) {
+  const fastId = useId();
   const [thinkingLevel, setThinkingLevel] = useState<ThinkingLevel | "default">(
     selection?.thinkingLevel ?? "default",
   );
+  const [fast, setFast] = useState(selection?.fast === true);
   const choose = (model: AvailableAiModel) =>
-    onSelect({ ...model, thinkingLevel: thinkingLevel === "default" ? undefined : thinkingLevel });
+    onSelect({
+      ...model,
+      thinkingLevel: thinkingLevel === "default" ? undefined : thinkingLevel,
+      fast: fast && model.supportsFast ? true : undefined,
+    });
   const [search, setSearch] = useState("");
   const list = useRef<HTMLDivElement>(null);
   const query = search.trim().toLowerCase();
@@ -140,6 +147,17 @@ export function ModelPicker({
         <p className="text-muted-foreground text-xs">
           选择强度后点击模型保存。实际强度由模型支持范围决定，不支持推理的模型会忽略此设置。
         </p>
+        <div className="flex items-center justify-between gap-4 pt-1">
+          <div className="min-w-0">
+            <label htmlFor={fastId} className="text-sm font-medium">
+              快速模式
+            </label>
+            <p className="text-muted-foreground text-xs">
+              开启后响应更快，但可能消耗更多额度；不支持的模型会忽略。
+            </p>
+          </div>
+          <Switch id={fastId} checked={fast} disabled={busy || loading} onCheckedChange={setFast} />
+        </div>
       </div>
       <SearchField value={search} onChange={setSearch} placeholder="搜索模型名称或服务商" />
       {loading ? (
@@ -172,7 +190,14 @@ export function ModelPicker({
                     onClick={() => choose(model)}
                   >
                     <span className="min-w-0 flex-1">
-                      <span className="block text-sm font-medium break-all">{model.name}</span>
+                      <span className="flex items-center gap-1.5 text-sm font-medium break-all">
+                        <span>{model.name}</span>
+                        {model.supportsFast ? (
+                          <span className="bg-primary/10 text-primary shrink-0 rounded px-1.5 py-0.5 text-[10px] leading-none font-medium">
+                            快速
+                          </span>
+                        ) : null}
+                      </span>
                       {model.name !== model.model ? (
                         <span className="text-muted-foreground mt-1 block text-xs break-all">
                           {model.model}

@@ -24,7 +24,7 @@ import type { CompactionRole } from "../../shared/compaction-settings";
 import { initializeRoomSettings } from "../sessions/room-settings";
 import { createSession, openSessionDatabase } from "../sessions/session-store";
 import { inputBatchCustomType } from "./input-batch";
-import { createPiRuntime, roomResources } from "./pi-runtime";
+import { createPiRuntime, folderIndexReceiptType, roomResources } from "./pi-runtime";
 
 async function fixture(
   role: CompactionRole = "host",
@@ -528,119 +528,88 @@ test("主持输入原文与接收标记同条落盘，连续请求保持已有�
   ).toContain(failedId);
 });
 
-for (const tool of [
-  "companion_silent",
-  "companion_request_ruling",
-  "companion_perform",
-  "companion_withdraw_action",
-] as const) {
-  test(`队友 ${tool} 保存结果后按工具语义结束或继续模型请求`, async () => {
-    const f = await fixture("companion");
-    await mkdir(join(f.directory, "game"));
-    const companionId = randomUUID();
-    const pendingId = randomUUID();
-    const withdrawn: string[] = [];
-    const terminal = tool !== "companion_perform";
-    f.provider.setResponses([
-      fauxAssistantMessage(
-        fauxToolCall(
-          tool,
-          tool === "companion_silent"
-            ? {}
-            : tool === "companion_withdraw_action"
-              ? { messageId: pendingId }
-              : tool === "companion_request_ruling"
-                ? { intent: "点燃火把并跟上" }
-                : { text: "我准备好了" },
-        ),
-        { stopReason: "toolUse" },
-      ),
-      fauxAssistantMessage("收尾"),
-    ]);
-    const runtime = createPiRuntime({ modelRuntime: async () => f.modelRuntime });
-    const signal = new AbortController().signal;
-    await runtime.run({
-      roomDirectory: f.directory,
-      messageId: randomUUID(),
-      text: "判断是否行动",
-      config: { provider: f.provider.provider.id, model: f.provider.getModel().id },
-      companion: { id: companionId, personality: "谨慎的队友" },
-      requireResponse: tool === "companion_withdraw_action",
-      withdrawAction: async (messageId) => {
-        withdrawn.push(messageId);
-        return {
-          id: messageId,
-          roomId: randomUUID(),
-          sequence: 1,
-          revision: 1,
-          kind: "assistant",
-          senderId: companionId,
-          companionId,
-          nickname: "队友",
-          createdAt: new Date().toISOString(),
-          status: "complete",
-          chatOnly: true,
-          agentMessages: [],
-        };
-      },
-      signal,
-      onAgentEvent: () => {},
-    });
-    expect(signal.aborted).toBe(false);
-    expect(withdrawn).toEqual(tool === "companion_withdraw_action" ? [pendingId] : []);
-    expect(f.provider.state.callCount).toBe(terminal ? 1 : 2);
-    const manager = SessionManager.open(
-      join(f.directory, "agent", `companion-${companionId}.jsonl`),
-    );
-    expect(
-      manager
-        .buildSessionContext()
-        .messages.some(
-          (message) =>
-            message.role === "toolResult" && message.toolName === tool && !message.isError,
-        ),
-    ).toBe(true);
+test("队友撤回工具保存结果后直接结束回合，撤回失败时允许继续发言", async () => {
+  const f = await fixture("companion");
+  await mkdir(join(f.directory, "game"));
+  const companionId = randomUUID();
+  const pendingId = randomUUID();
+  const withdrawn: string[] = [];
+  f.provider.setResponses([
+    fauxAssistantMessage(fauxToolCall("companion_withdraw_action", { messageId: pendingId }), {
+      stopReason: "toolUse",
+    }),
+    fauxAssistantMessage("<message chat>\n不会再继续调用\n</message>"),
+  ]);
+  const runtime = createPiRuntime({ modelRuntime: async () => f.modelRuntime });
+  const signal = new AbortController().signal;
+  await runtime.run({
+    roomDirectory: f.directory,
+    messageId: randomUUID(),
+    text: "判断是否行动",
+    config: { provider: f.provider.provider.id, model: f.provider.getModel().id },
+    companion: { id: companionId, personality: "谨慎的队友" },
+    requireResponse: true,
+    withdrawAction: async (messageId) => {
+      withdrawn.push(messageId);
+      return {
+        id: messageId,
+        roomId: randomUUID(),
+        sequence: 1,
+        revision: 1,
+        kind: "assistant",
+        senderId: companionId,
+        companionId,
+        nickname: "队友",
+        createdAt: new Date().toISOString(),
+        status: "complete",
+        chatOnly: true,
+        agentMessages: [],
+      };
+    },
+    signal,
+    onAgentEvent: () => {},
   });
-}
+  expect(signal.aborted).toBe(false);
+  expect(withdrawn).toEqual([pendingId]);
+  expect(f.provider.state.callCount).toBe(1);
+  const manager = SessionManager.open(join(f.directory, "agent", `companion-${companionId}.jsonl`));
+  expect(
+    manager
+      .buildSessionContext()
+      .messages.some(
+        (message) =>
+          message.role === "toolResult" &&
+          message.toolName === "companion_withdraw_action" &&
+          !message.isError,
+      ),
+  ).toBe(true);
+});
 
-for (const mode of ["invalid", "mention", "withdraw"] as const) {
-  test(`行动工具${mode === "invalid" ? "失败" : mode === "mention" ? "转为点名聊天" : "撤回失败"}不会提前结束队友回合`, async () => {
-    const f = await fixture("companion");
-    await mkdir(join(f.directory, "game"));
-    f.provider.setResponses([
-      fauxAssistantMessage(
-        fauxToolCall(
-          mode === "withdraw" ? "companion_withdraw_action" : "companion_request_ruling",
-          mode === "withdraw"
-            ? { messageId: randomUUID() }
-            : mode === "invalid"
-              ? { intent: "" }
-              : { intent: "[@玩家](#mention/player) 你先走吗？" },
-        ),
-        { stopReason: "toolUse" },
-      ),
-      fauxAssistantMessage(fauxToolCall("companion_perform", { text: "我先等你的决定。" }), {
-        stopReason: "toolUse",
-      }),
-      fauxAssistantMessage(""),
-    ]);
-    const runtime = createPiRuntime({ modelRuntime: async () => f.modelRuntime });
-    await runtime.run({
-      roomDirectory: f.directory,
-      messageId: randomUUID(),
-      text: "判断是否行动",
-      config: { provider: f.provider.provider.id, model: f.provider.getModel().id },
-      companion: { id: randomUUID(), personality: "谨慎的队友" },
-      mentionTargets: [{ id: "player", kind: "player", nickname: "玩家", label: "玩家" }],
-      withdrawAction: async () => {
-        throw new Error("该行动已开始提交");
-      },
-      signal: new AbortController().signal,
-      onAgentEvent: () => {},
-    });
-    expect(f.provider.state.callCount).toBe(3);
+test("撤回失败不会提前结束队友回合，模型可继续按分段协议发言", async () => {
+  const f = await fixture("companion");
+  await mkdir(join(f.directory, "game"));
+  f.provider.setResponses([
+    fauxAssistantMessage(fauxToolCall("companion_withdraw_action", { messageId: randomUUID() }), {
+      stopReason: "toolUse",
+    }),
+    fauxAssistantMessage("<message chat>\n我先等你的决定。\n</message>"),
+  ]);
+  const runtime = createPiRuntime({ modelRuntime: async () => f.modelRuntime });
+  await runtime.run({
+    roomDirectory: f.directory,
+    messageId: randomUUID(),
+    text: "判断是否行动",
+    config: { provider: f.provider.provider.id, model: f.provider.getModel().id },
+    companion: { id: randomUUID(), personality: "谨慎的队友" },
+    mentionTargets: [{ id: "player", kind: "player", nickname: "玩家", label: "玩家" }],
+    withdrawAction: async () => {
+      throw new Error("该行动已开始提交");
+    },
+    signal: new AbortController().signal,
+    onAgentEvent: () => {},
   });
-}
+  expect(f.provider.state.callCount).toBe(2);
+});
 
 test("队友增量输入跨重开和压缩保留接收记录，事件更新重送，取消不吞掉新事件", async () => {
   const f = await fixture("companion");
@@ -667,9 +636,7 @@ test("队友增量输入跨重开和压缩保留接收记录，事件更新重�
         expect(input.events).toEqual(expected);
         expect(input.scene).toEqual({ id: "door" });
         if (cancel) controller.abort();
-        return fauxAssistantMessage(fauxToolCall("companion_silent", {}), {
-          stopReason: "toolUse",
-        });
+        return fauxAssistantMessage("<message silent>\n</message>");
       },
     ]);
     const result = runtime.run({
@@ -706,5 +673,93 @@ test("队友增量输入跨重开和压缩保留接收记录，事件更新重�
   const restored = SessionManager.open(path);
   expect(JSON.stringify(restored.buildSessionContext().messages)).not.toContain(
     "companion_event_receipt",
+  );
+});
+
+test("主持资料索引移出 SystemPrompt，按变更及压缩边界增量附带且失败不记录指纹", async () => {
+  const f = await fixture("host", undefined, 100_000);
+  const source = await createTestModule();
+  onTestFinished(source.cleanup);
+  const room = await createSession(source.sessions, source.modulePath, "主持资料索引缓存测试");
+  const roomDirectory = join(source.sessions, room.id);
+  const runtime = createPiRuntime({ modelRuntime: async () => f.modelRuntime });
+  onTestFinished(() => runtime.closeRoom!(roomDirectory));
+  const path = join(roomDirectory, "agent/session.jsonl");
+  const notePath = (name: string) => join(roomDirectory, "game", "物品", name);
+  const writeNote = async (name: string) => {
+    await mkdir(join(roomDirectory, "game", "物品"), { recursive: true });
+    await writeFile(notePath(name), JSON.stringify({ name }), "utf8");
+  };
+  await writeNote("初见线索.json");
+
+  const seen: { system: string; lastUser: string }[] = [];
+  const invoke = async (text: string, cancel = false) => {
+    const controller = new AbortController();
+    f.provider.setResponses([
+      (context) => {
+        const last = context.messages.at(-1)!;
+        const lastUser =
+          typeof last.content === "string"
+            ? last.content
+            : last.content
+                .filter((part) => part.type === "text")
+                .map((part) => part.text)
+                .join("");
+        seen.push({ system: getCurrentSystemPrompt(context.messages), lastUser });
+        if (cancel) controller.abort();
+        return fauxAssistantMessage("收到。");
+      },
+    ]);
+    const run = runtime.run({
+      roomDirectory,
+      messageId: randomUUID(),
+      text,
+      config: { provider: f.provider.provider.id, model: f.provider.getModel().id },
+      signal: controller.signal,
+      onAgentEvent: () => {},
+    });
+    if (cancel) await expect(run).rejects.toThrow();
+    else await run;
+  };
+
+  // 第 1 轮：SystemPrompt 不含文档名，本轮输入附带初始资料索引。
+  await invoke("第一轮");
+  expect(seen[0]!.system).not.toContain("初见线索");
+  expect(seen[0]!.lastUser).toContain("初见线索");
+
+  // 第 2 轮：无变更，不重复附带资料索引，SystemPrompt 稳定。
+  await invoke("第二轮");
+  expect(seen[1]!.system).toBe(seen[0]!.system);
+  expect(seen[1]!.lastUser).not.toContain("初见线索");
+
+  // 第 3 轮：新增文档，SystemPrompt 仍完全不变，本轮输入附带新资料索引。
+  await writeNote("新增密信.json");
+  await invoke("第三轮");
+  expect(seen[2]!.system).toBe(seen[0]!.system);
+  expect(seen[2]!.lastUser).toContain("新增密信");
+
+  // 第 4 轮：新增文档但本轮中止，指纹不提交；第 5 轮必须重发。
+  await writeNote("未提交线索.json");
+  await invoke("第四轮", true);
+  expect(seen[3]!.lastUser).toContain("未提交线索");
+  await invoke("第五轮");
+  expect(seen[4]!.lastUser).toContain("未提交线索");
+  expect(seen[4]!.system).toBe(seen[0]!.system);
+
+  // 第 6 轮：无变更，不再重复附带。
+  await invoke("第六轮");
+  expect(seen[5]!.lastUser).not.toContain("未提交线索");
+
+  // 第 7 轮：压缩之后没有新指纹，即使文档未变更也要重发最新资料索引。
+  await runtime.closeRoom!(roomDirectory);
+  const manager = SessionManager.open(path);
+  manager.appendCompaction("阶段摘要。", manager.getLeafId()!, 1000);
+  await invoke("第七轮");
+  expect(seen[6]!.lastUser).toContain("未提交线索");
+  expect(seen[6]!.system).toBe(seen[0]!.system);
+
+  const restored = SessionManager.open(path);
+  expect(JSON.stringify(restored.buildSessionContext().messages)).not.toContain(
+    folderIndexReceiptType,
   );
 });

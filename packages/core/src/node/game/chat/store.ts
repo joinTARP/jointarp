@@ -14,7 +14,7 @@ import type { RoomState } from "./types";
 
 export interface SubmissionRequest {
   playerId: string;
-  operation: "send" | "continue";
+  operation: "send" | "continue" | "retry";
   requestId: string;
   fingerprint: string;
 }

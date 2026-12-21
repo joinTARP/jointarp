@@ -16,6 +16,7 @@ export function createRunEventBuffer(
   let timer: ReturnType<typeof setTimeout> | undefined;
   let persistenceError: unknown;
   const toolIds = new Set<string>();
+  let hasToolCall = false;
   const flush = () => {
     if (timer) clearTimeout(timer);
     timer = undefined;
@@ -55,7 +56,23 @@ export function createRunEventBuffer(
     },
     history: (pi: PiMessageReference) => update({ pi }),
     model: (provider: string, model: string, contextWindow?: number) =>
-      update({ modelInfo: { provider, model, contextWindow } }),
+      update({
+        modelInfo: {
+          ...(latest.kind === "assistant" ? latest.modelInfo : undefined),
+          provider,
+          model,
+          ...(contextWindow !== undefined ? { contextWindow } : {}),
+        },
+      }),
+    contextTokens: (provider: string, model: string, contextTokens: number) =>
+      update({
+        modelInfo: {
+          ...(latest.kind === "assistant" ? latest.modelInfo : undefined),
+          provider,
+          model,
+          contextTokens,
+        },
+      }),
     flush,
     latest: () => latest,
     error: () => persistenceError,
@@ -76,6 +93,7 @@ export function createRunEventBuffer(
       if (firstTool) state.events.emit("change");
     },
     event: (raw: PublicAgentEvent) => {
+      if (raw.type === "toolcall_start" || raw.type === "toolcall_end") hasToolCall = true;
       const event = publicAgentEventSchema.parse(raw);
       if (event.type === "usage") {
         pendingEvents = pendingEvents.filter(
@@ -97,5 +115,6 @@ export function createRunEventBuffer(
     close: () => {
       if (timer) clearTimeout(timer);
     },
+    hasToolCall: () => hasToolCall || toolIds.size > 0,
   };
 }

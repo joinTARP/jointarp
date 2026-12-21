@@ -1,10 +1,30 @@
+import { existsSync } from "node:fs";
 import { cp, mkdir, readFile, rm } from "node:fs/promises";
-import { createRequire } from "node:module";
-import { dirname, join, resolve } from "node:path";
+import { builtinModules, createRequire } from "node:module";
+import { dirname, isAbsolute, join, resolve } from "node:path";
 
 import { datachannelPackage } from "./datachannel-package";
 
 const root = resolve(import.meta.dirname, "..");
+const builtinModuleNames = new Set([
+  ...builtinModules,
+  ...builtinModules.filter((name) => !name.startsWith("node:")).map((name) => `node:${name}`),
+]);
+
+function findPackageDirectory(name: string, from: string): string | undefined {
+  const parts = name.split("/");
+  for (let current = from; ; current = dirname(current)) {
+    for (const candidate of [
+      join(current, "node_modules", ...parts),
+      join(current, "node_modules", ".bun", "node_modules", ...parts),
+      join(root, "..", "..", "node_modules", ".bun", "node_modules", ...parts),
+    ]) {
+      if (existsSync(join(candidate, "package.json"))) return candidate;
+    }
+    const parent = dirname(current);
+    if (parent === current) return undefined;
+  }
+}
 const mode = process.argv[2] ?? "build";
 if (!["dev", "build", "package", "dist"].includes(mode)) throw new Error(`未知桌面命令：${mode}`);
 
@@ -29,7 +49,15 @@ async function copyDependency(name: string, from: string) {
   if (copied.has(name)) return;
   copied.add(name);
   const require = createRequire(join(from, "package.json"));
-  let directory = dirname(require.resolve(name));
+  let directory: string;
+  try {
+    const resolved = require.resolve(name);
+    if (!isAbsolute(resolved)) throw new Error("非绝对解析结果");
+    directory = dirname(resolved);
+  } catch {
+    directory =
+      findPackageDirectory(name, from) ?? dirname(require.resolve(`${name}/package.json`));
+  }
   for (;;) {
     const manifest = await readFile(join(directory, "package.json"), "utf8").catch(() => "{}");
     if (JSON.parse(manifest).name === name) break;
@@ -39,6 +67,7 @@ async function copyDependency(name: string, from: string) {
   }
   const manifest = JSON.parse(await readFile(join(directory, "package.json"), "utf8"));
   const destination = join(runtime, name);
+  await mkdir(dirname(destination), { recursive: true });
   await cp(directory, destination, {
     recursive: true,
     dereference: true,
@@ -57,8 +86,22 @@ async function copyDependency(name: string, from: string) {
       throw new Error(`node-datachannel 不支持当前平台：${target}`);
     await copyDependency(target, directory);
   }
-  for (const dependency of Object.keys(manifest.dependencies ?? {})) {
-    await copyDependency(dependency, directory);
+  const dependencies = Object.keys({
+    ...(manifest.dependencies ?? {}),
+    ...(manifest.peerDependencies ?? {}),
+  });
+  for (const dependency of dependencies) {
+    if (builtinModuleNames.has(dependency)) continue;
+    try {
+      await copyDependency(dependency, directory);
+    } catch (error) {
+      if (
+        Object.hasOwn(manifest.optionalDependencies ?? {}, dependency) ||
+        manifest.peerDependenciesMeta?.[dependency]?.optional === true
+      )
+        continue;
+      throw error;
+    }
   }
 }
 await copyDependency("quickjs-emscripten", root);

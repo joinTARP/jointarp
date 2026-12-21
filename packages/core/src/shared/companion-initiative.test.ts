@@ -32,8 +32,8 @@ test("默认与自定义主动性进入队友提示，替换说明时保留身�
   assert.ok(natural.includes(companionRoleplayInstructions));
   assert.ok(natural.indexOf(companionRoleplayInstructions) < natural.indexOf(personality));
   assert.ok(natural.includes(companionInitiativePrompts.natural));
-  for (const tool of ["companion_perform", "companion_request_ruling"])
-    assert.ok(natural.includes(tool));
+  for (const tag of ["<message chat>", "<message action>", "<message silent>"])
+    assert.ok(natural.includes(tag));
   const customPrompt = "只在被点名时开口。";
   const custom = companionInstructions(personality, {
     level: "custom",
@@ -49,6 +49,6 @@ test("默认与自定义主动性进入队友提示，替换说明时保留身�
   assert.ok(customized.includes("以角色台词为主。"));
   assert.ok(!customized.includes(companionRoleplayInstructions));
   assert.ok(customized.includes("不替真人决定"));
-  assert.ok(customized.includes("companion_request_ruling"));
+  assert.ok(customized.includes("<message action>"));
   assert.equal(companionInstructions(personality, defaults, false, null), natural);
 });

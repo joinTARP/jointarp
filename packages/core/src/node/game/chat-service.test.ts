@@ -568,6 +568,109 @@ describe("模型请求重试", () => {
 });
 
 describe("房间聊天业务", () => {
+  it("主持失败回复可以手动重试并保留原尝试", async () => {
+    let calls = 0;
+    const f = await fixture({
+      run: async (args) => {
+        calls++;
+        emitText(args.onAgentEvent, calls === 1 ? "中断的开头" : "重试成功");
+        if (calls === 1) throw new Error("temporary network failure");
+      },
+    });
+    onTestFinished(() => f.close());
+    await f.service.send(
+      { roomId: f.room.id, clientMessageId: randomUUID(), text: "观察入口", chatOnly: false },
+      player,
+    );
+    await waitFor(async () => {
+      const messages = (await f.service.history({ roomId: f.room.id, limit: 20 })).messages;
+      const assistant = messages.find((message) => message.kind === "assistant");
+      assert.equal(assistant?.status, "failed");
+      assert.equal(assistant?.retryable, true);
+    });
+    const before = (await f.service.history({ roomId: f.room.id, limit: 20 })).messages.find(
+      (message) => message.kind === "assistant",
+    )!;
+    const retried = await f.service.retry(
+      { roomId: f.room.id, messageId: before.id, clientRequestId: randomUUID() },
+      player,
+    );
+    assert.equal(retried.status, "running");
+    await waitFor(async () => {
+      const messages = (await f.service.history({ roomId: f.room.id, limit: 20 })).messages;
+      const assistants = messages.filter((message) => message.kind === "assistant");
+      assert.equal(assistants.length, 2);
+      assert.equal(assistants[0]!.status, "failed");
+      assert.equal(assistants[1]!.status, "complete");
+    });
+    assert.equal(calls, 2);
+  });
+
+  it("主持失败回复已经调用工具时不提供手动重试", async () => {
+    const f = await fixture({
+      run: async (args) => {
+        args.onAgentEvent({
+          type: "toolcall_start",
+          messageIndex: 0,
+          contentIndex: 0,
+          toolCall: { type: "toolCall", id: "write", name: "write", arguments: {} },
+        });
+        throw new Error("after tool call");
+      },
+    });
+    onTestFinished(() => f.close());
+    await f.service.send(
+      { roomId: f.room.id, clientMessageId: randomUUID(), text: "修改入口", chatOnly: false },
+      player,
+    );
+    let failed: Extract<ChatMessage, { kind: "assistant" }>;
+    await waitFor(async () => {
+      const message = (await f.service.history({ roomId: f.room.id, limit: 20 })).messages.find(
+        (item): item is Extract<ChatMessage, { kind: "assistant" }> => item.kind === "assistant",
+      );
+      assert(message);
+      assert(["failed", "interrupted"].includes(message.status));
+      failed = message;
+    });
+    assert.equal(failed!.retryable, false);
+    await assert.rejects(
+      f.service.retry(
+        { roomId: f.room.id, messageId: failed!.id, clientRequestId: randomUUID() },
+        player,
+      ),
+      /已经执行过工具/,
+    );
+  });
+
+  it("主持仅通过内部细节记录工具执行后失败也不提供手动重试", async () => {
+    const f = await fixture({
+      run: async (args) => {
+        args.onDetail?.({
+          id: "tool:update-1",
+          kind: "tool",
+          text: "batch_update",
+          status: "complete",
+        });
+        throw new Error("after internal tool");
+      },
+    });
+    onTestFinished(() => f.close());
+    await f.service.send(
+      { roomId: f.room.id, clientMessageId: randomUUID(), text: "修改入口", chatOnly: false },
+      player,
+    );
+    let failed: Extract<ChatMessage, { kind: "assistant" }>;
+    await waitFor(async () => {
+      const message = (await f.service.history({ roomId: f.room.id, limit: 20 })).messages.find(
+        (item): item is Extract<ChatMessage, { kind: "assistant" }> => item.kind === "assistant",
+      );
+      assert(message);
+      assert.equal(message.status, "failed");
+      failed = message;
+    });
+    assert.equal(failed!.retryable, false);
+  });
+
   it("关闭钩子失败仍释放数据库，房间可以重新打开", async () => {
     const closeError = new Error("关闭钩子失败");
     let fail = true;
@@ -2768,6 +2871,109 @@ it("统计更新终态不重复累加，回滚和通知淘汰不改变结果", a
     assert.equal((await metrics.read()).host.totals.totalTokens, 174);
   } finally {
     db?.close();
+    await f.close();
+  }
+});
+
+it("ACP 运行统计独立记录上下文占用与窗口容量，不受旧 Pi 历史干扰", async () => {
+  let turn = 0;
+  const f = await fixture({
+    run: async (args) => {
+      turn += 1;
+      args.onContextWindow?.(256_000);
+      args.onContextTokens?.(turn === 1 ? 18_400 : 21_600);
+      const usage =
+        turn === 1
+          ? {
+              input: 4_400,
+              output: 260,
+              cacheRead: 14_000,
+              cacheWrite: 0,
+              reasoning: 340,
+              totalTokens: 19_000,
+              cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0.015 },
+            }
+          : {
+              input: 0,
+              output: 0,
+              cacheRead: 0,
+              cacheWrite: 0,
+              totalTokens: 0,
+              cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+            };
+      const text = turn === 1 ? "收到，门开了。" : "走廊里一片漆黑。";
+      const message: Extract<ChatMessage, { kind: "assistant" }>["agentMessages"][number] = {
+        role: "assistant",
+        content: [{ type: "text", text }],
+        api: "tarp-acp",
+        provider: args.config.provider,
+        model: args.config.model,
+        usage,
+        stopReason: "stop",
+        timestamp: Date.now(),
+      };
+      args.onAgentEvent({
+        type: "message_start",
+        messageIndex: 0,
+        message: { ...message, content: [], stopReason: "pending" },
+      });
+      args.onAgentEvent({ type: "text_start", messageIndex: 0, contentIndex: 0 });
+      args.onAgentEvent({
+        type: "text_delta",
+        messageIndex: 0,
+        contentIndex: 0,
+        delta: text,
+      });
+      args.onAgentEvent({
+        type: "text_end",
+        messageIndex: 0,
+        contentIndex: 0,
+        content: text,
+      });
+      args.onAgentEvent({ type: "message_end", messageIndex: 0, message });
+    },
+  });
+  try {
+    const runTurn = async (text: string) => {
+      const { cursor } = await f.service.history({ roomId: f.room.id, limit: 50 });
+      const stream = roomChatEvents(f.sessions, f.service, {
+        roomId: f.room.id,
+        afterCursor: cursor,
+      });
+      await f.service.send(
+        { roomId: f.room.id, clientMessageId: randomUUID(), text, chatOnly: false },
+        player,
+      );
+      for await (const event of stream) {
+        if (
+          event.type === "message" &&
+          event.message.kind === "assistant" &&
+          event.message.status === "complete"
+        )
+          break;
+      }
+    };
+
+    await runTurn("推开门");
+    const first = await f.service.metrics(f.room.id);
+    assert.equal(first.host.current.contextTokens, 18_400);
+    assert.equal(first.host.current.contextWindow, 256_000);
+    assert.equal(first.host.current.contextManagedExternally, true);
+    assert.equal(first.host.totals.input, 4_400);
+    assert.equal(first.host.totals.cacheRead, 14_000);
+    assert.equal(first.host.totals.output, 260);
+    assert.equal(first.host.totals.reasoning, 340);
+    assert.equal(first.host.totals.totalTokens, 19_000);
+    assert.equal(first.host.totals.cost, 0.015);
+
+    // 第二轮只有 usage_update 上报当前上下文，不伪造 totals.totalTokens
+    await runTurn("往里走");
+    const second = await f.service.metrics(f.room.id);
+    assert.equal(second.host.current.contextTokens, 21_600);
+    assert.equal(second.host.current.contextWindow, 256_000);
+    assert.equal(second.host.current.contextManagedExternally, true);
+    assert.equal(second.host.totals.totalTokens, 19_000);
+  } finally {
     await f.close();
   }
 });

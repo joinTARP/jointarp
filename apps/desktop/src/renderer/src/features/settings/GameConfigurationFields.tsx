@@ -135,11 +135,22 @@ function ConfigurationModel({
       <div className="min-w-0 flex-1">
         <p className="text-sm font-medium">{label}</p>
         <p className="text-muted-foreground mt-1 text-xs break-words">
-          {selection
-            ? `${selection.providerName} · ${selection.name}`
-            : kind === "companion"
-              ? "跟随当前冒险主持模型"
-              : "尚未选择"}
+          {selection ? (
+            <span className="inline-flex flex-wrap items-center gap-1.5">
+              <span>
+                {selection.providerName} · {selection.name}
+              </span>
+              {selection.fast ? (
+                <span className="bg-primary/10 text-primary rounded px-1.5 py-0.5 text-[10px] leading-none font-medium">
+                  快速
+                </span>
+              ) : null}
+            </span>
+          ) : kind === "companion" ? (
+            "跟随当前冒险主持模型"
+          ) : (
+            "尚未选择"
+          )}
         </p>
         {unavailable ? (
           <p role="status" className="text-destructive mt-1 text-xs">

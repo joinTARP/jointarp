@@ -34,6 +34,7 @@ export class RoomAiSettingsStore {
     provider: string,
     model: string,
     thinkingLevel?: ThinkingLevel,
+    fast?: boolean,
   ): Promise<AvailableAiModel> {
     const available = await this.settings.availableModels();
     const selection = available.find((item) => item.provider === provider && item.model === model);
@@ -42,15 +43,20 @@ export class RoomAiSettingsStore {
         message: "此模型当前不可用，请先在应用设置中连接服务商。",
       });
     await this.settings.credentialsFor(selection);
-    return { ...selection, thinkingLevel };
+    return {
+      ...selection,
+      ...(thinkingLevel !== undefined ? { thinkingLevel } : {}),
+      ...(fast === true && selection.supportsFast ? { fast: true } : {}),
+    };
   }
   async select(
     roomId: string,
     provider: string,
     model: string,
     thinkingLevel?: ThinkingLevel,
+    fast?: boolean,
   ): Promise<RoomAiSettings> {
-    const selection = await this.resolve(provider, model, thinkingLevel);
+    const selection = await this.resolve(provider, model, thinkingLevel, fast);
     const { directory } = await readRoomState(this.root, roomId);
     updateRoomSettings(directory, (settings) => ({ ...settings, ai: selection }));
     return { selection, ready: true };

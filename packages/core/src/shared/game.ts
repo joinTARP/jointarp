@@ -80,6 +80,8 @@ const messageBase = z.object({
   runId: z.string().uuid().optional(),
   revision: z.number().int().nonnegative().default(0),
   error: z.string().optional(),
+  /** 失败时没有执行工具，可以从原始输入创建新的尝试。 */
+  retryable: z.boolean().optional(),
   /** 等待主持人处理的真人或 AI 队友行动，内容可以包含动作和台词。 */
   pendingAgent: z.boolean().optional(),
 });
@@ -163,6 +165,7 @@ export const messageSchema = z.discriminatedUnion("kind", [
         provider: z.string(),
         model: z.string(),
         contextWindow: z.number().positive().optional(),
+        contextTokens: z.number().nonnegative().optional(),
       })
       .optional(),
     /** 不进入玩家可见正文：预写开场的初始化，或队友尚未决定开口的回合。沉默会一直保持此标记。 */
@@ -346,6 +349,9 @@ export const gameContract = {
         }),
       )
       .output(messageSchema),
+    retry: oc
+      .input(room.extend({ messageId: z.string().uuid(), clientRequestId: z.string().uuid() }))
+      .output(messageSchema),
     history: oc
       .input(
         room.extend({
@@ -402,6 +408,7 @@ export const aiConfigSchema = z.object({
   provider: z.string().trim().min(1),
   model: z.string().trim().min(1),
   thinkingLevel: thinkingLevelSchema.optional(),
+  fast: z.boolean().optional(),
 });
 export type AiConfig = z.infer<typeof aiConfigSchema>;
 
@@ -409,6 +416,7 @@ export const availableAiModelSchema = aiConfigSchema
   .extend({
     name: z.string(),
     providerName: z.string(),
+    supportsFast: z.boolean().optional(),
   })
   .strict();
 export type AvailableAiModel = z.infer<typeof availableAiModelSchema>;
@@ -424,6 +432,7 @@ export interface AiProviderSettings {
   name: string;
   custom: boolean;
   hasKey: boolean;
+  managed?: boolean;
   baseUrl?: string;
   api?: (typeof customAiApis)[number];
   model?: string;

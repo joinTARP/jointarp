@@ -9,7 +9,7 @@ interface SessionSchema {
   chat_input_batches: { id: string; message_id: string; data: string };
   chat_requests: {
     player_id: string;
-    operation: "send" | "continue";
+    operation: "send" | "continue" | "retry";
     request_id: string;
     fingerprint: string;
     message_id: string;

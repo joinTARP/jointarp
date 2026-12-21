@@ -1,6 +1,6 @@
 import { isAbsolute, join } from "node:path";
 
-import { ChatService, createPiRuntime } from "@jointarp/core/node";
+import { ChatService, createHybridRuntime } from "@jointarp/core/node";
 import { narrationGapMs } from "@jointarp/core/shared/narration";
 import { modulePreviewHash } from "@jointarp/module-cli/commands";
 import { parseModuleImportLink } from "@shared/module-import";
@@ -13,7 +13,8 @@ import { readAppConfig, resolveAppConfigLocation } from "./config/app-config";
 import { acquireDesktopInstance } from "./desktop-instance";
 import { configureApplicationMenu, performDesktopAction } from "./desktop-menu";
 import { desktopRouter, createDesktopRpcHandler, type DesktopRpcContext } from "./desktop-rpc";
-import { LocalGameSettings } from "./game/local-settings";
+import { resolveAgyCli, resolveGrokCli } from "./game/agy-cli";
+import { acpProviderPresets, LocalGameSettings } from "./game/local-settings";
 import { RoomAiSettingsStore } from "./game/room-ai-settings";
 import { SubscriptionAuth } from "./game/subscription-auth";
 import { registerImportProtocol } from "./import-protocol";
@@ -116,7 +117,10 @@ export async function startDesktop(modulePath?: string, importUrl?: string): Pro
   pendingImports.push(...earlyImportLinks.splice(0));
   let lan: LanService;
   const media = createMediaServer((source, method) => lan.media(source, method));
-  const gameSettings = new LocalGameSettings(configLocation.directory);
+  const agyCli = resolveAgyCli();
+  const grokCli = resolveGrokCli();
+  const acpPresets = acpProviderPresets({ agyCli, grokCli });
+  const gameSettings = new LocalGameSettings(configLocation.directory, { agyCli, grokCli });
   const subscriptionAuth = new SubscriptionAuth(
     () => gameSettings.modelRuntime(),
     async (url) => {
@@ -128,7 +132,12 @@ export async function startDesktop(modulePath?: string, importUrl?: string): Pro
   const roomAi = new RoomAiSettingsStore(sessionsRoot, gameSettings);
   const chat = new ChatService(
     sessionsRoot,
-    createPiRuntime({ modelRuntime: () => gameSettings.modelRuntime() }),
+    createHybridRuntime({
+      modelRuntime: () => gameSettings.modelRuntime(),
+      acpAgents: Object.fromEntries(
+        acpPresets.map(({ id, command, args }) => [id, { command, args }]),
+      ),
+    }),
     (roomId, selection) => roomAi.credentials(roomId, selection),
     { narrationGap: narrationGapMs },
   );
@@ -277,7 +286,11 @@ export async function startDesktop(modulePath?: string, importUrl?: string): Pro
         try {
           await mcp.close();
         } finally {
-          await chat.close();
+          try {
+            await chat.close();
+          } finally {
+            await gameSettings.close();
+          }
         }
       })(),
       subscriptionAuth.cancel(),

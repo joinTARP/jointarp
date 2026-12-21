@@ -5,6 +5,7 @@ import type { AssistantMessage } from "@earendil-works/pi-ai";
 
 import { PublicAgentStream } from "../node/agent/public-stream";
 import { applyChatEvent, chatText, companionDisplayText } from "./agent-message";
+import { classifyCompanionSegments } from "./companion";
 import type { ChatMessage, PublicAgentEvent } from "./game";
 
 function native(): AssistantMessage {
@@ -48,22 +49,18 @@ test("重试成功只展示确认的发言，失败中止仍保留已流出的�
     stopReason: "error",
     content: [
       {
-        type: "toolCall",
-        id: "failed",
-        name: "companion_perform",
-        arguments: { text: `[@乙](#mention/${firstId}) 失败草稿` },
+        type: "text",
+        text: `<message chat>\n[@乙](#mention/${firstId}) 失败草稿\n</message>`,
       },
     ],
   };
   const confirmed: AssistantMessage = {
     ...native(),
-    stopReason: "toolUse",
+    stopReason: "stop",
     content: [
       {
-        type: "toolCall",
-        id: "confirmed",
-        name: "companion_perform",
-        arguments: { text: `[@甲](#mention/${secondId}) 确认发言` },
+        type: "text",
+        text: `<message chat>\n[@甲](#mention/${secondId}) 确认发言\n</message>`,
       },
     ],
   };
@@ -83,14 +80,7 @@ test("重试成功只展示确认的发言，失败中止仍保留已流出的�
       agentMessages: [
         {
           ...native(),
-          content: [
-            {
-              type: "toolCall",
-              id: "ascii",
-              name: "companion_perform",
-              arguments: { text: "@abc" },
-            },
-          ],
+          content: [{ type: "text", text: "<message chat>\n@abc" }],
         },
       ],
     }),
@@ -105,10 +95,8 @@ test("重试成功只展示确认的发言，失败中止仍保留已流出的�
           ...native(),
           content: [
             {
-              type: "toolCall",
-              id: "partial",
-              name: "companion_perform",
-              arguments: { text: `请问 [@甲](#mention/${secondId.slice(0, 12)}` },
+              type: "text",
+              text: `<message chat>\n请问 [@甲](#mention/${secondId.slice(0, 12)}`,
             },
           ],
         },
@@ -179,17 +167,17 @@ test("pi 公开适配保留原生模型及用量，隔离思考工具和签名�
     assert.ok(!JSON.stringify(events).includes(secret));
 });
 
-test("公开工具白名单保留原生调用事件，并用修复后的参数对象更新正文", () => {
+test("公开工具白名单保留原生调用事件，并过滤未允许的文本和工具", () => {
   const events: PublicAgentEvent[] = [];
   const adapter = new PublicAgentStream((event) => events.push(event), {
     text: false,
-    toolNames: new Set(["companion_perform"]),
+    toolNames: new Set(["custom_public"]),
   });
   const message = native();
   const toolCall = {
     type: "toolCall" as const,
     id: "say-1",
-    name: "companion_perform",
+    name: "custom_public",
     arguments: { text: "" },
   };
   message.content = [toolCall];
@@ -234,7 +222,8 @@ test("公开工具白名单保留原生调用事件，并用修复后的参数�
     revision: 2,
     events,
   });
-  assert.equal(chatText(result[0]), "我在，跟紧我。");
+  assert.ok(result[0].kind === "assistant");
+  assert.deepEqual(result[0].agentMessages[0].content, [toolCall]);
   assert.equal(
     events.find((event) => event.type === "toolcall_delta")?.toolCall.arguments.text,
     "我在",
@@ -243,30 +232,28 @@ test("公开工具白名单保留原生调用事件，并用修复后的参数�
   assert.ok(!JSON.stringify(events).includes('"read"'));
 });
 
-test("同一轮的多次队友表演按调用顺序合并为多个段落", () => {
+test("同一轮的多次队友分段按顺序合并为多个段落，忽略标签外文字", () => {
   const message = native();
   message.content = [
     {
-      type: "toolCall",
-      id: "perform-1",
-      name: "companion_perform",
-      arguments: { text: "<action>蹲到浅坑边，伸出手。</action>" },
-    },
-    {
-      type: "toolCall",
-      id: "perform-2",
-      name: "companion_perform",
-      arguments: { text: "抓住我的手，先别乱动！" },
-    },
-    {
-      type: "toolCall",
-      id: "ruling-1",
-      name: "companion_request_ruling",
-      arguments: { intent: "在陆川配合后把他拉出浅坑" },
+      type: "text",
+      text: [
+        "先确认现场再决定。",
+        "<message chat>",
+        "<action>蹲到浅坑边，伸出手。</action>",
+        "</message>",
+        "<message chat>",
+        "抓住我的手，先别乱动！",
+        "</message>",
+        "<message action>",
+        "在陆川配合后把他拉出浅坑",
+        "</message>",
+      ].join("\n"),
     },
   ];
   const chat: ChatMessage = {
     ...base,
+    companionId: "companion",
     agentMessages: [message],
     status: "complete",
   };
@@ -280,38 +267,24 @@ test("同一轮的多次队友表演按调用顺序合并为多个段落", () =>
   );
 });
 
-test("队友裁定请求的 intent 正文在工具调用完成前已可显示", () => {
+test("队友行动分段在流式生成完成前已可逐字显示且不泄露半截标签", () => {
   const events: PublicAgentEvent[] = [];
-  const adapter = new PublicAgentStream((event) => events.push(event), {
-    text: false,
-    toolNames: new Set(["companion_request_ruling"]),
-  });
+  const adapter = new PublicAgentStream((event) => events.push(event));
   const message = native();
-  const toolCall = {
-    type: "toolCall" as const,
-    id: "ruling-stream",
-    name: "companion_request_ruling",
-    arguments: { intent: "" },
-  };
-  message.content = [toolCall];
   adapter.accept({ type: "message_start", message });
   adapter.accept({
     type: "message_update",
     message,
-    assistantMessageEvent: { type: "toolcall_start", contentIndex: 0, partial: message },
+    assistantMessageEvent: { type: "text_start", contentIndex: 0, partial: message },
   });
-  toolCall.arguments.intent = "推开石门";
-  adapter.accept({
-    type: "message_update",
-    message,
-    assistantMessageEvent: {
-      type: "toolcall_delta",
-      contentIndex: 0,
-      delta: '"推开石门',
-      partial: message,
-    },
-  });
-  const result = applyChatEvent([base], {
+  for (const delta of ["<message act", "ion>\n推开", "石门\n</mess"]) {
+    adapter.accept({
+      type: "message_update",
+      message,
+      assistantMessageEvent: { type: "text_delta", contentIndex: 0, delta, partial: message },
+    });
+  }
+  const result = applyChatEvent([{ ...base, companionId: "companion" }], {
     type: "agent",
     cursor: 3,
     messageId: base.id,
@@ -387,4 +360,62 @@ test("流式思考期间同步实测用量，同一快照不重复发送，终�
   assert(final.kind === "assistant");
   assert.equal(final.agentMessages[0].usage.totalTokens, 160);
   assert.equal(JSON.stringify(events).includes("私密推理"), false);
+});
+
+test("classifyCompanionSegments 正确归类聊天与行动，处理点名降级和多段行动去重", () => {
+  assert.deepEqual(
+    classifyCompanionSegments([], () => false),
+    { chatSegments: [], actionSegment: undefined },
+  );
+  assert.deepEqual(
+    classifyCompanionSegments([{ kind: "chat", text: "你好" }], () => false),
+    { chatSegments: [{ kind: "chat", text: "你好" }], actionSegment: undefined },
+  );
+  assert.deepEqual(
+    classifyCompanionSegments([{ kind: "action", text: "推开木门" }], () => false),
+    { chatSegments: [], actionSegment: { kind: "action", text: "推开木门" } },
+  );
+  assert.deepEqual(
+    classifyCompanionSegments(
+      [
+        { kind: "chat", text: "我先看看" },
+        { kind: "action", text: "推开木门" },
+      ],
+      () => false,
+    ),
+    {
+      chatSegments: [{ kind: "chat", text: "我先看看" }],
+      actionSegment: { kind: "action", text: "推开木门" },
+    },
+  );
+  assert.deepEqual(
+    classifyCompanionSegments(
+      [
+        { kind: "action", text: "请问主持" },
+        { kind: "action", text: "检查地板" },
+      ],
+      (segment) => segment.text.includes("主持"),
+    ),
+    {
+      chatSegments: [{ kind: "chat", text: "请问主持" }],
+      actionSegment: { kind: "action", text: "检查地板" },
+    },
+  );
+  assert.deepEqual(
+    classifyCompanionSegments(
+      [
+        { kind: "action", text: "第一段行动" },
+        { kind: "chat", text: "中间聊天" },
+        { kind: "action", text: "第二段行动" },
+      ],
+      () => false,
+    ),
+    {
+      chatSegments: [
+        { kind: "chat", text: "中间聊天" },
+        { kind: "chat", text: "第一段行动" },
+      ],
+      actionSegment: { kind: "action", text: "第二段行动" },
+    },
+  );
 });

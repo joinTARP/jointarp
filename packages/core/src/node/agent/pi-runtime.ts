@@ -1,7 +1,11 @@
+import { createHash } from "node:crypto";
 import { constants } from "node:fs";
 import { lstat, mkdir, open, realpath } from "node:fs/promises";
 import { basename, dirname, join } from "node:path";
 
+import type { Api, Model, TranscriptContext } from "@earendil-works/pi-ai";
+import { buildBaseOptions } from "@earendil-works/pi-ai/api/simple-options";
+import { clampThinkingLevel } from "@earendil-works/pi-ai/models";
 import {
   createAgentSession,
   createCodemodeExtension,
@@ -18,14 +22,12 @@ import {
 import { loadModuleMetadata } from "@jointarp/module/node/module-metadata";
 import { Type } from "typebox";
 
-import { chatText } from "../../shared/agent-message";
+import { chatText, publicAssistantText } from "../../shared/agent-message";
 import { resolveCompaction, type CompactionRole } from "../../shared/compaction-settings";
 import {
   companionInstructions,
-  companionPlainText,
-  companionPerformanceSchema,
-  companionRulingSchema,
   companionWithdrawalSchema,
+  parseCompanionOutput,
 } from "../../shared/companion";
 import { diceOptionsSchema } from "../../shared/dice";
 import { messageSchema } from "../../shared/game";
@@ -38,7 +40,6 @@ import {
   resolveHostSystemPrompt,
 } from "../../shared/host-system-prompt";
 import { identityIdSchema } from "../../shared/identity";
-import { parseMentionRefs, resolveMentionRefs } from "../../shared/mentions";
 import { narrativeInstructions } from "../../shared/narrative";
 import type { Runtime } from "../game/chat/types";
 import { NoCompanionResponseError } from "../game/chat/types";
@@ -64,15 +65,100 @@ export interface PiRuntimeOptions {
   readonly modelRuntime: () => Promise<ModelRuntime>;
 }
 
+export function supportsFastServiceTier(api: string): boolean {
+  return api === "openai-responses" || api === "openai-codex-responses";
+}
+
+/**
+ * `@earendil-works/pi-ai` 1.10.0 的 `streamSimple` 会经 `buildBaseOptions` 丢弃 `serviceTier`，
+ * 因此仅对主会话的 OpenAI Responses / Codex 请求改走 `stream` 以完整透传 `serviceTier: "priority"` 并保留费率倍率计算。
+ */
+export function createFastModelRuntime(base: ModelRuntime, sessionId?: string): ModelRuntime {
+  return new Proxy(base, {
+    get(target, prop, receiver) {
+      if (prop !== "streamSimple") return Reflect.get(target, prop, receiver);
+      return (model: Model<Api>, context: TranscriptContext, options?: any) => {
+        if (
+          !supportsFastServiceTier(model.api) ||
+          (sessionId !== undefined && options?.sessionId !== sessionId)
+        ) {
+          return target.streamSimple(model, context, options);
+        }
+        const clampedReasoning = options?.reasoning
+          ? clampThinkingLevel(model, options.reasoning)
+          : model.api === "openai-codex-responses"
+            ? "off"
+            : undefined;
+        const reasoningEffort =
+          model.api === "openai-codex-responses"
+            ? clampedReasoning !== "off"
+              ? clampedReasoning
+              : model.reasoning
+                ? "none"
+                : undefined
+            : clampedReasoning === "off"
+              ? undefined
+              : clampedReasoning;
+        const streamOptions = {
+          ...buildBaseOptions(model, context, options, options?.apiKey),
+          ...(options?.toolChoice !== undefined ? { toolChoice: options.toolChoice } : {}),
+          ...(options?.transformHeaders ? { transformHeaders: options.transformHeaders } : {}),
+          reasoningEffort,
+          serviceTier: "priority" as const,
+        };
+        return target.stream(model, context, streamOptions);
+      };
+    },
+  });
+}
+
 // 跨 runtime 实例防止同一房间的 JSONL 同时被两次运行追加。
 const activeRooms = new Set<string>();
 
-async function readHostPrompt(moduleDirectory: string): Promise<string> {
+export async function readHostPrompt(moduleDirectory: string): Promise<string> {
   const metadata = await loadModuleMetadata(moduleDirectory);
   return metadata.hostPrompt?.trim() ?? "";
 }
 
-async function readFolderIndex(room: string, gameDirectory: string): Promise<string> {
+export const folderIndexReceiptType = "folder_index_receipt";
+
+export function hashFolderIndex(folderIndex: string): string {
+  return createHash("sha256").update(folderIndex).digest("hex");
+}
+
+function lastFolderIndexHash(manager: SessionManager): string | undefined {
+  const branch = manager.getBranch();
+  for (let index = branch.length - 1; index >= 0; index--) {
+    const entry = branch[index]!;
+    if (entry.type === "compaction") return undefined;
+    if (
+      entry.type === "custom" &&
+      entry.customType === folderIndexReceiptType &&
+      entry.data &&
+      typeof entry.data === "object" &&
+      typeof (entry.data as { hash?: unknown }).hash === "string"
+    )
+      return (entry.data as { hash: string }).hash;
+  }
+  return undefined;
+}
+
+function prepareFolderIndex(manager: SessionManager, folderIndex: string) {
+  if (!folderIndex) return { text: "", acknowledge() {} };
+  const hash = hashFolderIndex(folderIndex);
+  if (lastFolderIndexHash(manager) === hash) return { text: "", acknowledge() {} };
+  let acknowledged = false;
+  return {
+    text: folderIndex,
+    acknowledge() {
+      if (acknowledged) return;
+      acknowledged = true;
+      manager.appendCustomEntry(folderIndexReceiptType, { hash });
+    },
+  };
+}
+
+export async function readFolderIndex(room: string, gameDirectory: string): Promise<string> {
   const db = await openSessionDatabase(dirname(room), basename(room));
   try {
     return await gameFolderIndex(gameDirectory, db);
@@ -126,7 +212,7 @@ export function roomResources(
     getThemes: () => ({ themes: [], diagnostics: [] }),
     getAgentsFiles: () => ({ agentsFiles: [] }),
     getSystemPrompt: () =>
-      `${resolveHostSystemPrompt(systemPrompt)}\n\n本局游戏工作区：${gameDirectory}。工具能力与使用要求见各工具定义。\n\n${folderIndex}`,
+      `${resolveHostSystemPrompt(systemPrompt)}\n\n本局游戏工作区：${gameDirectory}。工具能力与使用要求见各工具定义。${folderIndex ? `\n\n${folderIndex}` : ""}`,
     getSystemPromptSource: () => undefined,
     getAppendSystemPrompt: () => [
       narrativeInstructions,
@@ -221,105 +307,9 @@ export function createPiRuntime(options: PiRuntimeOptions): Runtime {
         if (!(await modelRuntime.getAuth(model, { signal })))
           throw new Error("模型认证不可用，请在设置中重新连接服务商。");
         args.onContextWindow?.(model.contextWindow);
-        let companionPerformanceCount = 0;
-        let companionPerformanceLength = 0;
-        let companionTurnSubmitted = false;
         let companionActionWithdrawn = false;
-        let companionSilent = false;
         const companionTools: ToolDefinition<any, any, any>[] = args.companion
           ? [
-              {
-                name: "companion_silent",
-                label: "保持沉默",
-                executionMode: "sequential",
-                description:
-                  "本轮没有新的贡献，选择不发言，不需要说明原因。与聊天、行动互斥；被直接点名时不能沉默。调用成功后直接结束本轮。",
-                parameters: Type.Object({}),
-                execute: async () => {
-                  if (args.requireResponse) throw new Error("被直接点名时必须回应，不能保持沉默");
-                  if (
-                    companionPerformanceCount ||
-                    companionTurnSubmitted ||
-                    companionActionWithdrawn
-                  )
-                    throw new Error("本轮已发言或提交行动，不能再选择沉默");
-                  companionSilent = true;
-                  return {
-                    content: [{ type: "text" as const, text: "请结束本轮。" }],
-                    details: {},
-                  };
-                },
-              },
-              {
-                name: "companion_perform",
-                label: "队友聊天",
-                executionMode: "sequential",
-                description:
-                  "像真实玩家一样和其他玩家交流，不作为行动交给主持；点名主持时进行场外聊天。text 是 Markdown 正文；点名在 text 正文写 [@名称](#mention/participants中的身份ID)，不猜 ID；普通 @名字、代码或引用中的链接不产生点名；可以调用多次；聊天后可以另行提交一次行动，分别显示为聊天和行动消息。向 NPC 发言请使用行动工具。",
-                parameters: Type.Object({
-                  text: Type.String({ minLength: 1, maxLength: 2000 }),
-                }),
-                execute: async (_id, params) => {
-                  if (companionSilent) throw new Error("本轮已选择沉默，请结束回复");
-                  if (companionTurnSubmitted) throw new Error("提交行动后不能继续聊天");
-                  if (companionActionWithdrawn) throw new Error("撤回行动后请结束本轮");
-                  const input = companionPerformanceSchema.parse(params);
-                  companionPerformanceCount++;
-                  companionPerformanceLength += input.text.length;
-                  if (companionPerformanceCount > 8 || companionPerformanceLength > 8000)
-                    throw new Error("队友本轮聊天过长");
-                  return {
-                    content: [
-                      {
-                        type: "text" as const,
-                        text: "已展示纯聊天消息。可以继续聊天、另行提交一次行动或直接结束回复；无需调用沉默工具。",
-                      },
-                    ],
-                    details: {},
-                  };
-                },
-              },
-              {
-                name: "companion_request_ruling",
-                label: "提交行动",
-                executionMode: "sequential",
-                description:
-                  "像真实玩家一样向主持说明角色意图、台词或场景与规则问题。intent 是 Markdown 正文，可以同时包含动作和台词；向 NPC 说话也交给主持。在 intent 正文写 [@名称](#mention/participants中的身份ID) 点名；含合法身份链接时整条改为聊天。每轮最多一次真正的行动；可以先聊天再提交行动，两者分别显示为独立消息。提交行动后结束本轮。",
-                parameters: Type.Object({
-                  intent: Type.String({ minLength: 1, maxLength: 2000 }),
-                }),
-                execute: async (_id, params) => {
-                  if (companionSilent) throw new Error("本轮已选择沉默，请结束回复");
-                  if (companionActionWithdrawn) throw new Error("撤回行动后请结束本轮");
-                  const input = companionRulingSchema.parse(params);
-                  if (
-                    resolveMentionRefs(
-                      parseMentionRefs(companionPlainText(input.intent)),
-                      args.mentionTargets ?? [],
-                    ).length
-                  ) {
-                    companionPerformanceCount++;
-                    companionPerformanceLength += input.intent.length;
-                    if (companionPerformanceCount > 8 || companionPerformanceLength > 8000)
-                      throw new Error("队友本轮聊天过长");
-                    return {
-                      content: [
-                        {
-                          type: "text" as const,
-                          text: "已发送定向聊天，不提交主持。可以继续聊天、另行提交一次不带点名的行动或结束回复。",
-                        },
-                      ],
-                      details: {},
-                    };
-                  }
-                  if (companionTurnSubmitted) throw new Error("本轮已经提交给主持");
-                  companionTurnSubmitted = true;
-                  return {
-                    content: [{ type: "text" as const, text: "行动已记录，请直接结束回复。" }],
-                    details: {},
-                  };
-                },
-              },
               {
                 name: "companion_withdraw_action",
                 label: "将待提交行动改为聊天",
@@ -329,8 +319,7 @@ export function createPiRuntime(options: PiRuntimeOptions): Runtime {
                 parameters: Type.Object({ messageId: Type.String() }),
                 execute: async (_id, params) => {
                   signal.throwIfAborted();
-                  if (companionSilent || companionTurnSubmitted || companionActionWithdrawn)
-                    throw new Error("本轮已作出决定，请结束回复");
+                  if (companionActionWithdrawn) throw new Error("本轮已撤回行动，请结束回复");
                   if (!args.withdrawAction) throw new Error("本轮没有撤回行动的能力");
                   const input = companionWithdrawalSchema.parse(params);
                   const message = await args.withdrawAction(input.messageId);
@@ -390,10 +379,14 @@ export function createPiRuntime(options: PiRuntimeOptions): Runtime {
           });
         signal.throwIfAborted();
         const hostPrompt = args.companion ? "" : await readHostPrompt(join(room, "module"));
+        const folderIndex =
+          args.companion || args.operation === "compact"
+            ? ""
+            : await readFolderIndex(room, gameDirectory);
         let failure: Error | undefined;
         const resources = roomResources(
           gameDirectory,
-          args.companion ? "" : await readFolderIndex(room, gameDirectory),
+          "",
           hostPrompt,
           !args.companion ? readRoomSettings(room).hostSystemPrompt : undefined,
           args.companion ? "companion" : "host",
@@ -444,11 +437,15 @@ export function createPiRuntime(options: PiRuntimeOptions): Runtime {
         }
         await resources.reload();
         signal.throwIfAborted();
+        const sessionModelRuntime =
+          config.fast === true && supportsFastServiceTier(model.api)
+            ? createFastModelRuntime(modelRuntime, manager.getSessionId())
+            : modelRuntime;
         const { session } = await createAgentSession({
           cwd: gameDirectory,
           agentDir,
           sessionManager: manager,
-          modelRuntime,
+          modelRuntime: sessionModelRuntime,
           model,
           // 显式覆盖历史会话的强度，恢复默认时也不沿用旧配置。
           thinkingLevel: config.thinkingLevel ?? "medium",
@@ -474,11 +471,7 @@ export function createPiRuntime(options: PiRuntimeOptions): Runtime {
           session.agent.finishTurn = async (turn, turnSignal) => {
             const decision = await finishTurn?.(turn, turnSignal);
             // 此边界在工具结果落盘之后执行；正常结束，不能伪装成用户取消。
-            if (
-              !turnSignal?.aborted &&
-              (companionSilent || companionTurnSubmitted || companionActionWithdrawn)
-            )
-              return { action: "end" };
+            if (!turnSignal?.aborted && companionActionWithdrawn) return { action: "end" };
             return decision ?? undefined;
           };
         }
@@ -507,18 +500,11 @@ export function createPiRuntime(options: PiRuntimeOptions): Runtime {
           retained = true;
           return;
         }
-        let publicStream = new PublicAgentStream(
-          args.onAgentEvent,
-          args.companion
-            ? {
-                text: false,
-                toolNames: new Set(["companion_perform", "companion_request_ruling"]),
-              }
-            : undefined,
-        );
+        let publicStream = new PublicAgentStream(args.onAgentEvent);
         let detailsStream = args.onDetail ? new AgentDetailsStream(args.onDetail) : null;
         let modelFailure: Error | undefined;
         let companionResponded = false;
+        let companionSilent = false;
         let abortTask: Promise<void> | undefined;
         const abort = () => {
           abortTask ??= session.abort();
@@ -529,17 +515,21 @@ export function createPiRuntime(options: PiRuntimeOptions): Runtime {
           if (
             event.type === "tool_execution_end" &&
             !event.isError &&
-            (event.toolName === "companion_perform" ||
-              event.toolName === "companion_request_ruling" ||
-              event.toolName === "companion_withdraw_action")
+            event.toolName === "companion_withdraw_action"
           )
             companionResponded = true;
           if (event.type === "message_end" && event.message.role === "assistant") {
+            const failed =
+              event.message.stopReason === "error" || event.message.stopReason === "aborted";
             // 重试成功后清除请求错误；压缩或插话的业务错误仍单独保留。
-            modelFailure =
-              event.message.stopReason === "error" || event.message.stopReason === "aborted"
-                ? new Error(event.message.errorMessage || "模型运行中断")
-                : undefined;
+            modelFailure = failed
+              ? new Error(event.message.errorMessage || "模型运行中断")
+              : undefined;
+            if (args.companion && !failed) {
+              const parsed = parseCompanionOutput(publicAssistantText(event.message));
+              if (parsed.segments.length) companionResponded = true;
+              else if (parsed.silent) companionSilent = true;
+            }
           }
         });
         let reference = {
@@ -551,6 +541,16 @@ export function createPiRuntime(options: PiRuntimeOptions): Runtime {
         const companionInput = args.companion
           ? prepareCompanionInput(manager, args.text)
           : undefined;
+        const folderIndexInput = !args.companion
+          ? prepareFolderIndex(manager, folderIndex)
+          : undefined;
+        const appendTurnContext = async (text: string, includeFolderIndex = false) => {
+          const parts = [text];
+          if (includeFolderIndex && folderIndexInput?.text) parts.push(folderIndexInput.text);
+          const context = await subscriptions.prompt();
+          if (context) parts.push(context);
+          return parts.join("\n\n");
+        };
         const appendMessage = manager.appendMessage;
         // 普通 message_end 先通知订阅者，再由 SDK 落盘；这里在原生写入成功后保存条目关联。
         manager.appendMessage = (message) => {
@@ -615,30 +615,33 @@ export function createPiRuntime(options: PiRuntimeOptions): Runtime {
             await session.sendCustomMessage(
               {
                 customType: inputBatchCustomType,
-                content: await withSubscriptions(args.text),
+                content: await appendTurnContext(args.text, true),
                 display: false,
                 details: { batchId: args.inputBatch.id, messageId: args.messageId },
               },
               { triggerTurn: true },
             );
           } else {
-            await session.prompt(await withSubscriptions(companionInput?.text ?? args.text), {
-              expandPromptTemplates: false,
-            });
+            await session.prompt(
+              await appendTurnContext(companionInput?.text ?? args.text, !args.companion),
+              {
+                expandPromptTemplates: false,
+              },
+            );
           }
           signal.throwIfAborted();
           if (failure) throw failure;
           if (modelFailure) throw modelFailure;
-          if (args.companion && !companionResponded && !companionSilent) {
-            // 空输出不是明确的沉默；在原会话补问一次，不重跑已完成的工具。
+          if (args.companion && !companionResponded && (args.requireResponse || !companionSilent)) {
+            // 空输出、无标签文本或被点名时沉默不是有效决定；在原会话补问一次，不重跑已完成的工具。
             manager.appendCustomEntry(companionDecisionRetryType);
             args.onHistory?.({ ...reference, afterEntryId: manager.getLeafId() });
             args.onDetail?.({ ...companionDecisionRetryDetail });
             await session.prompt(
               await withSubscriptions(
                 args.requireResponse
-                  ? "你被明确点名了。请回应刚才 trigger 中的消息，调用 companion_perform、companion_request_ruling 或在确需撤回自己待提交行动时调用 companion_withdraw_action；不要保持沉默。"
-                  : "本轮尚未收到有效决定。需要回应时调用 companion_perform 或 companion_request_ruling；需要撤回自己待提交的行动时调用 companion_withdraw_action；没有新的贡献时调用 companion_silent，无需说明原因。",
+                  ? "你被明确点名了。请按分段协议输出 <message chat> 或 <message action> 回应刚才 trigger 中的消息，或在确需撤回自己待提交行动时调用 companion_withdraw_action；不要保持沉默。"
+                  : "本轮尚未收到有效决定。需要发言或行动时按分段协议输出 <message chat> 或 <message action>；需要撤回自己待提交的行动时调用 companion_withdraw_action；没有新的贡献时输出 <message silent>，无需说明原因。",
               ),
               { expandPromptTemplates: false },
             );
@@ -660,6 +663,7 @@ export function createPiRuntime(options: PiRuntimeOptions): Runtime {
         }
         if (!signal.aborted) {
           companionInput?.acknowledge();
+          folderIndexInput?.acknowledge();
           await sessions.retain(sessionFile, room, manager);
           retained = true;
         }

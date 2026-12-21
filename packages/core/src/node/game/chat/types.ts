@@ -21,6 +21,8 @@ import type { ChatStore, SubmissionRequest } from "./store";
 
 export interface Runtime {
   readonly history?: PiHistory;
+  /** 运行时已经在自己的会话存储中确认主持输入，不需要 ChatRuns 走 Pi JSONL 回执。 */
+  readonly handlesInputReceipt?: boolean | ((config: AiConfig) => boolean);
   closeRoom?(roomDirectory: string): Promise<void>;
   run(args: {
     operation?: "compact";
@@ -33,6 +35,7 @@ export interface Runtime {
     config: AiConfig;
     compaction?: CompactionSettings;
     onContextWindow?: (tokens: number) => void;
+    onContextTokens?: (tokens: number) => void;
     onHistory?: (reference: PiMessageReference) => void;
     onAgentEvent: (event: PublicAgentEvent) => void;
     onDetail?: (detail: AgentDetail) => void;

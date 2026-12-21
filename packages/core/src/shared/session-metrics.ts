@@ -10,6 +10,8 @@ export interface SessionActorMetrics {
     /** 压缩后尚无模型实测用量时为 null。 */
     readonly contextTokens: number | null;
     readonly contextWindow: number | null;
+    /** 上下文由外部 CLI（如 ACP）托管，不支持直接查看明细或手动压缩。 */
+    readonly contextManagedExternally?: boolean;
   };
   readonly totals: {
     readonly input: number;

@@ -128,6 +128,7 @@ export const sessionRouter = {
           provider: z.string().min(1),
           model: z.string().trim().min(1),
           thinkingLevel: thinkingLevelSchema.optional(),
+          fast: z.boolean().optional(),
         }),
       )
       .handler(async ({ context, input }) => {
@@ -135,6 +136,7 @@ export const sessionRouter = {
           input.provider,
           input.model,
           input.thinkingLevel,
+          input.fast,
         );
         return context.chat.setCompanionModel(input.roomId, input.id, model);
       }),
@@ -228,10 +230,17 @@ export const sessionRouter = {
           provider: z.string().min(1),
           model: z.string().trim().min(1),
           thinkingLevel: thinkingLevelSchema.optional(),
+          fast: z.boolean().optional(),
         }),
       )
       .handler(({ context, input }) =>
-        context.roomAi.select(input.roomId, input.provider, input.model, input.thinkingLevel),
+        context.roomAi.select(
+          input.roomId,
+          input.provider,
+          input.model,
+          input.thinkingLevel,
+          input.fast,
+        ),
       ),
   },
   list: procedure.handler(({ context }) => listLocalSessions(context.sessionsRoot)),
