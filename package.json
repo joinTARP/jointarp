@@ -14,8 +14,8 @@
     "build": "bun scripts/tasks.ts run build",
     "typecheck": "bun scripts/tasks.ts run typecheck",
     "test": "bun scripts/test.ts",
-    "fmt": "oxfmt",
-    "fmt:check": "oxfmt --check",
+    "fmt": "bun fmt --no-script",
+    "fmt:check": "bun fmt --no-script --check",
     "package": "bun run --filter @jointarp/desktop package",
     "dist": "bun run --filter @jointarp/desktop dist",
     "prepare": "simple-git-hooks",
@@ -35,10 +35,10 @@
     "pre-commit": "bunx --bun lint-staged"
   },
   "lint-staged": {
-    "*": "oxfmt --no-error-on-unmatched-pattern"
+    "*": "bun fmt --no-script --no-error-on-unmatched-pattern --ignore-unknown"
   },
   "engines": {
-    "bun": ">=1.4.0"
+    "bun": ">=1.4.5"
   },
-  "packageManager": "bun@1.4.0"
+  "packageManager": "bun@1.4.5"
 }

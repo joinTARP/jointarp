@@ -3,6 +3,8 @@ import { randomUUID } from "node:crypto";
 import { registerBunOAuthFlows } from "@earendil-works/pi-ai/bun-oauth";
 import type { ModelRuntime } from "@jointarp/core/node/agent/models";
 
+import { createSerialQueue } from "../serial-queue";
+
 // 桌面主进程会被 Bun 打包，pi 的变量路径动态导入无法随包发布。
 registerBunOAuthFlows();
 
@@ -11,12 +13,7 @@ const providerId = "openai-codex";
 export type SubscriptionRuntime = Pick<ModelRuntime, "listCredentials" | "login" | "logout">;
 
 export class SubscriptionAuth {
-  private operations: Promise<unknown> = Promise.resolve();
-  private serial<T>(fn: () => Promise<T>): Promise<T> {
-    const task = this.operations.then(fn);
-    this.operations = task.catch(() => undefined);
-    return task;
-  }
+  private readonly serial = createSerialQueue();
   private attempt?: { id: string; controller: AbortController; done: Promise<void> };
   private answer?: (value: string) => void;
   private state: {

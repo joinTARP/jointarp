@@ -54,8 +54,7 @@ export class RoomStateStore {
     try {
       const decoder =
         frame.kind === "snapshot" ? new Decoder(new RoomStateSchema()) : this.decoder!;
-      const binary = atob(frame.payload);
-      const bytes = Uint8Array.from(binary, (char) => char.charCodeAt(0));
+      const bytes = Uint8Array.fromBase64(frame.payload);
       const iterator = { offset: 0 };
       decoder.triggerChanges = () => {};
       const changes = decoder.decode(bytes, iterator);

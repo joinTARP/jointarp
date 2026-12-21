@@ -74,12 +74,13 @@ function patchVertices(source: string, path: string, config: MapConfig, edits: V
         : toml?.get(JSON.stringify(loc));
       if (!range) throw new Error("无法定位坐标在源文件中的位置");
       changes.set(range[0], { end: range[1], value: edit.at[axis] });
-      point[axis] = edit.at[axis];
     }
+    // 新切出的门和墙可能共用端点，和预览一样只替换被拖动的顶点。
+    config = applyMapEdit(config, edit);
   }
   for (const [start, { end, value }] of [...changes].sort(([a], [b]) => b - a))
     source = source.slice(0, start) + value + source.slice(end);
-  return source;
+  return { source, config };
 }
 
 function patchStructure(
@@ -216,7 +217,7 @@ export function saveMapEdit(root: string, path: string, expected: string, edits:
     } else {
       const batch = [edit];
       while (i < edits.length && !("kind" in edits[i])) batch.push(edits[i++] as VertexEdit);
-      source = patchVertices(source, path, config, batch);
+      ({ source, config } = patchVertices(source, path, config, batch));
     }
   }
   if (edits.some((edit) => "kind" in edit && edit.kind === "parent")) {
