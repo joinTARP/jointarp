@@ -1,13 +1,14 @@
 import { mapLineage } from "@jointarp/module/map";
 import { firstBlocked } from "@jointarp/module/map-geometry";
 import { Footprints, Maximize2, Undo2, X } from "lucide-react";
-import { useEffect, useMemo, useRef, useState } from "react";
+import { lazy, Suspense, useEffect, useMemo, useRef, useState } from "react";
 
 import { Button } from "../../components/ui/button";
 import { GameToolDialog } from "../sessions/GameToolDialog";
 import { distanceText, knownWalls, summarizePlan, useRoomMaps, type RoomMap } from "./map-model";
 import { mapUi, useMapUi, type PendingRoute } from "./map-ui";
-import { MapCanvas } from "./MapCanvas";
+
+const MapCanvas = lazy(() => import("./MapCanvas"));
 
 function useSelectedMap(roomId: string) {
   const model = useRoomMaps(roomId);
@@ -98,16 +99,24 @@ export function MapPanel({ roomId }: { roomId: string }) {
         className="block w-full overflow-hidden rounded-lg"
         onClick={() => mapUi.open(roomId, { mapId: selected.resource.id })}
       >
-        <MapCanvas
-          roomId={roomId}
-          map={selected}
-          tokenName={model.tokenName}
-          tokenPortrait={model.tokenPortrait}
-          ownToken={model.own?.token.id}
-          routes={routes}
-          plan={ui.plan?.map === selected.resource.id ? ui.plan : undefined}
-          className="aspect-[4/3] w-full"
-        />
+        <Suspense
+          fallback={
+            <span role="status" className="grid aspect-[4/3] w-full place-items-center">
+              正在加载地图…
+            </span>
+          }
+        >
+          <MapCanvas
+            roomId={roomId}
+            map={selected}
+            tokenName={model.tokenName}
+            tokenPortrait={model.tokenPortrait}
+            ownToken={model.own?.token.id}
+            routes={routes}
+            plan={ui.plan?.map === selected.resource.id ? ui.plan : undefined}
+            className="aspect-[4/3] w-full"
+          />
+        </Suspense>
       </button>
     </section>
   );
@@ -238,20 +247,28 @@ export function MapDialog({ roomId }: { roomId: string }) {
           路线随行动发送，由主持裁定；规划不会立即移动角色。
         </p>
       ) : null}
-      <MapCanvas
-        key={selected.resource.id}
-        roomId={roomId}
-        map={selected}
-        tokenName={model.tokenName}
-        tokenPortrait={model.tokenPortrait}
-        ownToken={own?.token.id}
-        routes={activeRoutes(selected, ui.routes)}
-        plan={plan?.map === selected.resource.id ? plan : undefined}
-        planning={planning}
-        interactive
-        onAddWaypoint={addWaypoint}
-        className="min-h-0 flex-1"
-      />
+      <Suspense
+        fallback={
+          <span role="status" className="grid min-h-0 flex-1 place-items-center">
+            正在加载地图…
+          </span>
+        }
+      >
+        <MapCanvas
+          key={selected.resource.id}
+          roomId={roomId}
+          map={selected}
+          tokenName={model.tokenName}
+          tokenPortrait={model.tokenPortrait}
+          ownToken={own?.token.id}
+          routes={activeRoutes(selected, ui.routes)}
+          plan={plan?.map === selected.resource.id ? plan : undefined}
+          planning={planning}
+          interactive
+          onAddWaypoint={addWaypoint}
+          className="min-h-0 flex-1"
+        />
+      </Suspense>
     </GameToolDialog>
   );
 }

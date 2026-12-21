@@ -71,6 +71,14 @@ test("凭据写入本机配置且不回显，缓存按配置隔离，新服务�
     const service = new TtsService(root, providers);
     const original = await service.get();
     assert.equal(original.automatic, false);
+    const other = new TtsService(root, providers);
+    await Promise.all([service.connect("mimo", "first-secret"), other.connect("future", "temp")]);
+    assert.deepEqual(
+      (await service.connections()).map((item) => item.hasKey),
+      [true, true],
+    );
+    await other.disconnect("future");
+    other.close();
     const saved = await service.save({
       config: original.config,
       automatic: true,

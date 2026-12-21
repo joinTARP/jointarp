@@ -1,7 +1,7 @@
 import { test, onTestFinished } from "bun:test";
 import { strict as assert } from "node:assert";
 import { createHash } from "node:crypto";
-import { mkdtemp, rm } from "node:fs/promises";
+import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { connect } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -44,10 +44,30 @@ test("重复启动只唤醒原实例并传递预览路径，关闭后允许重�
       client.on("close", () => resolve());
     });
     assert.equal(opened.length, 2);
+    const preview = { kind: "preview", path: "/tmp/中文模组" };
+    const packet = Buffer.from(JSON.stringify(preview) + "\n");
+    const split = packet.indexOf("中") + 1;
+    await new Promise<void>((resolve, reject) => {
+      const client = connect(endpoint);
+      client.on("error", reject);
+      client.on("connect", () => {
+        client.resume();
+        client.write(packet.subarray(0, split));
+        setImmediate(() => setImmediate(() => client.end(packet.subarray(split))));
+      });
+      client.on("close", () => resolve());
+    });
+    assert.deepEqual(opened.slice(2), [preview]);
   } finally {
     await first.close();
   }
   const reopened = await acquireDesktopInstance(directory, { kind: "activate" }, () => {});
   assert.ok(reopened);
   await reopened.close();
+  const path = join(directory, "desktop.sock");
+  if (process.platform !== "win32" && Buffer.byteLength(path) < 104) {
+    await writeFile(path, "保留文件");
+    await assert.rejects(acquireDesktopInstance(directory, { kind: "activate" }, () => {}));
+    assert.equal(await readFile(path, "utf8"), "保留文件");
+  }
 });

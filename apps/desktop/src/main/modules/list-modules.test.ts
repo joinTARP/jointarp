@@ -403,6 +403,29 @@ describe("从 Git 导入模组", () => {
     assert.deepEqual((await readdir(f.directory)).sort(), ["测试仓库", "测试仓库-2"]);
   });
 
+  it("下载期间同名目录被换掉时保留新目录和原模组", async () => {
+    const f = await gitFixture();
+    const target = join(f.directory, "待更新");
+    const moved = join(f.directory, "已移走");
+    await writeFile(join(target, "原模组.txt"), "原内容");
+    await assert.rejects(
+      publishModule(
+        f.directory,
+        "待更新",
+        async () => {
+          await rename(target, moved);
+          await writeFile(join(target, "其他资料.txt"), "不要覆盖");
+          return f.module;
+        },
+        { replace: true },
+      ),
+      /替换目标已变化/,
+    );
+    assert.equal(await readFile(join(target, "其他资料.txt"), "utf8"), "不要覆盖");
+    assert.equal(await readFile(join(moved, "原模组.txt"), "utf8"), "原内容");
+    assert.equal((await readdir(f.directory)).length, 2);
+  });
+
   it("替换用户改名的长目录时保留真实路径，不覆盖同名前缀目录", async () => {
     const f = await gitFixture();
     const first = await importGitModule(f.directory, { url: f.url });

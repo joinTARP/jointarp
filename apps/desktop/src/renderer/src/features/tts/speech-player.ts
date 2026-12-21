@@ -139,9 +139,9 @@ export class SpeechPlayer {
         const audio = await prefetched.audio;
         signal.throwIfAborted();
         for (const part of audio) {
-          signal.throwIfAborted();
           this.update({ owner: job.owner, key: job.key, status: "playing" });
           await this.transport.play(part, signal);
+          signal.throwIfAborted();
         }
       } else {
         for (const text of splitSpeechText(job.text)) {
@@ -186,7 +186,7 @@ export class SpeechPlayer {
 
 export function playAudio(audio: TtsAudio, signal: AbortSignal): Promise<void> {
   signal.throwIfAborted();
-  const bytes = Uint8Array.from(atob(audio.data), (char) => char.charCodeAt(0));
+  const bytes = Uint8Array.fromBase64(audio.data);
   const url = URL.createObjectURL(new Blob([bytes], { type: audio.mimeType }));
   const element = new Audio(url);
   return new Promise((resolve, reject) => {

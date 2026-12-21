@@ -18,7 +18,7 @@ tarp module validate ./module --json
 
 ## 仓库内使用
 
-仓库内安装、构建与测试框架使用 Bun 1.4.0 或更新版本；CLI 兼容性测试还需要 Node.js 22.12.0 或更新版本。两种运行时执行同一份构建产物，独立 CLI 不依赖 SQLite。
+仓库内安装、构建与测试框架使用 Bun 1.4.5 或更新版本；CLI 兼容性测试还需要 Node.js 22.12.0 或更新版本。两种运行时执行同一份构建产物，独立 CLI 不依赖 SQLite。
 
 从 monorepo 根目录安装依赖、构建 CLI 后执行：
 

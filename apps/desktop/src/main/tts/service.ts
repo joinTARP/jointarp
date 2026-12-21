@@ -31,6 +31,7 @@ import {
   updateGameDefaults,
   type StoredTtsSettings as Stored,
 } from "../config/app-settings";
+import { createSerialQueue } from "../serial-queue";
 import { mimoTtsProvider } from "./mimo";
 import { pcmToWav } from "./pcm";
 import { TtsError, type TtsProvider } from "./provider";
@@ -39,7 +40,7 @@ import { SharedTtsJobs } from "./shared-jobs";
 export class TtsService {
   private readonly configPath: string;
   private providers: Map<string, TtsProvider>;
-  private queue: Promise<unknown> = Promise.resolve();
+  private readonly serial = createSerialQueue();
   private cache = new Map<string, TtsAudio>();
   private cacheSize = 0;
   private jobs = new SharedTtsJobs();
@@ -55,18 +56,11 @@ export class TtsService {
   }
   close() {
     this.jobs.close();
-    this.credentialEpoch++;
-    this.cache.clear();
-    this.cacheSize = 0;
+    this.clearAudio();
     this.modules.clear();
   }
   catalog() {
     return Array.from(this.providers.values(), (provider) => provider.info);
-  }
-  private serial<T>(operation: () => Promise<T>): Promise<T> {
-    const next = this.queue.then(operation);
-    this.queue = next.catch(() => undefined);
-    return next;
   }
   private async load(): Promise<Stored> {
     return (
@@ -91,13 +85,17 @@ export class TtsService {
       hasKey: Boolean(this.key(value, defaults.tts.config.provider)),
     };
   }
-  private async persist(value: Stored): Promise<Stored> {
-    return (
-      await updateStoredAppSettings(this.configPath, (current) => ({
-        ...current,
-        tts: value,
-      }))
-    ).tts!;
+  private updateConnection(provider: string, apiKey?: string) {
+    return this.serial(async () => {
+      await updateStoredAppSettings(this.configPath, (current) => {
+        const connections = (current.tts?.connections ?? []).filter(
+          (item) => item.provider !== provider,
+        );
+        if (apiKey !== undefined) connections.push({ provider, apiKey });
+        return { ...current, tts: { connections } };
+      });
+      this.clearAudio();
+    });
   }
   get() {
     return this.serial(async () => this.public(await this.load()));
@@ -125,18 +123,12 @@ export class TtsService {
       }));
     });
   }
-  connect(provider: string, apiKey: string) {
-    return this.serial(async () => {
-      this.provider(provider);
-      const current = await this.load();
-      await this.persist({
-        connections: [
-          ...current.connections.filter((item) => item.provider !== provider),
-          { provider, apiKey },
-        ],
-      });
-      this.clearAudio();
-    });
+  async connect(provider: string, apiKey: string) {
+    this.provider(provider);
+    await this.updateConnection(provider, apiKey);
+  }
+  disconnect(provider: string) {
+    return this.updateConnection(provider);
   }
   /** 组合保存供服务调用方使用，界面分别编辑连接与默认项。 */
   async save(input: z.infer<typeof ttsSaveSchema>) {
@@ -158,15 +150,6 @@ export class TtsService {
     this.credentialEpoch++;
     this.cache.clear();
     this.cacheSize = 0;
-  }
-  disconnect(provider: string) {
-    return this.serial(async () => {
-      const value = await this.load();
-      await this.persist({
-        connections: value.connections.filter((item) => item.provider !== provider),
-      });
-      this.clearAudio();
-    });
   }
   private roomConfig(roomId: string) {
     return readRoomSettings(roomDirectory(join(this.root, "sessions"), roomId)).tts.config;
@@ -272,13 +255,15 @@ export class TtsService {
     preview?: TtsPreview,
   ) {
     ({ text, speaker, preview } = ttsSynthesizeSchema.parse({ text, speaker, preview }));
-    if (!preview && speaker && !(await this.roomSettings(speaker.roomId)).enabled)
-      throw new TtsError("当前冒险已关闭语音。");
+    signal?.throwIfAborted();
     const { config, apiKey, provider, epoch } = await this.serial(async () => {
+      const room =
+        !preview && speaker
+          ? readRoomSettings(roomDirectory(join(this.root, "sessions"), speaker.roomId)).tts
+          : undefined;
+      if (room && !room.enabled) throw new TtsError("当前冒险已关闭语音。");
       const value = await this.load();
-      const config =
-        preview?.config ??
-        (speaker ? this.roomConfig(speaker.roomId) : (await this.public(value)).config);
+      const config = preview?.config ?? room?.config ?? (await this.public(value)).config;
       const provider = this.provider(config.provider);
       const apiKey = preview?.apiKey || this.key(value, config.provider);
       if (!apiKey)

@@ -9,10 +9,13 @@ let context: AudioContext | undefined;
 export class PcmDecoder {
   private tail = new Uint8Array(0);
   decode(data: string, channels: number): Float32Array[] {
-    const bytes = Uint8Array.from(atob(data), (char) => char.charCodeAt(0));
-    const joined = new Uint8Array(this.tail.length + bytes.length);
-    joined.set(this.tail);
-    joined.set(bytes, this.tail.length);
+    const bytes = Uint8Array.fromBase64(data);
+    let joined = bytes;
+    if (this.tail.length) {
+      joined = new Uint8Array(this.tail.length + bytes.length);
+      joined.set(this.tail);
+      joined.set(bytes, this.tail.length);
+    }
     const frames = Math.floor(joined.length / (channels * 2));
     const view = new DataView(joined.buffer);
     const result = Array.from({ length: channels }, () => new Float32Array(frames));

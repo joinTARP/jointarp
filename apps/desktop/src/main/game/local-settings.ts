@@ -26,6 +26,7 @@ import {
   updateGameDefaults,
   type StoredGameSettings,
 } from "../config/app-settings";
+import { createSerialQueue } from "../serial-queue";
 
 export const ACP_PROVIDER_ID = "antigravity";
 export const GROK_PROVIDER_ID = "grok-build";
@@ -171,7 +172,7 @@ export class LocalGameSettings {
   private readonly authPath: string;
   private readonly builtins = builtinProviders();
   private runtimePromise?: Promise<ModelRuntime>;
-  private queue: Promise<unknown> = Promise.resolve();
+  private readonly serial = createSerialQueue();
   private readonly acpPresets: AcpProviderPreset[];
   private readonly acpFastModels = new Map<string, Set<string>>();
   constructor(root: string, options: LocalGameSettingsOptions = {}) {
@@ -179,11 +180,6 @@ export class LocalGameSettings {
     this.modelsPath = join(root, "models.json");
     this.authPath = join(root, "auth.json");
     this.acpPresets = acpProviderPresets(options);
-  }
-  private serial<T>(fn: () => Promise<T>): Promise<T> {
-    const next = this.queue.then(fn);
-    this.queue = next.catch(() => undefined);
-    return next;
   }
   private modelsFile() {
     return structuredFile(this.modelsPath, {

@@ -42,12 +42,13 @@ export async function publishModule(
   // 已有仓库可能被用户改名，替换时必须保留真实目录名。
   const destination = join(directory, options.replace ? folderName : moduleFolderName(folderName));
   return withFileMutation(destination, async () => {
-    try {
-      await lstat(destination);
-      if (!options.replace) throw new Error(`模组目录「${folderName}」已存在，请勿重复导入。`);
-    } catch (error) {
+    const original = await lstat(destination, { bigint: true }).catch((error) => {
       if (!isMissingFile(error)) throw error;
-    }
+    });
+    if (options.replace && !original?.isDirectory())
+      throw new Error("替换目标已变化，请重新导入并确认。");
+    if (!options.replace && original)
+      throw new Error(`模组目录「${folderName}」已存在，请勿重复导入。`);
     const staging = await mkdtemp(join(directory, ".module-import-"));
     let preserveBackup = false;
     try {
@@ -58,11 +59,17 @@ export async function publishModule(
         loadDocumentTypes(content),
       ]);
       const backup = join(staging, "previous");
-      if (options.replace) await rename(destination, backup);
+      if (original) await rename(destination, backup);
       try {
+        if (original) {
+          // 下载期间目录可能被换掉，核对实际移走的目录，避免删除同名的新内容。
+          const moved = await lstat(backup, { bigint: true });
+          if (moved.dev !== original.dev || moved.ino !== original.ino)
+            throw new Error("替换目标已变化，请重新导入并确认。");
+        }
         await rename(ready, destination);
       } catch (error) {
-        if (options.replace) {
+        if (original) {
           try {
             await rename(backup, destination);
           } catch {

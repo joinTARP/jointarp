@@ -34,18 +34,11 @@ export class NativeMessagePort extends EventTarget {
   postMessage(data: string | Uint8Array): void {
     if (this.closed) throw new Error("桌面连接已关闭");
     if (typeof data === "string") this.send({ binary: false, data });
-    else {
-      let binary = "";
-      for (let start = 0; start < data.length; start += 8192)
-        binary += String.fromCharCode(...data.subarray(start, start + 8192));
-      this.send({ binary: true, data: btoa(binary) });
-    }
+    else this.send({ binary: true, data: data.toBase64() });
   }
   receive(packet: BridgePacket): void {
     if (this.closed) return;
-    const data = packet.binary
-      ? Uint8Array.from(atob(packet.data), (value) => value.charCodeAt(0))
-      : packet.data;
+    const data = packet.binary ? Uint8Array.fromBase64(packet.data) : packet.data;
     this.dispatchEvent(new MessageEvent("message", { data }));
   }
   close(): void {

@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { chmod, mkdir, unlink } from "node:fs/promises";
+import { chmod, lstat, mkdir, unlink } from "node:fs/promises";
 import { connect, createServer } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -35,9 +35,13 @@ export async function acquireDesktopInstance(
       client.once("connect", () => {
         client.end(`${JSON.stringify(activation)}\n`);
       });
-      client.once("data", (data) => {
+      let reply = "";
+      client.on("data", (data) => {
+        reply += data;
+        if (reply.length < 2) return;
         client.destroy();
-        resolve(data.toString() === "ok");
+        if (reply === "ok") resolve(true);
+        else reject(new Error("已有桌面实例未确认唤醒请求"));
       });
       client.once("error", (error: NodeJS.ErrnoException) => {
         if (["ECONNREFUSED", "ENOENT"].includes(error.code ?? "")) resolve(false);
@@ -52,9 +56,12 @@ export async function acquireDesktopInstance(
   if (await notify()) return null;
   const server = createServer((socket) => {
     let input = "";
+    socket.setEncoding("utf8");
+    socket.on("error", () => socket.destroy());
     socket.setTimeout(3000, () => socket.destroy());
     socket.on("data", (data) => {
-      input += data.toString();
+      if (socket.writableEnded) return;
+      input += data;
       if (input.length > 16_384) {
         socket.destroy();
         return;
@@ -82,7 +89,7 @@ export async function acquireDesktopInstance(
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code !== "EADDRINUSE") throw error;
     if (await notify()) return null;
-    if (process.platform === "win32") throw error;
+    if (process.platform === "win32" || !(await lstat(endpoint)).isSocket()) throw error;
     // 无进程响应的 Unix socket 来自异常退出；活跃实例不会走到这里。
     await unlink(endpoint);
     await listen();

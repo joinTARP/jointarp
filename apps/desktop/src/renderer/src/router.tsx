@@ -3,6 +3,7 @@ import {
   createRootRoute,
   createRoute,
   createRouter,
+  lazyRouteComponent,
   Outlet,
   redirect,
 } from "@tanstack/react-router";
@@ -14,12 +15,7 @@ import { desktopOrpc, queryClient } from "./desktop-rpc";
 import { HomePage, ModuleLibraryPage } from "./features/modules/HomePage";
 import { HomeCatalogSkeleton } from "./features/modules/ModuleCardList";
 import { ModuleImportNotice } from "./features/modules/ModuleImportNotice";
-import { ModulePage } from "./features/modules/ModulePage";
 import { ModulePagePending } from "./features/modules/ModuleWorkspace";
-import { GamePage } from "./features/sessions/GamePage";
-import { HistoryPage } from "./features/sessions/HistoryPage";
-import { ModuleReferencePage } from "./features/sessions/ModuleReferencePage";
-import { RoomSettingsPage } from "./features/sessions/RoomSettingsPage";
 
 interface RootSearch {
   readonly overlay?: "settings";
@@ -68,7 +64,7 @@ const moduleLibraryRoute = createRoute({
 const historyRoute = createRoute({
   getParentRoute: () => appRoute,
   path: "/history",
-  component: HistoryPage,
+  component: lazyRouteComponent(() => import("./features/sessions/HistoryPage"), "HistoryPage"),
 });
 
 interface ModuleSearch {
@@ -111,7 +107,7 @@ const moduleRoute = createRoute({
       desktopOrpc.modules.load.queryOptions({ input: { path: deps.path }, staleTime: 0 }),
     ),
   pendingComponent: ModulePagePending,
-  component: ModulePage,
+  component: lazyRouteComponent(() => import("./features/modules/ModulePage"), "ModulePage"),
 });
 
 const settingsRedirectRoute = createRoute({
@@ -129,18 +125,24 @@ const settingsRedirectRoute = createRoute({
 const referenceRoute = createRoute({
   getParentRoute: () => rootRoute,
   path: "/reference/$roomId",
-  component: ModuleReferencePage,
+  component: lazyRouteComponent(
+    () => import("./features/sessions/ModuleReferencePage"),
+    "ModuleReferencePage",
+  ),
 });
 
 const gameRoute = createRoute({
   getParentRoute: () => rootRoute,
   path: "/game/$roomId",
-  component: GamePage,
+  component: lazyRouteComponent(() => import("./features/sessions/GamePage"), "GamePage"),
 });
 const roomSettingsRoute = createRoute({
   getParentRoute: () => gameRoute,
   path: "settings",
-  component: RoomSettingsPage,
+  component: lazyRouteComponent(
+    () => import("./features/sessions/RoomSettingsPage"),
+    "RoomSettingsPage",
+  ),
 });
 
 const routeTree = rootRoute.addChildren([

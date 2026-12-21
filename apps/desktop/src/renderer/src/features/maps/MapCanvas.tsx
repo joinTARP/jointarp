@@ -163,7 +163,7 @@ function TokenMarker({
   );
 }
 
-export function MapCanvas({
+export default function MapCanvas({
   roomId,
   map,
   tokenName,

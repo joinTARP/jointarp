@@ -18,7 +18,7 @@
     "./testing/*": "./src/testing/*.ts"
   },
   "scripts": {
-    "typecheck": "bun --bun x --no-install tsc --noEmit",
+    "typecheck": "bun check --no-script --all",
     "test": "bun ../../scripts/test.ts --scope @jointarp/core",
     "test:changed": "bun ../../scripts/test.ts --scope @jointarp/core --changed"
   },
@@ -48,6 +48,6 @@
     "typescript": "^7.0.2"
   },
   "engines": {
-    "bun": ">=1.4.0"
+    "bun": ">=1.4.5"
   }
 }
