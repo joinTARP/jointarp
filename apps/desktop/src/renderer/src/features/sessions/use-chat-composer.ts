@@ -114,7 +114,7 @@ export function useChatComposer({
           : "主持人正在回应"
         : "";
   const lastAssistant = messages.filter((message) => message.kind === "assistant").at(-1);
-  const canContinueOpening =
+  const openingInterrupted = Boolean(
     ready &&
     !hostReady &&
     !busy &&
@@ -126,10 +126,12 @@ export function useChatComposer({
     ) &&
     lastAssistant &&
     !lastAssistant.companionId &&
-    ["failed", "interrupted", "cancelled"].includes(lastAssistant.status);
+    ["failed", "interrupted", "cancelled"].includes(lastAssistant.status),
+  );
+  const canContinueOpening = isHost && openingInterrupted;
 
   async function continueOpening() {
-    if (!ready || openingPending) return;
+    if (!isHost || !ready || openingPending) return;
     setOpeningPending(true);
     reportError("");
     const signal = actions.requestSignal();
@@ -479,6 +481,7 @@ export function useChatComposer({
     activeMessage,
     busy,
     chatStatus,
+    openingInterrupted,
     canContinueOpening,
     continueOpening,
     send,

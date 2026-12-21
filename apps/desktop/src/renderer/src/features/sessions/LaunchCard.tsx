@@ -74,10 +74,12 @@ function CollapseSwap({
 export const LaunchCard = memo(function LaunchCard({
   message,
   roomId,
+  isHost = true,
   onOpenCharacterCard,
 }: {
   message: CardMessage;
   roomId: string;
+  isHost?: boolean;
   onOpenCharacterCard?: (characterId: string) => void;
 }) {
   const card = message.card;
@@ -89,7 +91,7 @@ export const LaunchCard = memo(function LaunchCard({
   if (pending && card.type === "character") seenPicking.current = true;
 
   async function choose(startId: string) {
-    if (busy || !pending || card.type !== "start") return;
+    if (busy || !pending || !isHost || card.type !== "start") return;
     setBusy(true);
     setError("");
     try {
@@ -119,22 +121,49 @@ export const LaunchCard = memo(function LaunchCard({
       >
         <p className="text-sm font-medium">{pending ? "选择开局方案" : "已选择开局"}</p>
         {pending ? (
-          <div className="mt-3 space-y-2">
-            {card.options.map((option) => (
-              <button
-                key={option.id}
-                type="button"
-                disabled={busy}
-                onClick={() => void choose(option.id)}
-                className="border-border hover:border-ring/50 hover:bg-accent/20 focus-visible:outline-ring focus-visible:border-ring w-full rounded-xl border p-4 text-left transition-colors outline-none focus-visible:outline-1 focus-visible:-outline-offset-2 disabled:opacity-50"
-              >
-                <span className="block text-sm font-medium">{option.label}</span>
-                {option.detail ? (
-                  <span className="text-muted-foreground mt-2 block text-sm">{option.detail}</span>
-                ) : null}
-              </button>
-            ))}
-          </div>
+          isHost ? (
+            <div className="mt-3 space-y-2">
+              {card.options.map((option) => (
+                <button
+                  key={option.id}
+                  type="button"
+                  disabled={busy}
+                  onClick={() => void choose(option.id)}
+                  className="border-border hover:border-ring/50 hover:bg-accent/20 focus-visible:outline-ring focus-visible:border-ring w-full rounded-xl border p-4 text-left transition-colors outline-none focus-visible:outline-1 focus-visible:-outline-offset-2 disabled:opacity-50"
+                >
+                  <span className="block text-sm font-medium">{option.label}</span>
+                  {option.detail ? (
+                    <span className="text-muted-foreground mt-2 block text-sm">
+                      {option.detail}
+                    </span>
+                  ) : null}
+                </button>
+              ))}
+            </div>
+          ) : (
+            <div className="mt-2">
+              <p role="status" className="text-muted-foreground text-sm">
+                等待房主选择开局方案…
+              </p>
+              {card.options.length ? (
+                <ul className="mt-3 space-y-2" aria-label="可选开局方案">
+                  {card.options.map((option) => (
+                    <li
+                      key={option.id}
+                      className="border-border/70 bg-muted/30 rounded-xl border px-3.5 py-2.5"
+                    >
+                      <span className="block text-sm font-medium">{option.label}</span>
+                      {option.detail ? (
+                        <span className="text-muted-foreground mt-1.5 block text-sm">
+                          {option.detail}
+                        </span>
+                      ) : null}
+                    </li>
+                  ))}
+                </ul>
+              ) : null}
+            </div>
+          )
         ) : (
           <p className="text-muted-foreground mt-2 text-sm">{selected?.label ?? "已确定"}</p>
         )}

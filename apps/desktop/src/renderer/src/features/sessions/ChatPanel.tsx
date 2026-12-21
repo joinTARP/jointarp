@@ -349,6 +349,7 @@ function RoomChat({
                     <LaunchCard
                       message={message}
                       roomId={roomId}
+                      isHost={log.isHost}
                       onOpenCharacterCard={setOpenCharacterId}
                     />
                   );

@@ -8,6 +8,7 @@ export function coordinatorFixture(
     omitApproval?: boolean;
     iceStatus?: number;
     beforeCreate?: () => Promise<void>;
+    replyPong?: boolean;
   } = {},
 ) {
   const hostToken = randomBytes(32).toString("hex");
@@ -16,8 +17,15 @@ export function coordinatorFixture(
   const approved = new Set<string>();
   const roomId = randomUUID();
   const signals: string[] = [];
+  const decisions: Array<{ peerId: string; approve: boolean }> = [];
   let unavailable = false;
   let closed = false;
+  let replyPong = options.replyPong ?? true;
+  let socketStatus: number | undefined;
+  let iceRequests = 0;
+  let pings = 0;
+  let heartbeats = 0;
+  let hostConnects = 0;
   const code = "012345";
   const send = (id: string, data: unknown) => sockets.get(id)?.send(JSON.stringify(data));
   const server = Bun.serve<{ id: string }>({
@@ -31,6 +39,9 @@ export function coordinatorFixture(
         token === hostToken ? "host" : [...guests].find(([, secret]) => secret === token)?.[0];
       if (path === "/v1/rooms" && request.method === "POST") {
         await options.beforeCreate?.();
+        closed = false;
+        guests.clear();
+        approved.clear();
         return Response.json({ code, roomId, hostToken, expiresAt: Date.now() + 180_000 });
       }
       if (path === `/v1/rooms/${code}/join` && !closed) {
@@ -39,15 +50,20 @@ export function coordinatorFixture(
         guests.set(peerId, guestToken);
         return Response.json({ roomId, peerId, guestToken, connectBefore: Date.now() + 60_000 });
       }
+      if (path === `/v1/rooms/${code}/socket` && socketStatus !== undefined) {
+        return new Response(null, { status: socketStatus });
+      }
       if (!id || closed) return new Response(null, { status: 403 });
       if (path === `/v1/rooms/${code}/socket` && server.upgrade(request, { data: { id } })) return;
       if (path === `/v1/rooms/${code}/ice`) {
+        iceRequests++;
         if (options.iceStatus)
           return Response.json({ error: "TEST_ICE_FAILURE" }, { status: options.iceStatus });
         return Response.json({ iceServers: [], relay: false });
       }
       if (path === `/v1/rooms/${code}/decision` && id === "host") {
         const value = (await request.json()) as { peerId: string; approve: boolean };
+        decisions.push(value);
         if (value.approve) {
           approved.add(value.peerId);
           send(value.peerId, { type: "approved" });
@@ -69,6 +85,7 @@ export function coordinatorFixture(
     websocket: {
       open(socket) {
         const id = socket.data.id;
+        if (id === "host") hostConnects++;
         sockets.set(id, socket);
         send(id, {
           type: "welcome",
@@ -84,8 +101,14 @@ export function coordinatorFixture(
       },
       message(socket, raw) {
         const text = String(raw);
+        if (text === "ping") {
+          pings++;
+          if (replyPong) socket.send("pong");
+          return;
+        }
         const packet = JSON.parse(text);
         if (packet.type === "heartbeat") {
+          heartbeats++;
           send(socket.data.id, { type: "heartbeat", expiresAt: Date.now() + 180_000 });
           return;
         }
@@ -102,6 +125,25 @@ export function coordinatorFixture(
     base: `http://127.0.0.1:${server.port}`,
     code,
     signals,
+    decisions,
+    stats: () => ({ iceRequests, pings, heartbeats, hostConnects }),
+    setReplyPong(enabled: boolean) {
+      replyPong = enabled;
+    },
+    dropHost(status?: number) {
+      socketStatus = status;
+      sockets.get("host")?.close();
+    },
+    restore() {
+      unavailable = false;
+      socketStatus = undefined;
+    },
+    sendRoomClosed() {
+      for (const id of [...sockets.keys()]) {
+        send(id, { type: "room-closed" });
+        sockets.get(id)?.close();
+      }
+    },
     disconnect() {
       unavailable = true;
       for (const socket of sockets.values()) socket.close();

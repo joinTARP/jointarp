@@ -6,13 +6,19 @@ import { RPCLink } from "@orpc/client/message-port";
 import { os, ORPCError, type Router, type RouterClient } from "@orpc/server";
 import { RPCHandler } from "@orpc/server/message-port";
 
-import type { OnlineProgress, OnlineStage } from "../../shared/online-progress";
+import type {
+  DisconnectReason,
+  OnlineDiagnosticData,
+  OnlineProgress,
+  OnlineStage,
+} from "../../shared/online-progress";
 import type { DesktopRpcContext } from "../desktop-rpc-context";
 import {
   assertLanAccess,
   type Hosted,
   type LanService,
   type Member,
+  type PeerOwner,
   type Remote,
 } from "../lan/service";
 import { Coordinator } from "./coordinator";
@@ -22,12 +28,28 @@ import { fetchResource, resourceRouter } from "./resources";
 
 const credentials = proofSchema;
 const procedure = os.$context<DesktopRpcContext>();
-export function attachHost(host: Hosted, peer: NativePeer, router: Router<DesktopRpcContext>) {
+
+function diagnosticError(message: string, diagnostic: OnlineDiagnosticData) {
+  return Object.assign(new Error(message), { diagnostic });
+}
+
+export function attachHost(
+  host: Hosted,
+  peer: NativePeer,
+  router: Router<DesktopRpcContext>,
+  options?: {
+    onStateChange?: () => void;
+    onGracefulClose?: (peer: NativePeer, timer: ReturnType<typeof setTimeout>) => void;
+  },
+) {
   let member: Member | undefined;
   let identity: string | undefined;
   const context = { ...host.context, player: { id: "", nickname: "" }, isHost: false };
   const challenge = createChallenge(host.roomId);
   let authenticated = false;
+  let closing = false;
+  let disconnectReason: DisconnectReason | undefined;
+  const disconnect = Promise.withResolvers<DisconnectReason>();
   let deadline: ReturnType<typeof setTimeout> | undefined;
   const expire = () => peer.close(Error("玩家认证或审批超时"));
   const bind = () => {
@@ -36,11 +58,32 @@ export function attachHost(host: Hosted, peer: NativePeer, router: Router<Deskto
     authenticated = true;
     clearTimeout(deadline);
   };
+  const owner: PeerOwner = {
+    close: (reason) => {
+      if (closing) return;
+      closing = true;
+      clearTimeout(deadline);
+      resources.close();
+      if (member && host.peerOwners.get(member.token) === owner) {
+        host.peerOwners.delete(member.token);
+      }
+      if (!reason || peer.isClosed) {
+        peer.close();
+        return;
+      }
+      disconnectReason = reason;
+      disconnect.resolve(reason);
+      const timer = setTimeout(() => peer.close(), 150);
+      timer.unref?.();
+      peer.addEventListener("close", () => clearTimeout(timer), { once: true });
+      options?.onGracefulClose?.(peer, timer);
+    },
+  };
   const authorize = () => {
     if (
       !authenticated ||
       !member ||
-      host.nativeOwners.get(member.token) !== peer ||
+      host.peerOwners.get(member.token) !== owner ||
       host.members.get(member.token) !== member ||
       member.status !== "approved"
     )
@@ -66,11 +109,11 @@ export function attachHost(host: Hosted, peer: NativePeer, router: Router<Deskto
       if (peer.isClosed) throw new ORPCError("PRECONDITION_FAILED");
       member = host.members.get(reply.token);
       if (!member) throw new ORPCError("FORBIDDEN");
-      const previous = host.nativeOwners.get(member.token);
-      host.nativeOwners.set(member.token, peer);
-      if (previous && previous !== peer) previous.close();
+      const previous = host.peerOwners.get(member.token);
+      host.peerOwners.set(member.token, owner);
+      if (previous && previous !== owner) previous.close();
       member.onDecision = (approve) => {
-        if (host.nativeOwners.get(member!.token) !== peer) return;
+        if (host.peerOwners.get(member!.token) !== owner) return;
         if (approve) bind();
         else {
           clearTimeout(deadline);
@@ -84,13 +127,33 @@ export function attachHost(host: Hosted, peer: NativePeer, router: Router<Deskto
       if (reply.status === "approved") bind();
       return reply;
     }),
+    waitDisconnect: procedure.handler(async ({ signal }) => {
+      if (disconnectReason) return disconnectReason;
+      return await new Promise<DisconnectReason>((resolve, reject) => {
+        const abort = () => reject(signal?.reason ?? Error("已取消"));
+        if (signal?.aborted) {
+          abort();
+          return;
+        }
+        signal?.addEventListener("abort", abort, { once: true });
+        void disconnect.promise.then((reason) => {
+          signal?.removeEventListener("abort", abort);
+          resolve(reason);
+        });
+      });
+    }),
   };
   const handler = new RPCHandler(
     { ...router, connection },
     {
       clientInterceptors: [
         ({ path, input, next }) => {
-          if (!["connection.join", "connection.challenge"].includes(path.join("."))) {
+          const name = path.join(".");
+          if (name === "connection.waitDisconnect") {
+            if (!authenticated) authorize();
+            return next();
+          }
+          if (!["connection.join", "connection.challenge"].includes(name)) {
             authorize();
             if (path[0] !== "connection") assertLanAccess(path, input, host.roomId);
           }
@@ -107,9 +170,9 @@ export function attachHost(host: Hosted, peer: NativePeer, router: Router<Deskto
         () => {
           clearTimeout(deadline);
           resources.close();
-          if (member && host.nativeOwners.get(member.token) === peer) {
-            host.nativeOwners.delete(member.token);
-            host.members.delete(member.token);
+          if (member && host.peerOwners.get(member.token) === owner) {
+            host.peerOwners.delete(member.token);
+            if (host.members.delete(member.token)) options?.onStateChange?.();
           }
         },
         { once: true },
@@ -147,6 +210,7 @@ type Guest = {
   resources: PeerClient["resources"];
   approved: boolean;
   roomId?: string;
+  disconnectReason?: DisconnectReason;
   timer: ReturnType<typeof setTimeout>;
 };
 
@@ -154,8 +218,11 @@ export class OnlineRooms {
   private hosted?: { roomId: string; coordinator: Coordinator };
   private guest?: Guest;
   private joining?: { code: string; promise: Promise<Guest>; cancel: () => void };
-  private generation = 0;
+  private hostGeneration = 0;
+  private joinGeneration = 0;
+  private hostingRoomId?: string;
   private attempt?: { target: string; progress: OnlineProgress; peer?: NativePeer };
+  private readonly gracefullyClosing = new Map<NativePeer, ReturnType<typeof setTimeout>>();
   progress(target: string): OnlineProgress | null {
     const attempt = this.attempt;
     if (!attempt || attempt.target !== target) return null;
@@ -177,6 +244,20 @@ export class OnlineRooms {
       },
     };
   }
+  private trackGracefulClose(peer: NativePeer, timer: ReturnType<typeof setTimeout>) {
+    this.gracefullyClosing.set(peer, timer);
+    peer.addEventListener(
+      "close",
+      () => {
+        clearTimeout(timer);
+        this.gracefullyClosing.delete(peer);
+      },
+      { once: true },
+    );
+  }
+  private watchCoordinator(roomId: string, coordinator: Coordinator) {
+    coordinator.onStateChange = () => this.rooms.notify(roomId);
+  }
   private readonly base: string;
   private readonly ice?: string[];
   constructor(
@@ -193,7 +274,12 @@ export class OnlineRooms {
   status(roomId: string) {
     const host = this.hosted?.roomId === roomId ? this.hosted.coordinator : undefined;
     return host
-      ? { code: host.online ? host.code : null, connected: host.online, error: host.error ?? null }
+      ? {
+          code: host.online || host.reconnecting ? host.code : null,
+          connected: host.online,
+          reconnecting: host.reconnecting,
+          error: host.error ?? null,
+        }
       : null;
   }
   async host(roomId: string) {
@@ -201,36 +287,53 @@ export class OnlineRooms {
       if (this.hosted.roomId !== roomId) throw Error("请先停止另一个互联网房间");
       return this.rooms.status(roomId);
     }
-    const generation = this.generation;
+    if (this.hostingRoomId) {
+      if (this.hostingRoomId !== roomId) throw Error("请先停止另一个房间的联机");
+      throw Error("正在开放互联网房间");
+    }
+    const generation = this.hostGeneration;
+    this.hostingRoomId = roomId;
     const { update } = this.begin(roomId);
-    const host = await this.rooms.prepareHost(roomId, false);
-    if (generation !== this.generation) {
-      this.rooms.abandonHost(host);
-      throw Error("开放房间已取消");
-    }
-    let coordinator: Coordinator;
     try {
-      coordinator = await Coordinator.create(
-        this.base,
-        (peer) => attachHost(host, peer, this.router),
-        this.ice,
-        update,
-      );
-    } catch (error) {
-      this.rooms.abandonHost(host);
-      throw error;
+      const host = await this.rooms.prepareHost(roomId, false);
+      if (generation !== this.hostGeneration) {
+        this.rooms.abandonHost(host);
+        throw Error("开放房间已取消");
+      }
+      let coordinator: Coordinator;
+      try {
+        coordinator = await Coordinator.create(
+          this.base,
+          (peer) =>
+            attachHost(host, peer, this.router, {
+              onStateChange: () => this.rooms.notify(host.roomId),
+              onGracefulClose: (closingPeer, timer) => this.trackGracefulClose(closingPeer, timer),
+            }),
+          this.ice,
+          update,
+        );
+      } catch (error) {
+        this.rooms.abandonHost(host);
+        throw error;
+      }
+      if (generation !== this.hostGeneration) {
+        coordinator.close();
+        this.rooms.abandonHost(host);
+        throw Error("开放房间已取消");
+      }
+      if (this.hosted) {
+        coordinator.close();
+        this.rooms.abandonHost(host);
+        throw Error("互联网房间已经开放");
+      }
+      this.watchCoordinator(roomId, coordinator);
+      update("connected");
+      this.hosted = { roomId, coordinator };
+      this.rooms.notify(roomId);
+      return this.rooms.status(roomId);
+    } finally {
+      if (this.hostingRoomId === roomId) this.hostingRoomId = undefined;
     }
-    if (generation !== this.generation) {
-      coordinator.close();
-      throw Error("开放房间已取消");
-    }
-    if (this.hosted) {
-      coordinator.close();
-      throw Error("互联网房间已经开放");
-    }
-    update("connected");
-    this.hosted = { roomId, coordinator };
-    return this.rooms.status(roomId);
   }
   private async connect(code: string): Promise<Guest> {
     if (this.guest?.peer.isClosed) {
@@ -242,7 +345,7 @@ export class OnlineRooms {
     if (this.guest?.approved) throw Error("请先离开当前互联网房间");
     if (this.joining?.code === code) return this.joining.promise;
     this.cancelJoin();
-    const generation = this.generation;
+    const generation = this.joinGeneration;
     const { attempt, update } = this.begin(code);
     let cancel = () => {};
     const promise = (async () => {
@@ -251,7 +354,7 @@ export class OnlineRooms {
         resolve = ready;
       });
       const coordinator = await Coordinator.join(this.base, code, resolve, this.ice, update);
-      if (generation !== this.generation) {
+      if (generation !== this.joinGeneration) {
         coordinator.close();
         throw Error("加入房间已取消");
       }
@@ -261,21 +364,16 @@ export class OnlineRooms {
           coordinator.close();
           reject(Error("加入房间已取消"));
         };
-        timeout = setTimeout(
-          () =>
-            reject(
-              Error(
-                `等待房主协商超时；协调服务=${coordinator.online ? "已连接" : "已断开"}${coordinator.error ? `；${coordinator.error}` : ""}。请确认房主仍在线并重新开放房间`,
-              ),
-            ),
-          30_000,
-        );
+        timeout = setTimeout(() => {
+          const detail = `等待房主协商超时；协调服务=${coordinator.online ? "已连接" : "已断开"}${coordinator.error ? `；${coordinator.error}` : ""}。请确认房主仍在线并重新开放房间`;
+          reject(diagnosticError(detail, { code: "HOST_NEGOTIATION_TIMEOUT", detail }));
+        }, 30_000);
       });
       try {
         const peer = await Promise.race([native, timedOut]);
         attempt.peer = peer;
         const [port, resourcePort] = await Promise.all([peer.ready, peer.resourcesReady]);
-        if (generation !== this.generation) throw Error("加入房间已取消");
+        if (generation !== this.joinGeneration) throw Error("加入房间已取消");
         const link = new RPCLink({ port });
         const client = createORPCClient<PeerClient>(link).connection;
         const resources = createORPCClient<PeerClient>(
@@ -301,7 +399,12 @@ export class OnlineRooms {
             guest.coordinator.close();
             if (guest.roomId) {
               const remote = this.rooms.remote(guest.roomId);
-              if (remote?.link === guest.link) this.rooms.markDisconnected(guest.roomId, remote);
+              if (remote?.link === guest.link)
+                this.rooms.markDisconnected(
+                  guest.roomId,
+                  remote,
+                  guest.disconnectReason ?? "network",
+                );
             }
             if (this.guest === guest) this.guest = undefined;
           },
@@ -362,6 +465,7 @@ export class OnlineRooms {
       guest.roomId = reply.roomId;
       clearTimeout(guest.timer);
       const remote: Remote = {
+        transport: "p2p",
         base: `p2p:${code}`,
         token: reply.token,
         link: guest.link,
@@ -374,7 +478,16 @@ export class OnlineRooms {
         },
       };
       this.rooms.attachRemote(reply.roomId, remote);
-      if (guest.peer.isClosed) this.rooms.markDisconnected(reply.roomId, remote);
+      void guest.client
+        .waitDisconnect(undefined, { signal: remote.controller.signal })
+        .then((reason) => {
+          guest.disconnectReason = reason;
+          this.rooms.markDisconnected(reply.roomId, remote, reason);
+          guest.peer.close();
+        })
+        .catch(() => undefined);
+      if (guest.peer.isClosed)
+        this.rooms.markDisconnected(reply.roomId, remote, guest.disconnectReason ?? "network");
     }
     await this.rooms.remember(reply.roomId, code);
     return reply;
@@ -382,7 +495,7 @@ export class OnlineRooms {
   cancelJoin(code?: string) {
     if (code && this.guest?.code !== code && this.joining?.code !== code) return;
     if (this.guest?.approved) return;
-    this.generation++;
+    this.joinGeneration++;
     if (this.guest) {
       clearTimeout(this.guest.timer);
       this.guest.coordinator.close();
@@ -390,18 +503,34 @@ export class OnlineRooms {
     }
     this.joining?.cancel();
     this.joining = undefined;
-    this.attempt = undefined;
+    if (
+      this.attempt &&
+      (code ? this.attempt.target === code : this.attempt.target !== this.hostingRoomId)
+    )
+      this.attempt = undefined;
   }
   stop(roomId: string) {
-    this.generation++;
+    if (this.hosted?.roomId === roomId || this.hostingRoomId === roomId) this.hostGeneration++;
     if (this.hosted?.roomId === roomId) {
-      this.hosted.coordinator.close();
+      const coordinator = this.hosted.coordinator;
       this.hosted = undefined;
+      coordinator.onStateChange = undefined;
+      for (const [id, peer] of coordinator.peers) {
+        if (this.gracefullyClosing.has(peer)) coordinator.peers.delete(id);
+      }
+      coordinator.close();
+      this.rooms.notify(roomId);
     }
   }
   close() {
-    this.generation++;
+    this.hostGeneration++;
+    this.joinGeneration++;
     if (this.hosted) this.stop(this.hosted.roomId);
+    for (const [peer, timer] of [...this.gracefullyClosing]) {
+      clearTimeout(timer);
+      this.gracefullyClosing.delete(peer);
+      peer.close();
+    }
     if (this.guest) {
       clearTimeout(this.guest.timer);
       this.guest.coordinator.close();

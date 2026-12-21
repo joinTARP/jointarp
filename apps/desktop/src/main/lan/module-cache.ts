@@ -1,6 +1,16 @@
 import { createHash, randomUUID } from "node:crypto";
-import { constants } from "node:fs";
-import { lstat, mkdir, open, readFile, readdir, realpath, rename, rm } from "node:fs/promises";
+import { constants, type Dirent } from "node:fs";
+import {
+  lstat,
+  mkdir,
+  open,
+  readFile,
+  readdir,
+  realpath,
+  rename,
+  rm,
+  unlink,
+} from "node:fs/promises";
 import { join, posix } from "node:path";
 
 import { withFileMutation } from "@jointarp/core/node/storage/file-queue";
@@ -15,6 +25,7 @@ const MAX_FILE = 512 * 1024 * 1024;
 const MAX_TOTAL = 2 * 1024 * 1024 * 1024;
 const MAX_RESOURCES = 32 * 1024 * 1024;
 const MAX_MANIFEST = 8 * 1024 * 1024;
+const SYNC_CONCURRENCY = 3;
 const hashSchema = z.string().regex(/^[a-f0-9]{64}$/);
 const blobSchema = z.object({ hash: hashSchema, size: z.number().int().min(0).max(MAX_FILE) });
 const manifestSchema = z.object({
@@ -25,6 +36,18 @@ const manifestSchema = z.object({
   files: z.array(blobSchema.extend({ path: z.string().min(1).max(2048) })).max(10_000),
 });
 export type ModuleManifest = z.infer<typeof manifestSchema>;
+export type ModuleSyncProgress = {
+  completed: number;
+  total: number;
+  bytes: number;
+  totalBytes: number;
+};
+type BlobSpec = { hash: string; size: number };
+class VersionConflictError extends Error {
+  constructor() {
+    super("模组版本已更新，请重试同步");
+  }
+}
 const hash = (bytes: Uint8Array | string) => createHash("sha256").update(bytes).digest("hex");
 const textFile = /\.(json|md|markdown|txt|toml|yaml|yml|csv|html|css|js|ts|xml|svg)$/i;
 
@@ -51,15 +74,17 @@ function parseManifest(value: unknown): ModuleManifest {
   return manifest;
 }
 
-function fileStamp(stat: Awaited<ReturnType<typeof lstat>>) {
+type FileStat = Awaited<ReturnType<typeof lstat>>;
+
+function fileStamp(stat: FileStat) {
   return [stat.dev, stat.ino, stat.size, stat.mtimeMs, stat.ctimeMs].join(":");
 }
 
 /** 每次仍检查文件元数据；内容未变时复用已校验哈希，不重复读取整个文件。 */
 class FileDigests {
   private verified = new Map<string, { stamp: string; hash: string; size: number }>();
-  async read(path: string) {
-    const before = await lstat(path);
+  async read(path: string, existing?: FileStat) {
+    const before = existing ?? (await lstat(path));
     if (!before.isFile() || before.size > MAX_FILE) throw new Error("模组包含无效或过大的文件");
     const stamp = fileStamp(before);
     const cached = this.verified.get(path);
@@ -90,10 +115,12 @@ class FileDigests {
 
 async function regularFile(root: string, path: string) {
   const target = join(root, path);
+  const stat = await lstat(target);
+  if (!stat.isFile()) throw new Error("模组包含符号链接或非法文件");
   const resolved = await realpath(target);
-  if (!isInsideDirectory(root, resolved) || resolved !== target || !(await lstat(target)).isFile())
+  if (!isInsideDirectory(root, resolved) || resolved !== target)
     throw new Error("模组包含符号链接或非法文件");
-  return target;
+  return { target, stat };
 }
 
 function responseBody(
@@ -136,18 +163,22 @@ export class ModulePublisher {
       const files: ModuleManifest["files"] = [];
       let total = 0;
       async function walk(prefix: string) {
-        const entries = (await readdir(join(root, prefix), { withFileTypes: true })).sort((a, b) =>
+        const dir = join(root, prefix);
+        const entries = (await readdir(dir, { withFileTypes: true })).sort((a, b) =>
           a.name < b.name ? -1 : a.name > b.name ? 1 : 0,
         );
         for (const entry of entries) {
           const path = prefix ? `${prefix}/${entry.name}` : entry.name;
+          const target = join(dir, entry.name);
           if (entry.isSymbolicLink()) throw new Error("冻结模组不允许符号链接");
           if (entry.isDirectory()) {
-            if ((await realpath(join(root, path))) !== join(root, path))
+            const resolved = await realpath(target);
+            if (!isInsideDirectory(root, resolved) || resolved !== target)
               throw new Error("冻结模组目录已变化");
             await walk(path);
           } else if (entry.isFile()) {
-            const digest = await digests.read(await regularFile(root, path));
+            if (!isInsideDirectory(root, target)) throw new Error("模组包含符号链接或非法文件");
+            const digest = await digests.read(target);
             files.push({ path, ...digest });
             total += digest.size;
             if (files.length > 10_000 || total > MAX_TOTAL) throw new Error("模组超过同步容量");
@@ -217,8 +248,8 @@ export class ModulePublisher {
     const file = snapshot.filesByHash.get(match[1]!);
     if (!file) return new Response(null, { status: 404 });
     const root = await realpath(this.root);
-    const target = await regularFile(root, file.path);
-    const current = await this.digests.read(target);
+    const { target, stat } = await regularFile(root, file.path);
+    const current = await this.digests.read(target, stat);
     if (current.hash !== file.hash || current.size !== file.size)
       return new Response(null, { status: 409 });
     return responseBody(
@@ -258,10 +289,25 @@ async function boundedBytes(response: Response, max: number) {
   return bytes;
 }
 
+function uniqueBlobs(manifest: ModuleManifest): BlobSpec[] {
+  const seen = new Map<string, BlobSpec>();
+  for (const item of [...manifest.files, manifest.resources]) {
+    const existing = seen.get(item.hash);
+    if (existing) {
+      if (existing.size !== item.size) throw new Error("模组清单哈希与大小不一致");
+      continue;
+    }
+    seen.set(item.hash, { hash: item.hash, size: item.size });
+  }
+  return [...seen.values()];
+}
+
 type RequestModule = (path: string, headers?: Record<string, string>) => Promise<Response>;
 /** 内容按哈希存储；完整清单只在全部文件校验通过后原子发布。 */
 export class ModuleCache {
   private digests = new FileDigests();
+  private activeBlobs = new Map<string, number>();
+  private pruning?: Set<string>;
   private imageIndex?: {
     pointer: string;
     stamp: string;
@@ -271,7 +317,7 @@ export class ModuleCache {
   private blob(hash: string) {
     return join(this.directory, "blobs", hashSchema.parse(hash));
   }
-  private async valid(blob: { hash: string; size: number }) {
+  private async valid(blob: BlobSpec) {
     try {
       const actual = await this.digests.read(this.blob(blob.hash));
       return actual.hash === blob.hash && actual.size === blob.size;
@@ -281,7 +327,7 @@ export class ModuleCache {
     }
   }
   private async download(
-    blob: { hash: string; size: number },
+    blob: BlobSpec,
     version: string,
     request: RequestModule,
     signal?: AbortSignal,
@@ -289,17 +335,34 @@ export class ModuleCache {
     if (await this.valid(blob)) return;
     signal?.throwIfAborted();
     const response = await request(`/module/blob/${blob.hash}?version=${version}`);
-    if (!response.ok || !response.body) throw new Error("模组下载失败，请重试同步");
+    if (signal?.aborted) {
+      await response.body?.cancel().catch(() => {});
+      signal.throwIfAborted();
+    }
+    if (response.status === 409) {
+      await response.body?.cancel().catch(() => {});
+      throw new VersionConflictError();
+    }
+    if (!response.ok || !response.body) {
+      await response.body?.cancel().catch(() => {});
+      throw new Error("模组下载失败，请重试同步");
+    }
     const target = this.blob(blob.hash),
       temporary = `${target}.${randomUUID()}.tmp`;
     const file = await open(temporary, "wx", 0o600);
     const reader = response.body.getReader();
+    const abortRead = () => {
+      void reader.cancel().catch(() => {});
+    };
+    signal?.addEventListener("abort", abortRead, { once: true });
+    let closed = false;
     let size = 0;
     const digest = createHash("sha256");
     try {
       for (;;) {
         signal?.throwIfAborted();
         const { done, value } = await reader.read();
+        signal?.throwIfAborted();
         if (done) break;
         size += value.length;
         if (size > blob.size) throw new Error("下载文件超过清单大小");
@@ -310,17 +373,64 @@ export class ModuleCache {
         throw new Error("下载文件哈希校验失败");
       signal?.throwIfAborted();
       await file.close();
+      closed = true;
       await rename(temporary, target);
     } finally {
-      await file.close();
+      signal?.removeEventListener("abort", abortRead);
+      if (!closed) await file.close();
       await reader.cancel().catch(() => {});
       await rm(temporary, { force: true });
     }
+  }
+  private async syncBlobs(
+    blobs: readonly BlobSpec[],
+    version: string,
+    request: RequestModule,
+    signal?: AbortSignal,
+    onProgress?: (progress: ModuleSyncProgress) => void,
+  ) {
+    const total = blobs.length;
+    const totalBytes = blobs.reduce((sum, blob) => sum + blob.size, 0);
+    let completed = 0;
+    let bytes = 0;
+    const batch = new AbortController();
+    const taskSignal = signal ? AbortSignal.any([signal, batch.signal]) : batch.signal;
+    let cursor = 0;
+    let failed = false;
+    let firstError: unknown;
+    const workerCount = Math.min(SYNC_CONCURRENCY, blobs.length);
+    const workers = Array.from({ length: workerCount }, async () => {
+      while (!failed && !taskSignal.aborted) {
+        const index = cursor++;
+        if (index >= blobs.length) return;
+        const blob = blobs[index]!;
+        try {
+          await withFileMutation(this.blob(blob.hash), () =>
+            this.download(blob, version, request, taskSignal),
+          );
+          if (failed || taskSignal.aborted) return;
+          completed++;
+          bytes += blob.size;
+          onProgress?.({ completed, total, bytes, totalBytes });
+        } catch (error) {
+          if (!failed) {
+            failed = true;
+            firstError = error;
+            batch.abort(error);
+          }
+          return;
+        }
+      }
+    });
+    await Promise.all(workers);
+    if (failed) throw firstError;
+    signal?.throwIfAborted();
   }
   async sync(
     roomId: string,
     request: RequestModule,
     signal?: AbortSignal,
+    onProgress?: (progress: ModuleSyncProgress) => void,
   ): Promise<SessionModuleResources> {
     z.string().uuid().parse(roomId);
     const pointer = join(this.directory, "rooms", `${roomId}.json`);
@@ -334,36 +444,132 @@ export class ModuleCache {
         if ((error as NodeJS.ErrnoException).code === "EACCES") throw error;
       }
       const previousTag = previous && hash(JSON.stringify(previous));
-      signal?.throwIfAborted();
-      const response = await request(
-        "/module/manifest",
-        previousTag ? { "If-None-Match": `"${previousTag}"` } : {},
-      );
-      let manifest: ModuleManifest;
-      if (response.status === 304 && previous) manifest = previous;
-      else {
-        if (!response.ok) throw new Error("读取模组清单失败，请重试");
-        manifest = parseManifest(
-          JSON.parse(new TextDecoder().decode(await boundedBytes(response, MAX_MANIFEST))),
-        );
-      }
-      if (manifest.roomId !== roomId) throw new Error("模组清单不属于当前房间");
-      for (const blob of [...manifest.files, manifest.resources])
-        await withFileMutation(this.blob(blob.hash), () =>
-          this.download(blob, manifest.version, request, signal),
-        );
-      const resources = JSON.parse(
-        await readFile(this.blob(manifest.resources.hash), "utf8"),
-      ) as SessionModuleResources;
-      if (!resources.baseline?.entities) throw new Error("模组资料无效");
-      signal?.throwIfAborted();
-      if (response.status !== 304)
-        await writeFileAtomic(pointer, JSON.stringify(manifest), { mode: 0o600 });
-      return {
-        ...resources,
-        room: manifest.room,
-        baseline: { ...resources.baseline, version: manifest.version },
+      const held = new Set<string>();
+      const hold = (blobs: readonly BlobSpec[]) => {
+        for (const blob of blobs) {
+          if (held.has(blob.hash)) continue;
+          held.add(blob.hash);
+          this.activeBlobs.set(blob.hash, (this.activeBlobs.get(blob.hash) ?? 0) + 1);
+          this.pruning?.add(blob.hash);
+        }
       };
+      try {
+        for (let attempt = 0; ; attempt++) {
+          signal?.throwIfAborted();
+          const response = await request(
+            "/module/manifest",
+            attempt === 0 && previousTag ? { "If-None-Match": `"${previousTag}"` } : {},
+          );
+          let manifest: ModuleManifest;
+          if (response.status === 304 && previous && attempt === 0) manifest = previous;
+          else {
+            if (!response.ok) {
+              await response.body?.cancel().catch(() => {});
+              throw new Error("读取模组清单失败，请重试");
+            }
+            manifest = parseManifest(
+              JSON.parse(new TextDecoder().decode(await boundedBytes(response, MAX_MANIFEST))),
+            );
+          }
+          if (manifest.roomId !== roomId) throw new Error("模组清单不属于当前房间");
+          const blobs = uniqueBlobs(manifest);
+          hold(blobs);
+          try {
+            await this.syncBlobs(blobs, manifest.version, request, signal, onProgress);
+          } catch (error) {
+            if (error instanceof VersionConflictError && attempt === 0 && !signal?.aborted) {
+              continue;
+            }
+            throw error;
+          }
+          const resources = JSON.parse(
+            await readFile(this.blob(manifest.resources.hash), "utf8"),
+          ) as SessionModuleResources;
+          if (!resources.baseline?.entities) throw new Error("模组资料无效");
+          signal?.throwIfAborted();
+          if (response.status !== 304)
+            await writeFileAtomic(pointer, JSON.stringify(manifest), { mode: 0o600 });
+          return {
+            ...resources,
+            room: manifest.room,
+            baseline: { ...resources.baseline, version: manifest.version },
+          };
+        }
+      } finally {
+        for (const digest of held) {
+          const count = (this.activeBlobs.get(digest) ?? 1) - 1;
+          if (count <= 0) this.activeBlobs.delete(digest);
+          else this.activeBlobs.set(digest, count);
+        }
+      }
+    });
+  }
+  async forgetRoom(roomId: string): Promise<void> {
+    z.string().uuid().parse(roomId);
+    const pointer = join(this.directory, "rooms", `${roomId}.json`);
+    await withFileMutation(pointer, async () => {
+      await rm(pointer, { force: true });
+      if (this.imageIndex?.pointer === pointer) this.imageIndex = undefined;
+    });
+    await this.pruneUnused();
+  }
+  async pruneUnused(): Promise<number> {
+    return withFileMutation(join(this.directory, ".prune"), async () => {
+      const roomsDir = join(this.directory, "rooms");
+      const blobsDir = join(this.directory, "blobs");
+      this.pruning = new Set(this.activeBlobs.keys());
+      try {
+        const referenced = new Set<string>();
+        let roomEntries: string[];
+        try {
+          roomEntries = await readdir(roomsDir);
+        } catch (error) {
+          if ((error as NodeJS.ErrnoException).code === "ENOENT") roomEntries = [];
+          else throw error;
+        }
+        for (const entry of roomEntries) {
+          if (!entry.endsWith(".json")) continue;
+          try {
+            const manifest = parseManifest(
+              JSON.parse(await readFile(join(roomsDir, entry), "utf8")),
+            );
+            referenced.add(manifest.resources.hash);
+            for (const file of manifest.files) referenced.add(file.hash);
+          } catch (error) {
+            if ((error as NodeJS.ErrnoException).code === "EACCES") throw error;
+          }
+        }
+        let blobEntries: Dirent[];
+        try {
+          blobEntries = await readdir(blobsDir, { withFileTypes: true });
+        } catch (error) {
+          if ((error as NodeJS.ErrnoException).code === "ENOENT") return 0;
+          else throw error;
+        }
+        let removed = 0;
+        for (const entry of blobEntries) {
+          if (entry.isDirectory() || entry.name.endsWith(".tmp")) continue;
+          if (
+            referenced.has(entry.name) ||
+            this.pruning.has(entry.name) ||
+            this.activeBlobs.has(entry.name)
+          )
+            continue;
+          const target = join(blobsDir, entry.name);
+          await withFileMutation(target, async () => {
+            if (this.pruning?.has(entry.name) || this.activeBlobs.has(entry.name)) return;
+            try {
+              await unlink(target);
+              removed++;
+            } catch (error) {
+              if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+            }
+          });
+        }
+        return removed;
+      } finally {
+        this.pruning = undefined;
+      }
     });
   }
   async imageCandidate(roomId: string, source: URL) {

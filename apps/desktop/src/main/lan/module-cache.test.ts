@@ -13,7 +13,12 @@ import {
 import { writeTestFile } from "@jointarp/module/testing/files";
 
 import { loadLocalSessionModuleResources } from "../sessions/local-room-resources";
-import { ModuleCache, ModulePublisher, type ModuleManifest } from "./module-cache";
+import {
+  ModuleCache,
+  ModulePublisher,
+  type ModuleManifest,
+  type ModuleSyncProgress,
+} from "./module-cache";
 
 async function fixture() {
   const root = await mkdtemp(join(tmpdir(), "tarp-module-cache-"));
@@ -190,12 +195,23 @@ test("缓存损坏会重下，下载被篡改或中断不发布半份清单，�
     const pointer = await readFile(join(f.cacheRoot, "rooms", `${f.room.id}.json`), "utf8");
     await writeFile(join(f.module, "a-new.txt"), "第一个新增文件");
     await writeFile(join(f.module, "b-new.txt"), "第二个新增文件");
+    const firstDone = Promise.withResolvers<void>();
     let downloads = 0;
     await assert.rejects(
-      f.cache.sync(f.room.id, async (path, headers) => {
-        if (path.includes("/blob/") && ++downloads === 2) return new Response("伪造内容");
-        return f.request(path, headers);
-      }),
+      f.cache.sync(
+        f.room.id,
+        async (path, headers) => {
+          if (path.includes("/blob/") && ++downloads === 2) {
+            await firstDone.promise;
+            return new Response("伪造内容");
+          }
+          return f.request(path, headers);
+        },
+        undefined,
+        (progress) => {
+          if (progress.completed === progress.total - 1) firstDone.resolve();
+        },
+      ),
       /校验失败/,
     );
     assert.equal(await readFile(join(f.cacheRoot, "rooms", `${f.room.id}.json`), "utf8"), pointer);
@@ -295,6 +311,212 @@ test("房间信息刷新不打断进行中的下载，模组版本变化仍拒�
     assert.equal(await f.cache.imageCandidate(f.room.id, source), undefined);
     await rm(join(f.cacheRoot, "rooms", `${f.room.id}.json`));
     assert.equal(await f.cache.imageCandidate(f.room.id, source), undefined);
+  } finally {
+    await f.close();
+  }
+});
+
+test("并发下载有界、相同哈希去重且进度回调准确", async () => {
+  const f = await fixture();
+  try {
+    for (let i = 1; i <= 5; i++)
+      await writeFile(join(f.module, `parallel-${i}.txt`), `并发文件内容-${i}`);
+    await writeFile(join(f.module, "dup-1.txt"), "完全相同的重复文件内容");
+    await writeFile(join(f.module, "dup-2.txt"), "完全相同的重复文件内容");
+
+    let inFlight = 0;
+    let maxInFlight = 0;
+    const blobRequests: string[] = [];
+    const progressEvents: ModuleSyncProgress[] = [];
+
+    await f.cache.sync(
+      f.room.id,
+      async (path, headers) => {
+        if (path.includes("/blob/")) {
+          blobRequests.push(path);
+          inFlight++;
+          maxInFlight = Math.max(maxInFlight, inFlight);
+          try {
+            await Bun.sleep(15);
+            return await f.request(path, headers);
+          } finally {
+            inFlight--;
+          }
+        }
+        return f.request(path, headers);
+      },
+      undefined,
+      (progress) => {
+        progressEvents.push(progress);
+      },
+    );
+
+    const manifest = await f.manifest();
+    const dup1 = manifest.files.find((file) => file.path === "dup-1.txt")!;
+    const dup2 = manifest.files.find((file) => file.path === "dup-2.txt")!;
+    assert.equal(dup1.hash, dup2.hash);
+
+    const unique = new Map<string, number>();
+    for (const item of [...manifest.files, manifest.resources]) unique.set(item.hash, item.size);
+    const expectedTotal = unique.size;
+    const expectedBytes = [...unique.values()].reduce((sum, size) => sum + size, 0);
+
+    assert(maxInFlight > 1, `期望发生并发下载，实际最大并发 ${maxInFlight}`);
+    assert(maxInFlight <= 3, `期望并发不超过 3，实际最大并发 ${maxInFlight}`);
+    assert.equal(new Set(blobRequests).size, blobRequests.length, "相同哈希的 blob 只应下载一次");
+    assert.equal(
+      blobRequests.filter((path) => path.includes(dup1.hash)).length,
+      1,
+      "重复内容文件只下载校验一次",
+    );
+    assert.equal(progressEvents.length, expectedTotal);
+    for (let i = 0; i < progressEvents.length; i++) {
+      const event = progressEvents[i]!;
+      assert.equal(event.completed, i + 1);
+      assert.equal(event.total, expectedTotal);
+      assert.equal(event.totalBytes, expectedBytes);
+      if (i > 0) assert(event.bytes >= progressEvents[i - 1]!.bytes);
+    }
+    assert.deepEqual(progressEvents.at(-1), {
+      completed: expectedTotal,
+      total: expectedTotal,
+      bytes: expectedBytes,
+      totalBytes: expectedBytes,
+    });
+  } finally {
+    await f.close();
+  }
+});
+
+test("同步中途遇到 409 版本漂移自动重试一次成功，持续 409 不死循环", async () => {
+  const f = await fixture();
+  try {
+    let mutated = false;
+    await f.cache.sync(f.room.id, async (path, headers) => {
+      if (!mutated && path.includes("/blob/")) {
+        mutated = true;
+        await writeFile(join(f.module, "drifted.txt"), "同步中途房主新增的资料");
+        // 触发房主刷新快照，使旧版本 blob 请求返回 409。
+        await f.request("/module/manifest");
+      }
+      return f.request(path, headers);
+    });
+
+    assert(mutated);
+    assert(
+      f.requests.some((req) => req.path.includes("/blob/") && req.status === 409),
+      "应实际触发过 409 版本冲突",
+    );
+    const updated = await f.manifest();
+    const drifted = updated.files.find((file) => file.path === "drifted.txt");
+    assert(drifted, "重试后应同步到新版本清单中的文件");
+    assert.equal(
+      await readFile(join(f.cacheRoot, "blobs", drifted.hash), "utf8"),
+      "同步中途房主新增的资料",
+    );
+
+    // 持续返回 409 时最多重试一次，防止死循环。
+    await rm(join(f.cacheRoot, "blobs", drifted.hash));
+    let manifestCalls = 0;
+    await assert.rejects(
+      f.cache.sync(f.room.id, async (path, headers) => {
+        if (path === "/module/manifest") manifestCalls++;
+        if (path.includes("/blob/")) return new Response(null, { status: 409 });
+        return f.request(path, headers);
+      }),
+      /版本已更新/,
+    );
+    assert.equal(manifestCalls, 2, "初始一次 + 最多重试一次");
+  } finally {
+    await f.close();
+  }
+});
+
+test("forgetRoom 与 pruneUnused 清理孤儿 blob、保留共享 blob 且与并发同步安全", async () => {
+  const f = await fixture();
+  try {
+    await writeFile(join(f.module, "only-room1.txt"), "仅房间一独有的内容");
+    await f.cache.sync(f.room.id, f.request);
+    const manifest1 = await f.manifest();
+    const onlyRoom1 = manifest1.files.find((file) => file.path === "only-room1.txt")!;
+    const sharedCover = manifest1.files.find((file) => file.path === "cover.webp")!;
+
+    const second = await createSession(f.sessions, f.source, "第二个房间");
+    const secondModule = join(f.sessions, second.id, "module");
+    await writeFile(join(secondModule, "only-room2.txt"), "仅房间二独有的内容");
+    const secondPublisher = new ModulePublisher(
+      secondModule,
+      () => loadLocalSessionModuleResources(f.sessions, second.id),
+      async () => (await readRoomState(f.sessions, second.id)).state.room,
+    );
+    const requestSecond = (path: string, headers?: Record<string, string>) =>
+      secondPublisher.handle(new Request(`http://local${path}`, { headers }));
+    await f.cache.sync(second.id, requestSecond);
+    const manifest2 = JSON.parse(
+      await readFile(join(f.cacheRoot, "rooms", `${second.id}.json`), "utf8"),
+    ) as ModuleManifest;
+    const onlyRoom2 = manifest2.files.find((file) => file.path === "only-room2.txt")!;
+
+    // 写入孤儿 blob 与进行中的 .tmp 临时文件
+    const orphanHash = "a".repeat(64);
+    const tempName = `${"b".repeat(64)}.in-progress.tmp`;
+    await writeFile(join(f.cacheRoot, "blobs", orphanHash), "孤儿数据");
+    await writeFile(join(f.cacheRoot, "blobs", tempName), "临时数据");
+
+    assert.equal(await f.cache.pruneUnused(), 1);
+    const afterOrphanPrune = new Set(await readdir(join(f.cacheRoot, "blobs")));
+    assert(!afterOrphanPrune.has(orphanHash), "应清理无引用孤儿 blob");
+    assert(afterOrphanPrune.has(tempName), "应跳过 .tmp 临时文件");
+
+    // 遗忘房间一：删除房间一独有 blob，但保留房间二仍在引用的共享 blob
+    await f.cache.forgetRoom(f.room.id);
+    assert(!(await readdir(join(f.cacheRoot, "rooms"))).includes(`${f.room.id}.json`));
+    const afterForget1 = new Set(await readdir(join(f.cacheRoot, "blobs")));
+    assert(!afterForget1.has(onlyRoom1.hash), "房间一独有 blob 应被清理");
+    assert(afterForget1.has(sharedCover.hash), "共享 blob 不得被误删");
+    assert(afterForget1.has(onlyRoom2.hash), "房间二独有 blob 不得被误删");
+    assert(afterForget1.has(manifest2.resources.hash), "房间二资料 blob 不得被误删");
+    assert.equal(
+      await f.cache.imageCandidate(f.room.id, new URL("http://local/?path=&image=cover.webp")),
+      undefined,
+    );
+
+    // 并发安全：在同步写入新 blob 尚未发布清单时调用 pruneUnused，不能误删新 blob
+    await writeFile(join(f.module, "concurrent-a.txt"), "并发同步新文件 A");
+    await writeFile(join(f.module, "concurrent-b.txt"), "并发同步新文件 B");
+    const firstNewDone = Promise.withResolvers<void>();
+    const releaseSecond = Promise.withResolvers<void>();
+    let newDownloads = 0;
+    const syncing = f.cache.sync(
+      f.room.id,
+      async (path, headers) => {
+        if (path.includes("/blob/") && ++newDownloads === 2) {
+          await firstNewDone.promise;
+          await releaseSecond.promise;
+        }
+        return f.request(path, headers);
+      },
+      undefined,
+      (progress) => {
+        if (progress.completed === progress.total - 1) firstNewDone.resolve();
+      },
+    );
+    await firstNewDone.promise;
+    const removedDuringSync = await f.cache.pruneUnused();
+    assert.equal(removedDuringSync, 0, "活跃同步中的新 blob 不应被 pruneUnused 误删");
+    releaseSecond.resolve();
+    await syncing;
+
+    const syncedAgain = await f.manifest();
+    const afterConcurrentSync = new Set(await readdir(join(f.cacheRoot, "blobs")));
+    for (const file of syncedAgain.files)
+      assert(afterConcurrentSync.has(file.hash), `同步后的文件 ${file.path} 必须存在`);
+    assert(afterConcurrentSync.has(syncedAgain.resources.hash));
+
+    // 遗忘所有房间后，仅剩 .tmp 文件
+    await f.cache.forgetRoom(f.room.id);
+    await f.cache.forgetRoom(second.id);
+    assert.deepEqual(await readdir(join(f.cacheRoot, "blobs")), [tempName]);
   } finally {
     await f.close();
   }

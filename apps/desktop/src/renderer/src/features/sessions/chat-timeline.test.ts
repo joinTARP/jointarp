@@ -496,3 +496,36 @@ test("队友流式实时分段展开、提前展示行动蓝旗，并保持终�
   assert.doesNotMatch(withdrawn, /aria-label="行动"/);
   assert.ok(withdrawn.includes("推开石门"));
 });
+
+test("掷骰倒计时进度条在超长超时或已超时时正确钳制到 [0, 1]", () => {
+  const makeDice = (offsetMs: number): Extract<ChatMessage, { kind: "dice" }> => ({
+    ...player("dice-progress", 1),
+    kind: "dice",
+    status: "running",
+    dice: {
+      expression: "1d20",
+      reason: "潜行",
+      deadline: Date.now() + offsetMs,
+      targetPlayerId: "player",
+    },
+  });
+  const longHtml = renderToStaticMarkup(
+    createElement(DiceCard, {
+      message: makeDice(90_000),
+      player: { id: "player", nickname: "玩家" },
+      client: {} as GameClient,
+    }),
+  );
+  assert.ok(longHtml.includes("秒后自动掷骰"));
+  assert.ok(!longHtml.includes("scaleX(3"));
+  assert.ok(!longHtml.includes("scaleX(2"));
+
+  const expiredHtml = renderToStaticMarkup(
+    createElement(DiceCard, {
+      message: makeDice(-5_000),
+      player: { id: "player", nickname: "玩家" },
+      client: {} as GameClient,
+    }),
+  );
+  assert.ok(expiredHtml.includes("正在结算…"));
+});

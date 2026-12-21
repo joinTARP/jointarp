@@ -1,7 +1,7 @@
 import { test } from "bun:test";
 import { strict as assert } from "node:assert";
 import { randomUUID } from "node:crypto";
-import { mkdir, mkdtemp, rm, symlink } from "node:fs/promises";
+import { mkdir, mkdtemp, readdir, rm, symlink } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { MessageChannel } from "node:worker_threads";
@@ -22,6 +22,7 @@ import { createMediaServer } from "../media-protocol";
 import { loadLocalSessionModuleResources } from "../sessions/local-room-resources";
 import { roomNotesRouter } from "../sessions/room-notes-router";
 import { lanForwarder } from "./forwarder";
+import { lanRouter } from "./router";
 import { LanService, lanAddress } from "./service";
 
 const procedure = os.$context<DesktopRpcContext>();
@@ -442,4 +443,307 @@ test("内网地址拒绝公网、域名、凭据、路径及非规范 IPv4", () 
     "user@192.168.1.2:80",
   ])
     assert.throws(() => lanAddress(address));
+});
+
+async function createMinimalLanFixture() {
+  const root = await mkdtemp(join(tmpdir(), "tarp-lan-unit-"));
+  const hostDir = join(root, "host");
+  const guestDir = join(root, "guest");
+  const sessionsRoot = join(hostDir, "sessions");
+  const modulePath = join(root, "module");
+  await mkdir(join(guestDir, "sessions"), { recursive: true });
+  await writeFile(
+    join(modulePath, "module.json"),
+    JSON.stringify({ name: "单测模组", description: "测试" }),
+  );
+  await writeFile(join(modulePath, ".types", "规则.fields.json"), "{}");
+  await writeFile(join(modulePath, "规则", "介绍.md"), "规则正文");
+  await writeFile(join(modulePath, "cover.png"), "png-bytes");
+  const room = await createSession(sessionsRoot, modulePath, "单测房间");
+  const chat = new ChatService(sessionsRoot, { run: async () => {} }, async () => {
+    throw new Error("测试禁止访问模型网络");
+  });
+  const hostPlayer = { id: randomUUID(), nickname: "房主" };
+  const guestPlayer = { id: randomUUID(), nickname: "访客" };
+  const hostContext = { sessionsRoot, player: hostPlayer, chat, isHost: true } as DesktopRpcContext;
+  const host = new LanService(hostDir, async () => hostContext, router);
+  const guestContext = {
+    ...hostContext,
+    sessionsRoot: join(guestDir, "sessions"),
+    player: guestPlayer,
+  } as DesktopRpcContext;
+  const guest = new LanService(guestDir, async () => guestContext, router);
+  return {
+    root,
+    hostDir,
+    guestDir,
+    room,
+    chat,
+    hostPlayer,
+    guestPlayer,
+    hostContext,
+    guestContext,
+    host,
+    guest,
+    async cleanup() {
+      guest.close();
+      host.close();
+      await chat.close();
+      await rm(root, { recursive: true, force: true });
+    },
+  };
+}
+
+async function waitFor(predicate: () => boolean, timeoutMs = 2000) {
+  const deadline = Date.now() + timeoutMs;
+  while (!predicate()) {
+    if (Date.now() > deadline) throw new Error("等待条件超时");
+    await Bun.sleep(10);
+  }
+}
+
+test("LAN 房主关房与踢人触发断线原因识别，lanForwarder 返回结构化 ROOM_DISCONNECTED 错误", async () => {
+  const fixture = await createMinimalLanFixture();
+  const ports = new MessageChannel();
+  try {
+    await fixture.host.host(fixture.room.id);
+    const getAddress = () =>
+      `127.0.0.1:${(fixture.host as unknown as { hosted: { server: { port: number } } }).hosted.server.port}`;
+
+    assert.equal((await fixture.guest.join(getAddress())).status, "pending");
+    const pending = fixture.host.status(fixture.room.id).pending[0]!;
+    await fixture.host.decide(fixture.room.id, pending.id, true);
+    assert.equal((await fixture.guest.join(getAddress())).status, "approved");
+
+    new PortHandler(router, { clientInterceptors: [lanForwarder] }).upgrade(ports.port1, {
+      context: { ...fixture.guestContext, lan: fixture.guest },
+    });
+    const client: RouterClient<typeof router> = createORPCClient(
+      new PortLink({ port: ports.port2 }),
+    );
+    assert.equal((await client.game.steering.get({ roomId: fixture.room.id })).isHost, false);
+
+    // 1. 房主关闭联机 -> host_closed
+    fixture.host.stop(fixture.room.id);
+    await waitFor(() => fixture.guest.status(fixture.room.id).connection === "disconnected");
+    assert.equal(fixture.guest.status(fixture.room.id).disconnectReason, "host_closed");
+    await assert.rejects(
+      client.game.steering.get({ roomId: fixture.room.id }),
+      (error: unknown) => {
+        assert(error && typeof error === "object" && "code" in error);
+        assert.equal(error.code, "PRECONDITION_FAILED");
+        assert.equal((error as { message?: string }).message, "房主已关闭联机");
+        assert.deepEqual((error as { data?: unknown }).data, {
+          reason: "ROOM_DISCONNECTED",
+          disconnectReason: "host_closed",
+        });
+        return true;
+      },
+    );
+
+    // 2. 重新开放并加入，随后房主移出成员 -> kicked
+    await fixture.host.host(fixture.room.id);
+    assert.equal((await fixture.guest.join(getAddress())).status, "approved");
+    assert.equal((await client.game.steering.get({ roomId: fixture.room.id })).isHost, false);
+    await fixture.host.removeMember(fixture.room.id, fixture.guestPlayer.id);
+    await waitFor(() => fixture.guest.status(fixture.room.id).connection === "disconnected");
+    assert.equal(fixture.guest.status(fixture.room.id).disconnectReason, "kicked");
+    await assert.rejects(
+      client.game.steering.get({ roomId: fixture.room.id }),
+      (error: unknown) => {
+        assert(error && typeof error === "object" && "code" in error);
+        assert.equal(error.code, "PRECONDITION_FAILED");
+        assert.equal((error as { message?: string }).message, "你已被房主移出房间");
+        assert.deepEqual((error as { data?: unknown }).data, {
+          reason: "ROOM_DISCONNECTED",
+          disconnectReason: "kicked",
+        });
+        return true;
+      },
+    );
+  } finally {
+    ports.port1.close();
+    ports.port2.close();
+    await fixture.cleanup();
+  }
+});
+
+test("LAN 成员断开连接超时后回收槽位且白名单仍可免审重连，forgetRecent 清理孤儿模组缓存", async () => {
+  const fixture = await createMinimalLanFixture();
+  try {
+    await fixture.host.host(fixture.room.id);
+    const address = `127.0.0.1:${(fixture.host as unknown as { hosted: { server: { port: number } } }).hosted.server.port}`;
+    assert.equal((await fixture.guest.join(address)).status, "pending");
+    await fixture.host.decide(
+      fixture.room.id,
+      fixture.host.status(fixture.room.id).pending[0]!.id,
+      true,
+    );
+    assert.equal((await fixture.guest.join(address)).status, "approved");
+
+    // 同步一次模组，写入磁盘缓存（rooms/<roomId>.json 与 blobs）
+    await fixture.guest.moduleResources(fixture.room.id);
+    const cacheRoomsDir = join(fixture.guestDir, "cache", "room-modules", "rooms");
+    const cacheBlobsDir = join(fixture.guestDir, "cache", "room-modules", "blobs");
+    assert((await readdir(cacheRoomsDir)).includes(`${fixture.room.id}.json`));
+    assert((await readdir(cacheBlobsDir)).length > 0);
+
+    // 验证 WS 建立后断开，设置 idleExpires 并可在过期后由 prune() 回收槽位
+    const hosted = (
+      fixture.host as unknown as {
+        hosted: {
+          members: Map<string, { idleExpires?: number }>;
+          sockets: Set<unknown>;
+        };
+      }
+    ).hosted;
+    await waitFor(() => hosted.sockets.size === 1);
+    fixture.guest.remote(fixture.room.id)!.socket?.close();
+    await waitFor(() => hosted.sockets.size === 0);
+    const [member] = hosted.members.values();
+    assert(member && typeof member.idleExpires === "number");
+    member.idleExpires = Date.now() - 1;
+    fixture.host.status(fixture.room.id);
+    assert.equal(hosted.members.size, 0);
+
+    // 白名单持久化仍在，再次加入自动免审通过
+    assert.equal((await fixture.guest.join(address)).status, "approved");
+
+    // 仍在连接时 forgetRecent 不删除缓存；断开后 forgetRecent 清理孤儿缓存
+    await fixture.guest.forgetRecent(fixture.room.id);
+    assert((await readdir(cacheRoomsDir)).includes(`${fixture.room.id}.json`));
+    fixture.guest.stop(fixture.room.id);
+    await fixture.guest.forgetRecent(fixture.room.id);
+    assert.deepEqual(await readdir(cacheRoomsDir), []);
+    assert.deepEqual(await readdir(cacheBlobsDir), []);
+  } finally {
+    await fixture.cleanup();
+  }
+});
+
+test("P2P 图片未读取就中断和模组清单失败都不会占住后续下载名额", async () => {
+  const fixture = await createMinimalLanFixture();
+  const { guest, room } = fixture;
+  const streams: ReadableStreamDefaultController<Uint8Array>[] = [];
+  let cancelled = 0;
+  guest.attachRemote(room.id, {
+    transport: "p2p",
+    base: "p2p:012345",
+    token: "test",
+    link: {
+      call: async () => {
+        throw Error("测试不应调用游戏接口");
+      },
+    },
+    controller: new AbortController(),
+    closed: false,
+    request: async (path) =>
+      new Response(
+        new ReadableStream<Uint8Array>({
+          start(controller) {
+            streams.push(controller);
+          },
+          cancel() {
+            cancelled++;
+          },
+        }),
+        { status: path === "/module/manifest" ? 503 : 200 },
+      ),
+  });
+  try {
+    for (let i = 0; i < 3; i++) {
+      const image = await guest.media(
+        `tarp://document/room:${room.id}?path=&image=test.png`,
+        "GET",
+      );
+      assert.equal(image?.status, 200);
+    }
+    for (const stream of streams) stream.error(Error("传输中断"));
+    await assert.rejects(guest.moduleResources(room.id), /读取模组清单失败/);
+    assert.equal(cancelled, 1);
+  } finally {
+    await fixture.cleanup();
+  }
+});
+
+test("watchStatus 实时推送房间状态并在取消时干净退出，lanRouter 保留结构化诊断错误", async () => {
+  const fixture = await createMinimalLanFixture();
+  const ports = new MessageChannel();
+  const controller = new AbortController();
+  const testRouter = {
+    lan: lanRouter,
+  };
+  try {
+    new PortHandler(testRouter).upgrade(ports.port1, {
+      context: { ...fixture.hostContext, lan: fixture.host },
+    });
+    const client: RouterClient<typeof testRouter> = createORPCClient(
+      new PortLink({ port: ports.port2 }),
+    );
+    const stream = await client.lan.watchStatus(
+      { roomId: fixture.room.id },
+      { signal: controller.signal },
+    );
+
+    // 首次连接立刻收到初始快照
+    const initial = await stream.next();
+    assert.equal(initial.done, false);
+    assert.equal(initial.value.hosting, false);
+    assert.deepEqual(initial.value.pending, []);
+
+    // 开房触发推送
+    await fixture.host.host(fixture.room.id);
+    const afterHost = await stream.next();
+    assert.equal(afterHost.done, false);
+    assert.equal(afterHost.value.hosting, true);
+
+    // 新加入申请触发推送
+    const address = `127.0.0.1:${(fixture.host as unknown as { hosted: { server: { port: number } } }).hosted.server.port}`;
+    assert.equal((await fixture.guest.join(address)).status, "pending");
+    const afterJoin = await stream.next();
+    assert.equal(afterJoin.done, false);
+    assert.equal(afterJoin.value.pending.length, 1);
+
+    // 审批后触发推送
+    await fixture.host.decide(fixture.room.id, afterJoin.value.pending[0]!.id, true);
+    const afterDecide = await stream.next();
+    assert.equal(afterDecide.done, false);
+    assert.equal(afterDecide.value.pending.length, 0);
+
+    // 取消订阅后干净释放监听器
+    const listeners = (fixture.host as unknown as { listeners: Map<string, Set<() => void>> })
+      .listeners;
+    assert.equal(listeners.get(fixture.room.id)?.size, 1);
+    controller.abort();
+    await stream.return?.().catch(() => undefined);
+    await waitFor(() => !listeners.has(fixture.room.id));
+
+    // 验证 lanRouter 中间件对诊断错误附加 data: { code, detail } 且保持原 message
+    const originalHost = fixture.host.online.host.bind(fixture.host.online);
+    try {
+      fixture.host.online.host = async () => {
+        throw new Error("联机握手超时；P2P=failed，通道=0/2。当前仅支持直连");
+      };
+      await assert.rejects(client.lan.onlineHost({ roomId: fixture.room.id }), (error: unknown) => {
+        assert(error && typeof error === "object" && "code" in error);
+        assert.equal(error.code, "PRECONDITION_FAILED");
+        assert.equal(
+          (error as { message?: string }).message,
+          "联机握手超时；P2P=failed，通道=0/2。当前仅支持直连",
+        );
+        assert.deepEqual((error as { data?: unknown }).data, {
+          code: "HANDSHAKE_TIMEOUT",
+          detail: "联机握手超时；P2P=failed，通道=0/2。当前仅支持直连",
+        });
+        return true;
+      });
+    } finally {
+      fixture.host.online.host = originalHost;
+    }
+  } finally {
+    controller.abort();
+    ports.port1.close();
+    ports.port2.close();
+    await fixture.cleanup();
+  }
 });
