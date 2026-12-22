@@ -412,7 +412,21 @@ test("失败骰子不显示点数、倒计时或可操作按钮，完成结果�
     dice: { ...dice.dice, rolls: [18], total: 18 },
   });
   assert.ok(completed.includes("掷骰结果"));
-  assert.ok(completed.includes("18 = 18"));
+  assert.ok(completed.includes("1d20 = 18"));
+  const percentile = render({
+    ...dice,
+    status: "complete",
+    error: undefined,
+    dice: { ...dice.dice, expression: "1d100", rolls: [72], total: 72 },
+  });
+  assert.ok(percentile.includes("70 + 2 = 72"));
+  const percentile100 = render({
+    ...dice,
+    status: "complete",
+    error: undefined,
+    dice: { ...dice.dice, expression: "1d100", rolls: [100], total: 100 },
+  });
+  assert.ok(percentile100.includes("00 + 0 = 100"));
 });
 
 test("队友流式实时分段展开、提前展示行动蓝旗，并保持终态权威字段", () => {
