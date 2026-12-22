@@ -2,12 +2,12 @@ import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { useEffect } from "react";
 
 import { desktopOrpc, desktopRpc } from "../../desktop-rpc";
-import { useRoomReplica } from "./use-room-state";
+import { useRoomReplicaSelector } from "./use-room-state";
 
 /** 开局、角色归属和队友设置变化后刷新同一份队伍缓存。 */
 export function useRoomCompanions(roomId: string, enabled = true) {
   const client = useQueryClient();
-  const version = useRoomReplica(roomId)?.sections.companionVersion;
+  const version = useRoomReplicaSelector(roomId, (replica) => replica?.sections.companionVersion);
   const options = desktopOrpc.sessions.companion.get.queryOptions({ input: { roomId } });
   const query = useQuery({
     ...options,

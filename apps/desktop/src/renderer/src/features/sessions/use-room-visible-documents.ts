@@ -8,18 +8,35 @@ import { desktopRpc } from "../../desktop-rpc";
 import { localRoomModuleLoader } from "./local-room-module";
 import { npcPortraitDocuments } from "./npc-portrait-documents";
 import { roomConnection } from "./room-connection";
-import { useRoomReplica } from "./use-room-state";
+import { useRoomReplicaSelector } from "./use-room-state";
 
 /** 仅加载调用方正在使用的资料，查询与详情面板共享，版本更新立即撤下受控可见性文档。 */
 export function useRoomDocumentViews(roomId: string, documents: readonly ModuleDocument[]) {
-  const replica = useRoomReplica(roomId);
+  const slice = useRoomReplicaSelector(
+    roomId,
+    (replica) =>
+      replica
+        ? {
+            entities: replica.entities,
+            viewerId: replica.sections.viewerId,
+            documentRevision: replica.documentRevision,
+          }
+        : undefined,
+    (a, b) =>
+      a === b ||
+      (a !== undefined &&
+        b !== undefined &&
+        a.entities === b.entities &&
+        a.viewerId === b.viewerId &&
+        a.documentRevision === b.documentRevision),
+  );
   const entities = useMemo(() => {
-    if (!replica || !documents.length) return [];
+    if (!slice || !documents.length) return [];
     const paths = new Set(documents.map((document) => documentIdentity(document.path)));
-    return Object.values(replica.entities).filter((entity) =>
+    return Object.values(slice.entities).filter((entity) =>
       paths.has(documentIdentity(entity.document.path)),
     );
-  }, [replica, documents]);
+  }, [slice, documents]);
   const connection = roomConnection(desktopRpc.game, roomId, localRoomModuleLoader);
   const resources = useSyncExternalStore(
     connection.subscribe,
@@ -41,10 +58,10 @@ export function useRoomDocumentViews(roomId: string, documents: readonly ModuleD
       return {
         queryKey: [
           "room-document",
-          replica!.sections.viewerId,
+          slice!.viewerId,
           roomId,
           entity.document.path,
-          replica!.documentRevision,
+          slice!.documentRevision,
         ],
         queryFn: ({ signal }: { signal: AbortSignal }) => connection.loadDocument(entity, signal),
         placeholderData: guarded ? undefined : keepPreviousData,
@@ -76,5 +93,6 @@ export function useRoomNpcDocuments(
     () => npcPortraitDocuments(messages, documents, playerNames),
     [messages, documents, playerNames],
   );
-  return useRoomVisibleDocuments(roomId, selected).filter((document) => document.visible !== false);
+  const visible = useRoomVisibleDocuments(roomId, selected);
+  return useMemo(() => visible.filter((document) => document.visible !== false), [visible]);
 }

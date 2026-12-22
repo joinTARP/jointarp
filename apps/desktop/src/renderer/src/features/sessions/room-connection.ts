@@ -317,6 +317,10 @@ export class RoomConnection {
           resources: undefined,
           error: undefined,
         });
+        if (!this.listeners.size && !this.eventListeners.size) {
+          const rooms = clients.get(this.client);
+          if (rooms?.get(this.roomId) === this) rooms.delete(this.roomId);
+        }
       });
     };
   }

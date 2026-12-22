@@ -34,6 +34,62 @@ const typography: Components = {
   li: "li",
 };
 
+/**
+ * 查找流式长文本中可安全封口的前缀边界（最后一个不在代码围栏、引用或列表延续处的空行）。
+ * 已封口段落始终使用静态插件渲染，避免流式每帧重复逐字包裹以及流结束瞬间整篇重解析。
+ */
+function splitStableMarkdownPrefix(markdown: string): { stable: string; tail: string } {
+  if (!markdown.includes("\n\n")) return { stable: "", tail: markdown };
+  const lines = markdown.split("\n");
+  let fenceChar: string | null = null;
+  let fenceLen = 0;
+  let offset = 0;
+  let lastSafeSplit = -1;
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i]!;
+    const trimmed = line.trimStart();
+    const fenceMatch = /^(`{3,}|~{3,})/.exec(trimmed);
+    if (fenceMatch) {
+      const marker = fenceMatch[1]!;
+      if (fenceChar === null) {
+        fenceChar = marker[0]!;
+        fenceLen = marker.length;
+      } else if (
+        marker[0] === fenceChar &&
+        marker.length >= fenceLen &&
+        trimmed.slice(marker.length).trim() === ""
+      ) {
+        fenceChar = null;
+        fenceLen = 0;
+      }
+    }
+    const lineEnd = offset + line.length;
+    if (
+      fenceChar === null &&
+      line.trim() === "" &&
+      i > 0 &&
+      i + 1 < lines.length &&
+      lines[i + 1]!.trim() !== ""
+    ) {
+      const nextTrimmed = lines[i + 1]!.trimStart();
+      // 避免把连续列表项、引用块或缩进续行从中间切断。
+      const continuesContainer =
+        nextTrimmed.startsWith(">") ||
+        /^([-*+]|\d+[.)])\s/.test(nextTrimmed) ||
+        /^ {2,}|\t/.test(lines[i + 1]!);
+      if (!continuesContainer) lastSafeSplit = lineEnd + 1;
+    }
+    offset = lineEnd + 1;
+  }
+  if (lastSafeSplit <= 0 || lastSafeSplit >= markdown.length) {
+    return { stable: "", tail: markdown };
+  }
+  return {
+    stable: markdown.slice(0, lastSafeSplit).trimEnd(),
+    tail: markdown.slice(lastSafeSplit),
+  };
+}
+
 /** 历史和实时消息复用分块结构，结束时平滑收完尾字与光点，避免切换渲染器或重播。 */
 export function ChatMarkdown({
   children,
@@ -52,6 +108,7 @@ export function ChatMarkdown({
   );
   const reducedMotion = Boolean(useReducedMotion());
   const [tailActive, setTailActive] = useState(streaming);
+  const [everSplit, setEverSplit] = useState(false);
   if (streaming && !tailActive) setTailActive(true);
 
   useEffect(() => {
@@ -66,6 +123,48 @@ export function ChatMarkdown({
   }, [streaming, tailActive, reducedMotion]);
 
   const animateTokens = isClient && !reducedMotion && (streaming || tailActive);
+  const split = useMemo(
+    () =>
+      animateTokens || everSplit
+        ? splitStableMarkdownPrefix(children)
+        : { stable: "", tail: children },
+    [animateTokens, everSplit, children],
+  );
+  if (animateTokens && split.stable && !everSplit) setEverSplit(true);
+
+  if (split.stable) {
+    return (
+      <div className="space-y-3">
+        <Streamdown
+          mode="streaming"
+          skipHtml
+          components={renderers}
+          remarkPlugins={plugins}
+          rehypePlugins={staticRehypePlugins}
+          parseIncompleteMarkdown={false}
+          isAnimating={false}
+          controls={false}
+          className="space-y-3"
+        >
+          {split.stable}
+        </Streamdown>
+        <Streamdown
+          mode="streaming"
+          skipHtml
+          components={renderers}
+          remarkPlugins={plugins}
+          rehypePlugins={animateTokens ? streamingRehypePlugins : staticRehypePlugins}
+          parseIncompleteMarkdown={streaming}
+          isAnimating={streaming}
+          controls={false}
+          className={animateTokens ? `space-y-3 ${styles.streamingMarkdown}` : "space-y-3"}
+        >
+          {split.tail}
+        </Streamdown>
+      </div>
+    );
+  }
+
   return (
     <Streamdown
       mode="streaming"

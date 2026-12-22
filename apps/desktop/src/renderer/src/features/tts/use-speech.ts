@@ -23,6 +23,16 @@ export function useSpeechSnapshot() {
     speechPlayer.getSnapshot,
   );
 }
+export function useSpeechActive(id: string): boolean {
+  return useSyncExternalStore(
+    speechPlayer.subscribe,
+    () => {
+      const state = speechPlayer.getSnapshot();
+      return state.key === id && (state.status === "loading" || state.status === "playing");
+    },
+    () => false,
+  );
+}
 export function useSpeech(owner: string) {
   const roomOptions = desktopOrpc.tts.roomSettings.queryOptions({ input: { roomId: owner } });
   const lan = useQuery(desktopOrpc.lan.status.queryOptions({ input: { roomId: owner } }));

@@ -1038,13 +1038,13 @@ function drawDieBody(
           ctx.shadowBlur = 4;
           ctx.shadowOffsetY = 1.5;
         }
-        const metrics = ctx.measureText(label);
-        const textX = (metrics.actualBoundingBoxLeft - metrics.actualBoundingBoxRight) / 2;
-        const textY = (metrics.actualBoundingBoxAscent - metrics.actualBoundingBoxDescent) / 2;
+        const metrics = measureDieLabel(ctx, label);
+        const textX = metrics.textX;
+        const textY = metrics.textY;
         ctx.fillText(label, textX, textY, 132);
         // 10 面及以上骰子给 6 / 9 加底杠，随面切线一起透视旋转，避免混淆
         if (sides >= 10 && (label === "6" || label === "9")) {
-          const underlineY = textY + metrics.actualBoundingBoxDescent + 6;
+          const underlineY = textY + metrics.descent + 6;
           ctx.fillRect(-17, underlineY, 34, 7);
         }
         ctx.restore();
@@ -1053,6 +1053,22 @@ function drawDieBody(
     ctx.restore();
   }
   ctx.restore();
+}
+
+const dieLabelMetricsCache = new Map<string, { textX: number; textY: number; descent: number }>();
+
+function measureDieLabel(ctx: CanvasRenderingContext2D, label: string) {
+  let cached = dieLabelMetricsCache.get(label);
+  if (!cached) {
+    const metrics = ctx.measureText(label);
+    cached = {
+      textX: (metrics.actualBoundingBoxLeft - metrics.actualBoundingBoxRight) / 2,
+      textY: (metrics.actualBoundingBoxAscent - metrics.actualBoundingBoxDescent) / 2,
+      descent: metrics.actualBoundingBoxDescent,
+    };
+    dieLabelMetricsCache.set(label, cached);
+  }
+  return cached;
 }
 
 function silhouette(points: [number, number][]): [number, number][] {

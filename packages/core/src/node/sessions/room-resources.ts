@@ -5,6 +5,8 @@ import type { SessionDatabase } from "../storage/session-database";
 import { forgetFrozenModule } from "./frozen-module";
 import { forgetGameDocumentViews } from "./game-document-views";
 import { retainRoomChanges } from "./room-changes";
+import { forgetRoomSettingsCache } from "./room-settings";
+import { forgetAdventureCache } from "./room-storage";
 import { forgetStateVersions } from "./state-version";
 
 const connections = new Map<string, number>();
@@ -16,6 +18,8 @@ function releaseCachedDocuments(directory: string) {
   forgetFrozenModule(join(directory, "module"));
   forgetGameDocumentViews(join(directory, "game"));
   forgetRoomProjection(directory);
+  forgetAdventureCache(directory);
+  forgetRoomSettingsCache(directory);
 }
 
 /** 显式关闭或删除时释放全部资源；仍被其他连接使用的房间不能重置版本。 */

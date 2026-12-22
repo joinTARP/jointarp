@@ -1,18 +1,26 @@
 import type Konva from "konva";
 import { useReducedMotion } from "motion/react";
-import { useLayoutEffect, useMemo, useRef } from "react";
+import { useEffect, useLayoutEffect, useMemo, useRef } from "react";
 import { Image as KonvaImage } from "react-konva";
 
-import { clipPreviousFog, createFogLayers, fogCanvas, paintFogFrame } from "./map-fog";
+import {
+  clipPreviousFog,
+  createFogLayers,
+  fogCanvas,
+  paintFogFrame,
+  releaseFogCanvas,
+} from "./map-fog";
 import type { RoomMap } from "./map-model";
 
 /** 小图、大图共用地形记忆；仅对主机已确认的新视野做淡入。 */
 export function MapTerrain({
   map: { resource, view },
   image,
+  maxResolution,
 }: {
   map: RoomMap;
   image?: HTMLImageElement;
+  maxResolution?: number;
 }) {
   const node = useRef<Konva.Image>(null);
   const previous = useRef<
@@ -20,9 +28,24 @@ export function MapTerrain({
   >(undefined);
   const reducedMotion = useReducedMotion();
   const layers = useMemo(
-    () => createFogLayers(resource, view, image),
-    [resource, view.explored, view.visible, image],
+    () => createFogLayers(resource, view, image, maxResolution),
+    [resource, view.explored, view.visible, image, maxResolution],
   );
+
+  // 离屏迷雾图层变更或卸载时及时清空像素缓冲，避免 2048px 离屏 Canvas 长期滞留显存。
+  useEffect(() => {
+    return () => {
+      releaseFogCanvas(layers.memory);
+      releaseFogCanvas(layers.visible);
+    };
+  }, [layers]);
+
+  useEffect(() => {
+    return () => {
+      releaseFogCanvas(previous.current?.canvas);
+      previous.current = undefined;
+    };
+  }, []);
 
   useLayoutEffect(() => {
     const canvas = fogCanvas(layers.memory.width, layers.memory.height);
@@ -35,6 +58,7 @@ export function MapTerrain({
       old.canvas.width === canvas.width &&
       old.canvas.height === canvas.height;
     const clipped = animate ? clipPreviousFog(old.canvas, layers.visible) : undefined;
+    if (old && old.canvas !== canvas) releaseFogCanvas(old.canvas);
     previous.current = { canvas, image, id: resource.id };
     node.current?.image(canvas);
     const draw = (progress: number) => {
@@ -42,16 +66,23 @@ export function MapTerrain({
       node.current?.getLayer()?.batchDraw();
     };
     draw(animate ? 0 : 1);
-    if (!animate) return;
+    if (!animate) {
+      releaseFogCanvas(clipped);
+      return;
+    }
     const start = performance.now();
     let frame: number;
     const tick = (now: number) => {
       const progress = Math.min(1, (now - start) / 180);
       draw(1 - (1 - progress) ** 3);
       if (progress < 1) frame = requestAnimationFrame(tick);
+      else releaseFogCanvas(clipped);
     };
     frame = requestAnimationFrame(tick);
-    return () => cancelAnimationFrame(frame);
+    return () => {
+      cancelAnimationFrame(frame);
+      releaseFogCanvas(clipped);
+    };
   }, [layers, image, resource.id, reducedMotion]);
 
   return (

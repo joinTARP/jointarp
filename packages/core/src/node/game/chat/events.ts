@@ -2,11 +2,21 @@ import { randomUUID } from "node:crypto";
 
 import { ORPCError } from "@orpc/server";
 
-import type { ChatEvent } from "../../../shared/game";
+import type { ChatEvent, PublicAgentEvent } from "../../../shared/game";
 import type { SessionDatabase } from "../../storage/session-database";
 
 type WithoutCursor<T> = T extends unknown ? Omit<T, "cursor"> : never;
 export type ChatChange = WithoutCursor<ChatEvent>;
+
+export function agentEventsAffectRoomState(events: readonly PublicAgentEvent[]): boolean {
+  return events.some(
+    (event) =>
+      event.type === "usage" ||
+      event.type === "toolcall_start" ||
+      event.type === "toolcall_end" ||
+      event.type === "message_start",
+  );
+}
 
 /** 当前数据库连接的短期通知；完整消息仍由 SQLite 保存。 */
 export class ChatEvents {
@@ -28,7 +38,7 @@ export class ChatEvents {
       const id =
         event.type === "message"
           ? event.message.id
-          : event.type === "agent"
+          : event.type === "agent" && agentEventsAffectRoomState(event.events)
             ? event.messageId
             : undefined;
       if (id) for (const listener of this.listeners) listener(id);

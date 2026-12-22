@@ -1,4 +1,5 @@
 type QuickJSCore = typeof import("quickjs-emscripten-core");
+export type QuickJSHandle = import("quickjs-emscripten-core").QuickJSHandle;
 
 let quickJSPromise:
   | Promise<{

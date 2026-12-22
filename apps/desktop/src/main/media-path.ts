@@ -14,6 +14,11 @@ export function allowDocumentMediaRoots(scope: string, paths: readonly string[])
   documentRoots.set(scope, roots);
 }
 
+/** 释放已关闭或删除房间的媒体目录映射，避免长运行进程无界保留旧范围。 */
+export function revokeDocumentMediaRoots(scope: string): void {
+  documentRoots.delete(scope);
+}
+
 /** 返回真实的普通图片文件路径；roots 必须是已确认的真实目录。 */
 async function resolveLocalImageFile(
   file: string,

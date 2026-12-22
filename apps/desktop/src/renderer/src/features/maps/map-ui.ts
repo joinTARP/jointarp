@@ -1,6 +1,6 @@
 import type { MovementIntentInput } from "@jointarp/core/shared/map";
 import type { MapPoint } from "@jointarp/module/map";
-import { useSyncExternalStore } from "react";
+import { useRef, useSyncExternalStore } from "react";
 
 export type MovementPlan = MovementIntentInput;
 
@@ -115,4 +115,19 @@ export const mapUi = {
 
 export function useMapUi(roomId: string): RoomMapUi {
   return useSyncExternalStore(subscribe, () => mapUi.get(roomId));
+}
+
+export function useMapUiSelector<T>(
+  roomId: string,
+  selector: (state: RoomMapUi) => T,
+  isEqual: (a: T, b: T) => boolean = Object.is,
+): T {
+  const cache = useRef<{ has: boolean; value: T }>({ has: false, value: undefined as T });
+  const getSelection = () => {
+    const next = selector(mapUi.get(roomId));
+    if (cache.current.has && isEqual(cache.current.value, next)) return cache.current.value;
+    cache.current = { has: true, value: next };
+    return next;
+  };
+  return useSyncExternalStore(subscribe, getSelection, getSelection);
 }

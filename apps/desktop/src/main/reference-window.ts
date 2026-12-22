@@ -40,13 +40,26 @@ export function openModuleReference(roomId: string): void {
     height: 560,
   });
   windows.set(roomId, window);
+  let saveTimer: ReturnType<typeof setTimeout> | undefined;
   const remember = () => {
+    if (saveTimer) {
+      clearTimeout(saveTimer);
+      saveTimer = undefined;
+    }
     if (isWindowOpen(window) && state) void state.save(window.getFrame()).catch(() => undefined);
   };
-  window.on("move", remember);
-  window.on("resize", remember);
+  const scheduleRemember = () => {
+    if (saveTimer) clearTimeout(saveTimer);
+    saveTimer = setTimeout(remember, 250);
+  };
+  window.on("move", scheduleRemember);
+  window.on("resize", scheduleRemember);
   window.on("will-close", remember);
   window.on("close", () => {
+    if (saveTimer) {
+      clearTimeout(saveTimer);
+      saveTimer = undefined;
+    }
     if (windows.get(roomId) === window) windows.delete(roomId);
   });
 }

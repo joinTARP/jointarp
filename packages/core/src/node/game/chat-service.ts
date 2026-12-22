@@ -15,7 +15,7 @@ import type { TtsVoiceOverride } from "../../shared/voice";
 import { readAdventureState, updateAdventureState } from "../sessions/adventure-state";
 import { readCharacters } from "../sessions/character-db";
 import { syncModule } from "../sessions/module-sync";
-import { notifyRoomChanged } from "../sessions/room-changes";
+import { notifyRoomChanged, wakeRoomSubscribers } from "../sessions/room-changes";
 import { forgetRoomResources } from "../sessions/room-resources";
 import { readAdventure } from "../sessions/room-storage";
 import { gameDirectoryForDatabase, roomDirectoryForDatabase } from "../sessions/session-paths";
@@ -50,12 +50,15 @@ export class ChatService {
   private closing = false;
   private readonly closingRooms = new Map<string, Promise<void>>();
   private readonly maintainingRooms = new Set<string>();
+  private readonly idleCloseTimers = new Map<string, ReturnType<typeof setTimeout>>();
+  private readonly idleCloseDelayMs: number;
   private closeTask?: Promise<void>;
   private readonly store = new ChatStore();
   private readonly activity = new ChatActivity();
   private readonly compactions = new WeakMap<RoomState, AbortController>();
   private readonly diagnostics: ChatRunDiagnostics;
   private readonly recovering = new WeakMap<RoomState, Promise<void>>();
+  private readonly recoveryClean = new WeakSet<RoomState>();
   private readonly queue: ChatTurnQueue;
   private readonly inputs: ChatInputBatches;
   readonly steering: ChatSteering;
@@ -72,8 +75,9 @@ export class ChatService {
     private readonly root: string,
     private readonly runtime: Runtime,
     private readonly credentials: ChatCredentials,
-    options?: { narrationGap?: (text: string) => number },
+    options?: { narrationGap?: (text: string) => number; idleCloseDelayMs?: number },
   ) {
+    this.idleCloseDelayMs = options?.idleCloseDelayMs ?? 30_000;
     this.diagnostics = new ChatRunDiagnostics(runtime.history);
     const context: ChatContext = {
       root,
@@ -129,10 +133,52 @@ export class ChatService {
       diagnostics: this.diagnostics,
       launch: this.launch,
       mentions: this.mentions,
+      onRoomActive: (roomId) => this.cancelIdleClose(roomId),
+      onRoomIdle: (roomId) => this.scheduleIdleClose(roomId),
     });
   }
 
+  private cancelIdleClose(roomId: string) {
+    const timer = this.idleCloseTimers.get(roomId);
+    if (!timer) return;
+    clearTimeout(timer);
+    this.idleCloseTimers.delete(roomId);
+  }
+
+  private scheduleIdleClose(roomId: string) {
+    if (this.closing || this.idleCloseDelayMs <= 0) return;
+    this.cancelIdleClose(roomId);
+    const timer = setTimeout(() => {
+      this.idleCloseTimers.delete(roomId);
+      void this.closeRoomIfIdle(roomId);
+    }, this.idleCloseDelayMs);
+    timer.unref?.();
+    this.idleCloseTimers.set(roomId, timer);
+  }
+
+  private async closeRoomIfIdle(roomId: string) {
+    if (this.closing || this.maintainingRooms.has(roomId) || this.closingRooms.has(roomId)) return;
+    if (this.sync.hasSubscribers(roomId)) return;
+    const pending = this.rooms.get(roomId);
+    if (!pending) return;
+    const state = await pending.catch(() => undefined);
+    if (!state || state.closed) return;
+    if (
+      this.sync.hasSubscribers(roomId) ||
+      this.activity.running(state) ||
+      this.activity.isConfiguring(state) ||
+      this.activity.isHandoff(state) ||
+      this.mentions.hasPending(state) ||
+      this.store.firstQueuedMessage(state) ||
+      this.store.runningMessages(state, "dice").length > 0
+    ) {
+      return;
+    }
+    await this.closeRoom(roomId).catch(() => undefined);
+  }
+
   private state(id: string, readOnly = false): Promise<RoomState> {
+    this.cancelIdleClose(id);
     if (this.maintainingRooms.has(id))
       throw new ORPCError("UNAVAILABLE", { message: "正在同步模组，请稍后重试" });
     if (this.closing) throw new ORPCError("UNAVAILABLE", { message: "应用正在退出" });
@@ -163,7 +209,12 @@ export class ChatService {
     try {
       const state: RoomState = { db, events: new EventEmitter(), closed: false };
       state.events.setMaxListeners(0);
-      state.events.on("change", () => notifyRoomChanged(roomDirectoryForDatabase(db)));
+      const directory = roomDirectoryForDatabase(db);
+      state.events.on("change", () => {
+        this.recoveryClean.delete(state);
+        notifyRoomChanged(directory);
+      });
+      state.events.on("chat", () => wakeRoomSubscribers(directory));
       await this.recoverIdle(state);
       this.narration.kickNarration(state, id);
       return state;
@@ -174,6 +225,7 @@ export class ChatService {
   }
 
   private recoverIdle(state: RoomState): Promise<void> {
+    if (this.recoveryClean.has(state)) return Promise.resolve();
     const pending = this.recovering.get(state);
     if (pending) return pending;
     const recovery = this.recoverMessages(state).finally(() => this.recovering.delete(state));
@@ -182,6 +234,7 @@ export class ChatService {
   }
 
   private async recoverMessages(state: RoomState) {
+    let sawRunning = false;
     for (const message of this.store.queuedMessages(state))
       if (!this.mentions.owns(state, message.id))
         this.store.transaction(state, () =>
@@ -192,36 +245,46 @@ export class ChatService {
           }),
         );
     this.dice.failPending(state);
-    if (this.activity.running(state)) return;
-    await this.steering.recover(state);
-    await this.inputs.recover(state);
-    for (const message of this.store.runningMessages(state, "assistant")) {
-      if (message.kind === "assistant" && message.status === "running") {
-        const pi = await this.diagnostics.recover(state, message);
-        if (state.closed || this.activity.running(state)) return;
-        this.store.transaction(state, () =>
-          this.store.save(state, {
-            ...message,
-            ...(pi ? { pi } : {}),
-            status: "interrupted",
-            ...(message.kind === "assistant" && !message.companionId
-              ? {
-                  retryable:
-                    message.retryable ??
-                    (message.inputBatch?.state !== "prepared" &&
-                      message.agentMessages.length > 0 &&
-                      !message.agentMessages.some((item) =>
-                        item.content.some((part) => part.type === "toolCall"),
-                      )),
-                }
-              : {}),
-            error:
-              message.inputBatch?.state === "prepared"
-                ? "行动尚未送达主持，请房主重试或放弃该批次；期间可以仅聊天。"
-                : "上次生成已中断，请发送新消息从当前状态继续。",
-          }),
-        );
+    if (this.activity.running(state)) {
+      sawRunning = true;
+    } else {
+      await this.steering.recover(state);
+      await this.inputs.recover(state);
+      for (const message of this.store.runningMessages(state, "assistant")) {
+        if (message.kind === "assistant" && message.status === "running") {
+          const pi = await this.diagnostics.recover(state, message);
+          if (state.closed || this.activity.running(state)) {
+            sawRunning = true;
+            break;
+          }
+          this.store.transaction(state, () =>
+            this.store.save(state, {
+              ...message,
+              ...(pi ? { pi } : {}),
+              status: "interrupted",
+              ...(message.kind === "assistant" && !message.companionId
+                ? {
+                    retryable:
+                      message.retryable ??
+                      (message.inputBatch?.state !== "prepared" &&
+                        message.agentMessages.length > 0 &&
+                        !message.agentMessages.some((item) =>
+                          item.content.some((part) => part.type === "toolCall"),
+                        )),
+                  }
+                : {}),
+              error:
+                message.inputBatch?.state === "prepared"
+                  ? "行动尚未送达主持，请房主重试或放弃该批次；期间可以仅聊天。"
+                  : "上次生成已中断，请发送新消息从当前状态继续。",
+            }),
+          );
+        }
       }
+    }
+    // 仅在空闲且未发生新变更时标记干净，运行结束或写事务发出 change 会自动清除标记。
+    if (!sawRunning && !state.closed && !this.activity.running(state)) {
+      this.recoveryClean.add(state);
     }
   }
 
@@ -394,6 +457,7 @@ export class ChatService {
   }
 
   closeRoom(roomId: string): Promise<void> {
+    this.cancelIdleClose(roomId);
     const closing = this.closingRooms.get(roomId);
     if (closing) return closing;
     const pending = this.rooms.get(roomId);

@@ -1,12 +1,13 @@
 import { speechText } from "@shared/speech-text";
 import type { TtsSpeaker } from "@shared/tts";
 import { LoaderCircle, Square, Volume2, VolumeX } from "lucide-react";
+import { memo, useMemo } from "react";
 
 import { Button } from "../../components/ui/button";
 import { errorMessage } from "../sessions/game-client";
-import { speechPlayer, useSpeechSnapshot } from "./use-speech";
+import { speechPlayer, useSpeechActive, useSpeechSnapshot } from "./use-speech";
 
-export function ReadAloudButton({
+export const ReadAloudButton = memo(function ReadAloudButton({
   owner,
   id,
   text,
@@ -19,10 +20,9 @@ export function ReadAloudButton({
   speaker?: TtsSpeaker;
   enabled?: boolean;
 }) {
-  const state = useSpeechSnapshot();
-  const spoken = speechText(text);
+  const active = useSpeechActive(id);
+  const spoken = useMemo(() => (enabled ? speechText(text) : ""), [enabled, text]);
   if (!spoken || !enabled) return null;
-  const active = state.key === id && (state.status === "loading" || state.status === "playing");
   return (
     <Button
       type="button"
@@ -41,7 +41,7 @@ export function ReadAloudButton({
       {active ? <Square className="size-3 fill-current" /> : <Volume2 className="size-3.5" />}
     </Button>
   );
-}
+});
 
 export function SpeechControls({
   owner,

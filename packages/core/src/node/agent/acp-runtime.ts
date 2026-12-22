@@ -939,6 +939,8 @@ export interface AcpRuntimeOptions {
   readonly agent: AcpAgentCommand;
 }
 
+const ACP_IDLE_CLOSE_MS = 10 * 60_000;
+
 export function createAcpRuntime(options: AcpRuntimeOptions): Runtime {
   const sessions = new Map<
     string,
@@ -952,6 +954,8 @@ export function createAcpRuntime(options: AcpRuntimeOptions): Runtime {
       configOptions?: any[];
       contextWindow?: number;
       reportedCostUsd: number;
+      activeRuns: number;
+      idleTimer?: ReturnType<typeof setTimeout>;
       bridgeState: {
         tools: ToolDefinition[];
         rollDice?: NonNullable<Parameters<Runtime["run"]>[0]["rollDice"]>;
@@ -960,14 +964,31 @@ export function createAcpRuntime(options: AcpRuntimeOptions): Runtime {
       };
     }
   >();
+  const closeSession = async (key: string) => {
+    const session = sessions.get(key);
+    if (!session) return;
+    if (session.idleTimer) clearTimeout(session.idleTimer);
+    sessions.delete(key);
+    await session.connection.close().catch(() => undefined);
+    await session.bridge.close().catch(() => undefined);
+  };
+  const scheduleSessionIdleClose = (key: string) => {
+    const session = sessions.get(key);
+    if (!session || session.activeRuns > 0) return;
+    if (session.idleTimer) clearTimeout(session.idleTimer);
+    session.idleTimer = setTimeout(() => {
+      const current = sessions.get(key);
+      if (!current || current !== session || current.activeRuns > 0) return;
+      void closeSession(key);
+    }, ACP_IDLE_CLOSE_MS);
+    session.idleTimer.unref?.();
+  };
   return {
     async closeRoom(roomDirectory) {
       const prefix = `${roomDirectory}:`;
-      for (const [key, session] of sessions) {
+      for (const key of [...sessions.keys()]) {
         if (!key.startsWith(prefix)) continue;
-        await session.connection.close();
-        await session.bridge.close();
-        sessions.delete(key);
+        await closeSession(key);
       }
     },
     async run(args) {
@@ -998,7 +1019,6 @@ export function createAcpRuntime(options: AcpRuntimeOptions): Runtime {
         await readOpeningBackground(room),
         Boolean(args.hostChat),
       );
-      await resources.reload();
       const system = args.companion
         ? companionInstructions(
             args.companion.personality,
@@ -1042,6 +1062,10 @@ export function createAcpRuntime(options: AcpRuntimeOptions): Runtime {
       const subscriptions = new ContextSubscriptions(room, args.signal, args.companion?.id);
       if (subscriptions.enabled() && !args.hostChat) tools.push(subscriptions.tool());
       const existing = sessions.get(sessionKey);
+      if (existing?.idleTimer) {
+        clearTimeout(existing.idleTimer);
+        existing.idleTimer = undefined;
+      }
       const bridgeState = existing?.bridgeState ?? {
         tools: tools as ToolDefinition[],
         rollDice: undefined,
@@ -1058,302 +1082,323 @@ export function createAcpRuntime(options: AcpRuntimeOptions): Runtime {
         saved?.cwd === cwd &&
         saved.provider === args.config.provider &&
         saved.model === args.config.model;
-      if (!bridge || !matchingSaved) {
-        if (bridge) await bridge.close();
-        bridge = new AcpMcpBridge({
-          tools: () => bridgeState.tools,
-          onCall: async (invocation: any) => {
-            bridgeState.onToolExecuted?.();
-            bridgeState.stream?.toolCall(invocation);
-            const tool = bridgeState.tools.find((item) => item.name === invocation.name);
-            if (!tool) {
-              const missing = { content: [{ type: "text", text: "工具不存在" }], isError: true };
-              bridgeState.stream?.toolResult(invocation.id, missing);
-              return missing;
-            }
-            try {
-              const result = await (tool as any).execute(invocation.id, invocation.arguments);
-              bridgeState.stream?.toolResult(invocation.id, result ?? {});
-              return result;
-            } catch (error) {
-              const failed = {
-                content: [
-                  { type: "text", text: error instanceof Error ? error.message : String(error) },
-                ],
-                isError: true,
-              };
-              bridgeState.stream?.toolResult(invocation.id, failed);
-              return failed;
-            }
-          },
-        });
-        mcpServer = await bridge.start();
-      }
-      let connection = existing?.connection;
-      let sessionId = existing?.sessionId;
-      let createdSession = false;
-      if (!connection || connection.closed || !matchingSaved) {
-        await existing?.connection.close().catch(() => undefined);
-        connection = await createSerializedConnection({ ...options.agent, cwd });
-        const initialize = await connection.initialize(args.signal);
-        sessionId = undefined;
-        let sessionInfo: any;
-        if (matchingSaved && saved) {
-          try {
-            if (initialize.agentCapabilities?.sessionCapabilities?.resume) {
-              sessionInfo = await connection.resumeSession(
-                saved.sessionId,
-                cwd,
-                args.signal,
-                mcpServer ? [mcpServer] : [],
-              );
-              sessionId = saved.sessionId;
-            } else if (initialize.agentCapabilities?.loadSession === true) {
-              sessionInfo = await connection.loadSession(
-                saved.sessionId,
-                cwd,
-                args.signal,
-                mcpServer ? [mcpServer] : [],
-              );
-              sessionId = saved.sessionId;
-            }
-          } catch {
-            sessionId = undefined;
-          }
-        }
-        if (!sessionId) {
-          const created = await connection.newSession(
-            cwd,
-            args.signal,
-            mcpServer ? [mcpServer] : [],
-          );
-          sessionInfo = created;
-          const createdSessionId = String(created.sessionId);
-          sessionId = createdSessionId;
-          createdSession = true;
-          saved = {
-            sessionId: createdSessionId,
-            cwd,
-            provider: args.config.provider,
-            model: args.config.model,
-            prompts: previousPrompts,
-          };
-        }
-        if (!sessionId) throw new Error("ACP session 未创建");
-        await selectAcpModel(
-          connection,
-          sessionId,
-          sessionInfo,
-          args.config.model,
-          args.config.thinkingLevel,
-          args.config.fast,
-          args.signal,
-        );
-        const contextWindow = resolveAcpModelContextWindow(
-          initialize,
-          sessionInfo,
-          args.config.model,
-        );
-        sessions.set(sessionKey, {
-          connection,
-          sessionId,
-          cwd,
-          savedPath,
-          bridge,
-          mcpServer,
-          configOptions: sessionInfo?.configOptions,
-          contextWindow,
-          reportedCostUsd: 0,
-          bridgeState,
-        });
-      } else {
-        // 复用会话时同步思考强度与快速模式，无需重建 session。
-        await selectAcpModel(
-          connection,
-          sessionId!,
-          { configOptions: existing?.configOptions },
-          args.config.model,
-          args.config.thinkingLevel,
-          args.config.fast,
-          args.signal,
-        );
-      }
-      const activeSession = sessions.get(sessionKey);
-      if (!sessionId || !activeSession) throw new Error("ACP session 未创建");
-      const activeSessionId = sessionId;
-      if (activeSession.contextWindow && activeSession.contextWindow > 0)
-        args.onContextWindow?.(activeSession.contextWindow);
-      let emitted = false;
-      let acceptUpdates = true;
-      const stream = eventStream(
-        args.onAgentEvent,
-        args.config.provider,
-        args.config.model,
-        (notification) => {
-          const activities = mapSessionUpdate(notification);
-          if (activities.length) emitted = true;
-          return activities;
-        },
-        args.onDetail,
-        (size) => {
-          activeSession.contextWindow = size;
-          args.onContextWindow?.(size);
-        },
-        {
-          text: true,
-          preambleMode: args.companion ? "companion" : "narrative",
-          onContextTokens: args.onContextTokens,
-          consumeSessionCost: (cumulativeUsd) => {
-            const delta = Math.max(0, cumulativeUsd - activeSession.reportedCostUsd);
-            if (cumulativeUsd > activeSession.reportedCostUsd)
-              activeSession.reportedCostUsd = cumulativeUsd;
-            return delta;
-          },
-        },
-      );
-      bridgeState.stream = stream;
-      bridgeState.onToolExecuted = () => {
-        emitted = true;
-      };
-      connection.setHandlers({
-        onUpdate: (notification: any) => {
-          if (acceptUpdates && notification.sessionId === activeSessionId)
-            stream.accept(notification);
-        },
-        onPermission: async (request: any) => {
-          args.onDetail?.({
-            id: `permission:${Date.now()}:${Math.random()}`,
-            kind: "tool",
-            text: `ACP 权限请求已拒绝：${request.toolCall?.title ?? request.title ?? "未命名操作"}`,
-            error: "TARP 当前没有权限确认界面，默认安全策略拒绝该请求。",
-            status: "failed",
-          });
-          return { outcome: { outcome: "cancelled" } };
-        },
-      });
-      const current = saved ?? {
-        sessionId: activeSessionId,
-        cwd,
-        provider: args.config.provider,
-        model: args.config.model,
-        prompts: [],
-      };
-      const receivedReceipts =
-        args.companion && !createdSession
-          ? new Map<string, string>(current.companionEventReceipts ?? [])
-          : new Map<string, string>();
-      const companionFiltered = args.companion
-        ? filterCompanionInput(args.text, receivedReceipts)
-        : undefined;
-      const inputText = companionFiltered?.text ?? args.text;
-      const subscriptionText = await subscriptions.prompt();
-      const folderIndexChanged =
-        !args.companion &&
-        !createdSession &&
-        Boolean(currentFolderIndexHash && current.folderIndexHash !== currentFolderIndexHash);
-      const extras = [
-        ...(folderIndexChanged ? [folderIndex] : []),
-        ...(subscriptionText ? [subscriptionText] : []),
-      ];
-      const prompt = createdSession
-        ? promptText(system, extras, inputText, current.prompts)
-        : `${extras.length ? `${extras.join("\n\n")}\n\n` : ""}## 当前输入\n${inputText}`;
+      let createdBridge: AcpMcpBridge | undefined;
+      let createdConnection: AcpClientConnection | undefined;
       try {
-        if (args.inputBatch && args.onInputReceived) {
-          args.onInputReceived({
-            batchId: args.inputBatch.id,
-            messageId: args.messageId,
-            reference: {
-              sessionId: `acp:${activeSessionId}`,
-              beforeEntryId: null,
-              afterEntryId: null,
+        if (!bridge || !matchingSaved) {
+          if (bridge) await bridge.close().catch(() => undefined);
+          bridge = new AcpMcpBridge({
+            tools: () => bridgeState.tools,
+            onCall: async (invocation: any) => {
+              bridgeState.onToolExecuted?.();
+              bridgeState.stream?.toolCall(invocation);
+              const tool = bridgeState.tools.find((item) => item.name === invocation.name);
+              if (!tool) {
+                const missing = { content: [{ type: "text", text: "工具不存在" }], isError: true };
+                bridgeState.stream?.toolResult(invocation.id, missing);
+                return missing;
+              }
+              try {
+                const result = await (tool as any).execute(invocation.id, invocation.arguments);
+                bridgeState.stream?.toolResult(invocation.id, result ?? {});
+                return result;
+              } catch (error) {
+                const failed = {
+                  content: [
+                    { type: "text", text: error instanceof Error ? error.message : String(error) },
+                  ],
+                  isError: true,
+                };
+                bridgeState.stream?.toolResult(invocation.id, failed);
+                return failed;
+              }
             },
-          } as any);
+          });
+          createdBridge = bridge;
+          mcpServer = await bridge.start();
         }
-        let response;
-        for (let attempt = 0; ; attempt++) {
-          try {
-            response = await connection.prompt(activeSessionId, prompt, args.signal);
-            break;
-          } catch (error) {
-            const retryDelay = ACP_RETRY_DELAYS_MS[attempt];
-            if (
-              retryDelay === undefined ||
-              !shouldRetryAcpPrompt(error, {
-                aborted: args.signal.aborted,
-                connectionClosed: connection.closed,
-                emitted,
-              })
-            )
-              throw error;
-            await waitForAcpRetry(retryDelay, args.signal);
+        let connection = existing?.connection;
+        let sessionId = existing?.sessionId;
+        let createdSession = false;
+        if (!connection || connection.closed || !matchingSaved) {
+          await existing?.connection.close().catch(() => undefined);
+          connection = await createSerializedConnection({ ...options.agent, cwd });
+          createdConnection = connection;
+          const initialize = await connection.initialize(args.signal);
+          sessionId = undefined;
+          let sessionInfo: any;
+          if (matchingSaved && saved) {
+            try {
+              if (initialize.agentCapabilities?.sessionCapabilities?.resume) {
+                sessionInfo = await connection.resumeSession(
+                  saved.sessionId,
+                  cwd,
+                  args.signal,
+                  mcpServer ? [mcpServer] : [],
+                );
+                sessionId = saved.sessionId;
+              } else if (initialize.agentCapabilities?.loadSession === true) {
+                sessionInfo = await connection.loadSession(
+                  saved.sessionId,
+                  cwd,
+                  args.signal,
+                  mcpServer ? [mcpServer] : [],
+                );
+                sessionId = saved.sessionId;
+              }
+            } catch {
+              sessionId = undefined;
+            }
           }
-        }
-        const initialMetrics = extractAcpPromptMetrics(response);
-        if (initialMetrics.contextTokens !== undefined)
-          args.onContextTokens?.(initialMetrics.contextTokens);
-        if (initialMetrics.usage) stream.recordUsage(initialMetrics.usage);
-        if (args.signal.aborted) {
-          stream.finish("aborted");
-          return;
-        }
-        if (args.companion) {
-          const checkDecision = () => {
-            const parsed = parseCompanionOutput(stream.collectedText());
-            const responded = companionActionWithdrawn || parsed.segments.length > 0;
-            const silent = !responded && parsed.silent;
-            return { responded, silent };
-          };
-          let decision = checkDecision();
-          if (!decision.responded && (args.requireResponse || !decision.silent)) {
-            stream.nextTurn();
-            response = await connection.prompt(
-              activeSessionId,
-              args.requireResponse
-                ? "你被明确点名了。请按分段协议输出 <message chat> 或 <message action> 回应刚才 trigger 中的消息，或在确需撤回自己待提交行动时调用 companion_withdraw_action；不要保持沉默。"
-                : "本轮尚未收到有效决定。需要发言或行动时按分段协议输出 <message chat> 或 <message action>；需要撤回自己待提交的行动时调用 companion_withdraw_action；没有新的贡献时输出 <message silent>，无需说明原因。",
+          if (!sessionId) {
+            const created = await connection.newSession(
+              cwd,
               args.signal,
+              mcpServer ? [mcpServer] : [],
             );
-            const retryMetrics = extractAcpPromptMetrics(response);
-            if (retryMetrics.contextTokens !== undefined)
-              args.onContextTokens?.(retryMetrics.contextTokens);
-            if (retryMetrics.usage) stream.recordUsage(retryMetrics.usage);
-            if (args.signal.aborted) {
-              stream.finish("aborted");
-              return;
-            }
-            decision = checkDecision();
-            if (args.requireResponse && !decision.responded) {
-              stream.finish("stop");
-              throw new NoCompanionResponseError();
+            sessionInfo = created;
+            const createdSessionId = String(created.sessionId);
+            sessionId = createdSessionId;
+            createdSession = true;
+            saved = {
+              sessionId: createdSessionId,
+              cwd,
+              provider: args.config.provider,
+              model: args.config.model,
+              prompts: previousPrompts,
+            };
+          }
+          if (!sessionId) throw new Error("ACP session 未创建");
+          await selectAcpModel(
+            connection,
+            sessionId,
+            sessionInfo,
+            args.config.model,
+            args.config.thinkingLevel,
+            args.config.fast,
+            args.signal,
+          );
+          const contextWindow = resolveAcpModelContextWindow(
+            initialize,
+            sessionInfo,
+            args.config.model,
+          );
+          sessions.set(sessionKey, {
+            connection,
+            sessionId,
+            cwd,
+            savedPath,
+            bridge,
+            mcpServer,
+            configOptions: sessionInfo?.configOptions,
+            contextWindow,
+            reportedCostUsd: 0,
+            activeRuns: 0,
+            bridgeState,
+          });
+          createdBridge = undefined;
+          createdConnection = undefined;
+        } else {
+          // 复用会话时同步思考强度与快速模式，无需重建 session。
+          await selectAcpModel(
+            connection,
+            sessionId!,
+            { configOptions: existing?.configOptions },
+            args.config.model,
+            args.config.thinkingLevel,
+            args.config.fast,
+            args.signal,
+          );
+        }
+        const activeSession = sessions.get(sessionKey);
+        if (!sessionId || !activeSession) throw new Error("ACP session 未创建");
+        activeSession.activeRuns++;
+        const activeSessionId = sessionId;
+        if (activeSession.contextWindow && activeSession.contextWindow > 0)
+          args.onContextWindow?.(activeSession.contextWindow);
+        let emitted = false;
+        let acceptUpdates = true;
+        const stream = eventStream(
+          args.onAgentEvent,
+          args.config.provider,
+          args.config.model,
+          (notification) => {
+            const activities = mapSessionUpdate(notification);
+            if (activities.length) emitted = true;
+            return activities;
+          },
+          args.onDetail,
+          (size) => {
+            activeSession.contextWindow = size;
+            args.onContextWindow?.(size);
+          },
+          {
+            text: true,
+            preambleMode: args.companion ? "companion" : "narrative",
+            onContextTokens: args.onContextTokens,
+            consumeSessionCost: (cumulativeUsd) => {
+              const delta = Math.max(0, cumulativeUsd - activeSession.reportedCostUsd);
+              if (cumulativeUsd > activeSession.reportedCostUsd)
+                activeSession.reportedCostUsd = cumulativeUsd;
+              return delta;
+            },
+          },
+        );
+        bridgeState.stream = stream;
+        bridgeState.onToolExecuted = () => {
+          emitted = true;
+        };
+        connection.setHandlers({
+          onUpdate: (notification: any) => {
+            if (acceptUpdates && notification.sessionId === activeSessionId)
+              stream.accept(notification);
+          },
+          onPermission: async (request: any) => {
+            args.onDetail?.({
+              id: `permission:${Date.now()}:${Math.random()}`,
+              kind: "tool",
+              text: `ACP 权限请求已拒绝：${request.toolCall?.title ?? request.title ?? "未命名操作"}`,
+              error: "TARP 当前没有权限确认界面，默认安全策略拒绝该请求。",
+              status: "failed",
+            });
+            return { outcome: { outcome: "cancelled" } };
+          },
+        });
+        const current = saved ?? {
+          sessionId: activeSessionId,
+          cwd,
+          provider: args.config.provider,
+          model: args.config.model,
+          prompts: [],
+        };
+        const receivedReceipts =
+          args.companion && !createdSession
+            ? new Map<string, string>(current.companionEventReceipts ?? [])
+            : new Map<string, string>();
+        const companionFiltered = args.companion
+          ? filterCompanionInput(args.text, receivedReceipts)
+          : undefined;
+        const inputText = companionFiltered?.text ?? args.text;
+        const subscriptionText = await subscriptions.prompt();
+        const folderIndexChanged =
+          !args.companion &&
+          !createdSession &&
+          Boolean(currentFolderIndexHash && current.folderIndexHash !== currentFolderIndexHash);
+        const extras = [
+          ...(folderIndexChanged ? [folderIndex] : []),
+          ...(subscriptionText ? [subscriptionText] : []),
+        ];
+        const prompt = createdSession
+          ? promptText(system, extras, inputText, current.prompts)
+          : `${extras.length ? `${extras.join("\n\n")}\n\n` : ""}## 当前输入\n${inputText}`;
+        try {
+          if (args.inputBatch && args.onInputReceived) {
+            args.onInputReceived({
+              batchId: args.inputBatch.id,
+              messageId: args.messageId,
+              reference: {
+                sessionId: `acp:${activeSessionId}`,
+                beforeEntryId: null,
+                afterEntryId: null,
+              },
+            } as any);
+          }
+          let response;
+          for (let attempt = 0; ; attempt++) {
+            try {
+              response = await connection.prompt(activeSessionId, prompt, args.signal);
+              break;
+            } catch (error) {
+              const retryDelay = ACP_RETRY_DELAYS_MS[attempt];
+              if (
+                retryDelay === undefined ||
+                !shouldRetryAcpPrompt(error, {
+                  aborted: args.signal.aborted,
+                  connectionClosed: connection.closed,
+                  emitted,
+                })
+              )
+                throw error;
+              await waitForAcpRetry(retryDelay, args.signal);
             }
           }
+          const initialMetrics = extractAcpPromptMetrics(response);
+          if (initialMetrics.contextTokens !== undefined)
+            args.onContextTokens?.(initialMetrics.contextTokens);
+          if (initialMetrics.usage) stream.recordUsage(initialMetrics.usage);
+          if (args.signal.aborted) {
+            stream.finish("aborted");
+            return;
+          }
+          if (args.companion) {
+            const checkDecision = () => {
+              const parsed = parseCompanionOutput(stream.collectedText());
+              const responded = companionActionWithdrawn || parsed.segments.length > 0;
+              const silent = !responded && parsed.silent;
+              return { responded, silent };
+            };
+            let decision = checkDecision();
+            if (!decision.responded && (args.requireResponse || !decision.silent)) {
+              stream.nextTurn();
+              response = await connection.prompt(
+                activeSessionId,
+                args.requireResponse
+                  ? "你被明确点名了。请按分段协议输出 <message chat> 或 <message action> 回应刚才 trigger 中的消息，或在确需撤回自己待提交行动时调用 companion_withdraw_action；不要保持沉默。"
+                  : "本轮尚未收到有效决定。需要发言或行动时按分段协议输出 <message chat> 或 <message action>；需要撤回自己待提交的行动时调用 companion_withdraw_action；没有新的贡献时输出 <message silent>，无需说明原因。",
+                args.signal,
+              );
+              const retryMetrics = extractAcpPromptMetrics(response);
+              if (retryMetrics.contextTokens !== undefined)
+                args.onContextTokens?.(retryMetrics.contextTokens);
+              if (retryMetrics.usage) stream.recordUsage(retryMetrics.usage);
+              if (args.signal.aborted) {
+                stream.finish("aborted");
+                return;
+              }
+              decision = checkDecision();
+              if (args.requireResponse && !decision.responded) {
+                stream.finish("stop");
+                throw new NoCompanionResponseError();
+              }
+            }
+          }
+          const result = stream.finish(response.stopReason === "max_tokens" ? "length" : "stop");
+          const assistant =
+            result.text ||
+            (result.toolCalls.length ? `工具调用：${JSON.stringify(result.toolCalls)}` : "");
+          current.prompts = [
+            ...current.prompts,
+            `用户：${args.text}`,
+            ...(assistant ? [`助手：${assistant}`] : []),
+          ].slice(-20);
+          if (companionFiltered) {
+            for (const [id, fingerprint] of companionFiltered.changes)
+              receivedReceipts.set(id, fingerprint);
+            current.companionEventReceipts = [...receivedReceipts.entries()];
+          } else if (currentFolderIndexHash) {
+            current.folderIndexHash = currentFolderIndexHash;
+          } else {
+            delete current.folderIndexHash;
+          }
+          await saveJson(savedPath, current);
+        } catch (error) {
+          acceptUpdates = false;
+          stream.finish(args.signal.aborted ? "aborted" : "error");
+          throw error;
+        } finally {
+          acceptUpdates = false;
+          bridgeState.stream = undefined;
+          bridgeState.rollDice = undefined;
+          bridgeState.onToolExecuted = undefined;
+          bridgeState.tools = [];
+          connection.setHandlers({});
+          activeSession.activeRuns = Math.max(0, activeSession.activeRuns - 1);
+          scheduleSessionIdleClose(sessionKey);
         }
-        const result = stream.finish(response.stopReason === "max_tokens" ? "length" : "stop");
-        const assistant =
-          result.text ||
-          (result.toolCalls.length ? `工具调用：${JSON.stringify(result.toolCalls)}` : "");
-        current.prompts = [
-          ...current.prompts,
-          `用户：${args.text}`,
-          ...(assistant ? [`助手：${assistant}`] : []),
-        ].slice(-20);
-        if (companionFiltered) {
-          for (const [id, fingerprint] of companionFiltered.changes)
-            receivedReceipts.set(id, fingerprint);
-          current.companionEventReceipts = [...receivedReceipts.entries()];
-        } else if (currentFolderIndexHash) {
-          current.folderIndexHash = currentFolderIndexHash;
-        } else {
-          delete current.folderIndexHash;
-        }
-        await saveJson(savedPath, current);
       } catch (error) {
-        acceptUpdates = false;
-        stream.finish(args.signal.aborted ? "aborted" : "error");
+        if (createdConnection) await createdConnection.close().catch(() => undefined);
+        if (createdBridge) await createdBridge.close().catch(() => undefined);
         throw error;
-      } finally {
-        acceptUpdates = false;
       }
     },
   };

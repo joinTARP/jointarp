@@ -19,6 +19,24 @@ export function useRoomReplica(roomId: string) {
   return useSyncExternalStore(connection.subscribe, () => connection.getSnapshot().replica);
 }
 
+/** 仅订阅房间副本中的局部切片，避免 chatActivity / metrics / map 变更触发无关组件重渲染。 */
+export function useRoomReplicaSelector<T>(
+  roomId: string,
+  selector: (replica: RoomReplica | undefined) => T,
+  isEqual: (a: T, b: T) => boolean = Object.is,
+): T {
+  const connection = roomConnection(desktopRpc.game, roomId, localRoomModuleLoader);
+  useEffect(() => connection.retain(), [connection]);
+  const cache = useRef<{ has: boolean; value: T }>({ has: false, value: undefined as T });
+  const getSelection = () => {
+    const next = selector(connection.getSnapshot().replica);
+    if (cache.current.has && isEqual(cache.current.value, next)) return cache.current.value;
+    cache.current = { has: true, value: next };
+    return next;
+  };
+  return useSyncExternalStore(connection.subscribe, getSelection, getSelection);
+}
+
 export function useRoomError(roomId: string) {
   const connection = roomConnection(desktopRpc.game, roomId, localRoomModuleLoader);
   return useSyncExternalStore(connection.subscribe, () => connection.getSnapshot().error);
@@ -30,10 +48,10 @@ const characterCache = new WeakMap<
   { document?: ModuleDocument; character: Character }
 >();
 const documentsCache = new WeakMap<RoomReplica["entities"], ModuleDocument[]>();
-export function roomDocuments(replica: RoomReplica): ModuleDocument[] {
-  const cached = documentsCache.get(replica.entities);
+export function roomEntitiesDocuments(entities: RoomReplica["entities"]): ModuleDocument[] {
+  const cached = documentsCache.get(entities);
   if (cached) return cached;
-  const documents = Object.values(replica.entities).map((entity) => {
+  const documents = Object.values(entities).map((entity) => {
     const previous = documentCache.get(entity);
     if (previous) return previous;
     const document: ModuleDocument = {
@@ -49,8 +67,11 @@ export function roomDocuments(replica: RoomReplica): ModuleDocument[] {
     documentCache.set(entity, document);
     return document;
   });
-  documentsCache.set(replica.entities, documents);
+  documentsCache.set(entities, documents);
   return documents;
+}
+export function roomDocuments(replica: RoomReplica): ModuleDocument[] {
+  return roomEntitiesDocuments(replica.entities);
 }
 
 export function useRoomSession(roomId: string, debug = false) {
@@ -60,25 +81,57 @@ export function useRoomSession(roomId: string, debug = false) {
     connection.subscribe,
     () => connection.getSnapshot().resources,
   );
+  const publicDocumentTypes = useMemo(
+    () => resources?.documentTypes.map(publicDocumentType),
+    [resources],
+  );
   const debugOptions = desktopOrpc.sessions.load.queryOptions({ input: { id: roomId } });
   const local = useQuery({ ...debugOptions, enabled: debug, staleTime: Infinity });
-  const replica = useRoomReplica(roomId);
+  const sessionSlice = useRoomReplicaSelector(
+    roomId,
+    (replica) =>
+      replica
+        ? {
+            room: replica.sections.room,
+            entities: replica.entities,
+            documentRevision: replica.documentRevision,
+          }
+        : undefined,
+    (a, b) =>
+      a === b ||
+      (a !== undefined &&
+        b !== undefined &&
+        a.room === b.room &&
+        a.entities === b.entities &&
+        a.documentRevision === b.documentRevision),
+  );
   const syncError = useRoomError(roomId);
-  const revision = replica?.documentRevision;
+  const revision = sessionSlice?.documentRevision;
   useEffect(() => {
     if (debug) void client.invalidateQueries({ queryKey: debugOptions.queryKey });
   }, [client, roomId, debug, revision]);
+  // 文档版本推进后立即回收该房间的过期版本文档缓存，避免旧版本对象在 React Query 中滞留 5 分钟。
+  useEffect(() => {
+    if (revision === undefined || revision <= 0) return;
+    client.removeQueries({
+      queryKey: ["room-document"],
+      predicate: (query) =>
+        query.queryKey[2] === roomId &&
+        typeof query.queryKey[4] === "number" &&
+        query.queryKey[4] < revision,
+    });
+  }, [client, roomId, revision]);
   const data = useMemo(() => {
     if (debug) return local.data;
-    return resources && replica
+    return resources && publicDocumentTypes && sessionSlice
       ? {
           ...resources,
-          documentTypes: resources.documentTypes.map(publicDocumentType),
-          room: replica.sections.room,
-          documents: roomDocuments(replica),
+          documentTypes: publicDocumentTypes,
+          room: sessionSlice.room,
+          documents: roomEntitiesDocuments(sessionSlice.entities),
         }
       : undefined;
-  }, [resources, replica, debug, local.data]);
+  }, [resources, publicDocumentTypes, sessionSlice, debug, local.data]);
   const error = (debug ? local.error : undefined) ?? syncError;
   return {
     data,
@@ -95,13 +148,36 @@ export function useRoomSession(roomId: string, debug = false) {
 export function useRoomLaunch(roomId: string) {
   const client = useQueryClient();
   const syncError = useRoomError(roomId);
-  const replica = useRoomReplica(roomId);
+  const launchSlice = useRoomReplicaSelector(
+    roomId,
+    (replica) =>
+      replica
+        ? {
+            launch: replica.sections.launch,
+            entities: replica.entities,
+            viewerId: replica.sections.viewerId,
+            documentRevision: replica.documentRevision,
+          }
+        : undefined,
+    (a, b) =>
+      a === b ||
+      (a !== undefined &&
+        b !== undefined &&
+        a.launch === b.launch &&
+        a.entities === b.entities &&
+        a.viewerId === b.viewerId &&
+        a.documentRevision === b.documentRevision),
+  );
   const connection = roomConnection(desktopRpc.game, roomId, localRoomModuleLoader);
   const resources = useSyncExternalStore(
     connection.subscribe,
     () => connection.getSnapshot().resources,
   );
-  const draft = replica?.sections.launch?.draftView;
+  const publicDocumentTypes = useMemo(
+    () => resources?.documentTypes.map(publicDocumentType),
+    [resources],
+  );
+  const draft = launchSlice?.launch?.draftView;
   const draftIdentity = draft ? roomDraftIdentity(roomId, draft) : undefined;
   const previousDraft = useRef<{ identity: string; document: ModuleDocument } | undefined>(
     undefined,
@@ -112,7 +188,7 @@ export function useRoomLaunch(roomId: string) {
       "room-draft",
       draftIdentity,
       resources?.baseline.version,
-      replica?.documentRevision,
+      launchSlice?.documentRevision,
       draft,
     ],
     queryFn: ({ signal }) => connection.loadDraft(draft!, signal),
@@ -125,31 +201,31 @@ export function useRoomLaunch(roomId: string) {
   if (draftDocument.data?.valid && draftIdentity)
     previousDraft.current = { identity: draftIdentity, document: draftDocument.data };
   const detailEntities = useMemo(() => {
-    if (!replica) return [];
+    if (!launchSlice) return [];
     const selected = new Map<string, RoomEntity>();
-    const entities = Object.values(replica.entities);
+    const entities = Object.values(launchSlice.entities);
     const characters = new Map(
       entities.flatMap((entity) =>
         entity.character ? [[entity.character.id, entity] as const] : [],
       ),
     );
-    for (const id of replica.sections.launch?.characterIds ?? []) {
+    for (const id of launchSlice.launch?.characterIds ?? []) {
       const entity = characters.get(id);
       if (entity) selected.set(entity.id, entity);
     }
-    for (const entity of workbenchReferenceEntities(replica.sections.launch, replica.entities))
+    for (const entity of workbenchReferenceEntities(launchSlice.launch, launchSlice.entities))
       selected.set(entity.id, entity);
     return [...selected.values()];
-  }, [replica]);
+  }, [launchSlice]);
   // 可见选角与工作台预览需要本地背景；同一实体与资料面板共用查询键。
   const details = useQueries({
     queries: detailEntities.map((entity) => ({
       queryKey: [
         "room-document",
-        replica!.sections.viewerId,
+        launchSlice!.viewerId,
         roomId,
         entity.document.path,
-        replica!.documentRevision,
+        launchSlice!.documentRevision,
       ],
       queryFn: ({ signal }: { signal: AbortSignal }) => connection.loadDocument(entity, signal),
       placeholderData: keepPreviousData,
@@ -170,8 +246,8 @@ export function useRoomLaunch(roomId: string) {
     previousDetails.current.clear();
   }
   const data = useMemo<LaunchState | null | undefined>(() => {
-    if (!replica || !resources) return undefined;
-    const launch = replica.sections.launch;
+    if (!launchSlice || !resources || !publicDocumentTypes) return undefined;
+    const launch = launchSlice.launch;
     if (!launch) return null;
     if (!resources.launchConfig) return null;
     const currentDetails = new Map<string, ModuleDocument>();
@@ -188,7 +264,7 @@ export function useRoomLaunch(roomId: string) {
       if (!visiblePaths.has(path)) previousDetails.current.delete(path);
     }
     const charactersById = new Map(
-      Object.values(replica.entities).flatMap((entity) =>
+      Object.values(launchSlice.entities).flatMap((entity) =>
         entity.character ? [[entity.character.id, entity] as const] : [],
       ),
     );
@@ -213,7 +289,7 @@ export function useRoomLaunch(roomId: string) {
       characterCache.set(entity, { document, character });
       return [character];
     });
-    const references = roomDocuments(replica).map(
+    const references = roomEntitiesDocuments(launchSlice.entities).map(
       (document) => currentDetails.get(document.id!) ?? document,
     );
     return {
@@ -228,7 +304,7 @@ export function useRoomLaunch(roomId: string) {
           }
         : {}),
       config: resources.launchConfig,
-      types: resources.documentTypes.map(publicDocumentType),
+      types: publicDocumentTypes,
       ...(launch.draftView
         ? {
             draftView: computedDraftView(launch.draftView, previousDraft.current?.document),
@@ -238,7 +314,14 @@ export function useRoomLaunch(roomId: string) {
       characters,
       references,
     };
-  }, [replica, resources, details.documents, detailEntities, draftDocument.data]);
+  }, [
+    launchSlice,
+    resources,
+    publicDocumentTypes,
+    details.documents,
+    detailEntities,
+    draftDocument.data,
+  ]);
   const previewError =
     details.error ??
     (draft ? draftDocument.error : undefined) ??
@@ -254,7 +337,7 @@ export function useRoomLaunch(roomId: string) {
     isFetching: details.isFetching || (!!draft && draftDocument.isFetching),
     refetch: async () => {
       const keys: readonly unknown[][] = [
-        ["room-document", replica?.sections.viewerId, roomId],
+        ["room-document", launchSlice?.viewerId, roomId],
         ...(draftIdentity ? [["room-draft", draftIdentity]] : []),
       ];
       if (previewError)

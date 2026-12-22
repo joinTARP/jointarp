@@ -22,10 +22,12 @@ export const DiceCard = memo(function DiceCard({
 }) {
   const dice = message.dice;
   const reduced = useReducedMotion();
-  const [now, setNow] = useState(Date.now);
+  const [remaining, setRemaining] = useState(() =>
+    Math.max(0, Math.ceil((dice.deadline - Date.now()) / 1000)),
+  );
   const [countdownBase, setCountdownBase] = useState(() => ({
     deadline: dice.deadline,
-    totalSeconds: Math.max(30, Math.ceil((dice.deadline - now) / 1000)),
+    totalSeconds: Math.max(30, remaining),
   }));
   const [busy, setBusy] = useState(false);
   const [rolled, setRolled] = useState(false);
@@ -36,7 +38,6 @@ export const DiceCard = memo(function DiceCard({
   const pending = message.status === "running";
   const failed = message.status === "failed";
   const canRoll = pending && player?.id === dice.targetPlayerId;
-  const remaining = Math.max(0, Math.ceil((dice.deadline - now) / 1000));
   const totalSeconds =
     countdownBase.deadline === dice.deadline
       ? Math.max(countdownBase.totalSeconds, remaining)
@@ -54,18 +55,20 @@ export const DiceCard = memo(function DiceCard({
 
   useEffect(() => {
     if (!pending) return;
-    const current = Date.now();
-    setNow(current);
+    const syncRemaining = () => {
+      const next = Math.max(0, Math.ceil((dice.deadline - Date.now()) / 1000));
+      setRemaining((current) => (current === next ? current : next));
+      return next;
+    };
+    const initial = syncRemaining();
     setCountdownBase((prev) => {
-      const initial = Math.max(30, Math.ceil((dice.deadline - current) / 1000));
+      const base = Math.max(30, initial);
       if (prev.deadline === dice.deadline) {
-        return initial > prev.totalSeconds
-          ? { deadline: dice.deadline, totalSeconds: initial }
-          : prev;
+        return base > prev.totalSeconds ? { deadline: dice.deadline, totalSeconds: base } : prev;
       }
-      return { deadline: dice.deadline, totalSeconds: initial };
+      return { deadline: dice.deadline, totalSeconds: base };
     });
-    const timer = setInterval(() => setNow(Date.now()), 200);
+    const timer = setInterval(syncRemaining, 250);
     return () => clearInterval(timer);
   }, [pending, dice.deadline]);
 
@@ -76,7 +79,7 @@ export const DiceCard = memo(function DiceCard({
     setAnimating(true);
   }, [pending, failed, dice.resolvedAt, reduced]);
 
-  async function roll() {
+  const roll = useCallback(async () => {
     if (busy || !canRoll) return;
     primeDiceAudio();
     setBusy(true);
@@ -89,7 +92,10 @@ export const DiceCard = memo(function DiceCard({
     } finally {
       setBusy(false);
     }
-  }
+  }, [busy, canRoll, client, message.id, message.roomId]);
+  const handleTriggerRoll = useCallback(() => {
+    void roll();
+  }, [roll]);
 
   const resolvedLabel =
     dice.resolvedBy === "timeout"
@@ -173,7 +179,7 @@ export const DiceCard = memo(function DiceCard({
               values={dice.rolls}
               phase={phase}
               interactive={canInteractTray}
-              onTriggerRoll={() => void roll()}
+              onTriggerRoll={handleTriggerRoll}
               onSettled={onSettled}
             />
             {canInteractTray ? (

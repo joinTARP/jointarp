@@ -76,20 +76,53 @@ function adventureFile(directory: string) {
   });
 }
 
+const adventureCache = new Map<string, { stamp: string; value: StoredAdventure }>();
+const MAX_CACHED_ADVENTURES = 32;
+
+function statStamp(stat: {
+  dev: number;
+  ino: number;
+  size: number;
+  mtimeMs: number;
+  ctimeMs: number;
+}) {
+  return `${stat.dev}:${stat.ino}:${stat.size}:${stat.mtimeMs}:${stat.ctimeMs}`;
+}
+
+function cacheAdventure(directory: string, stamp: string, value: StoredAdventure) {
+  adventureCache.delete(directory);
+  adventureCache.set(directory, { stamp, value: structuredClone(value) });
+  while (adventureCache.size > MAX_CACHED_ADVENTURES) {
+    adventureCache.delete(adventureCache.keys().next().value!);
+  }
+}
+
+export function forgetAdventureCache(directory: string): void {
+  adventureCache.delete(directory);
+}
+
 /** 仅在尚未发布的冒险 staging 目录初始化。 */
 export function initializeAdventure(directory: string, room: GameRoom): void {
-  adventureFile(directory).writeSync({
+  const next: StoredAdventure = {
     contextSubscriptions: {},
     room,
     notes: {},
     launch: { state: null, players: {} },
     party: { members: [], characters: [], companions: [] },
-  });
+  };
+  adventureFile(directory).writeSync(next);
+  const path = join(directory, "adventure.json");
+  cacheAdventure(directory, statStamp(assertRegularFile(path)), next);
 }
 
 export function readAdventure(directory: string): StoredAdventure {
-  assertRegularFile(join(directory, "adventure.json"));
-  return adventureFile(directory).readSync();
+  const path = join(directory, "adventure.json");
+  const stamp = statStamp(assertRegularFile(path));
+  const cached = adventureCache.get(directory);
+  if (cached && cached.stamp === stamp) return structuredClone(cached.value);
+  const value = adventureFile(directory).readSync();
+  cacheAdventure(directory, stamp, value);
+  return structuredClone(value);
 }
 
 /** 同步读改写和原子替换，提交时保留其他分组的最新内容。 */
@@ -97,10 +130,19 @@ export function updateAdventure(
   directory: string,
   change: (current: StoredAdventure) => StoredAdventure,
 ): StoredAdventure {
-  assertRegularFile(join(directory, "adventure.json"));
+  const path = join(directory, "adventure.json");
+  const stamp = statStamp(assertRegularFile(path));
   const file = adventureFile(directory);
-  const current = file.readSync();
+  const cached = adventureCache.get(directory);
+  const current =
+    cached && cached.stamp === stamp ? structuredClone(cached.value) : file.readSync();
   const before = JSON.stringify(current);
   const next = change(current);
-  return JSON.stringify(next) === before ? next : file.writeSync(next);
+  if (JSON.stringify(next) === before) {
+    cacheAdventure(directory, stamp, next);
+    return structuredClone(next);
+  }
+  const written = file.writeSync(next);
+  cacheAdventure(directory, statStamp(assertRegularFile(path)), written);
+  return structuredClone(written);
 }

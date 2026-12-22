@@ -7,7 +7,7 @@ import { Button } from "../../components/ui/button";
 import { useRetainedDialogValue } from "../../components/ui/dialog";
 import { GameToolDialog } from "../sessions/GameToolDialog";
 import { distanceText, knownWalls, summarizePlan, useRoomMaps, type RoomMap } from "./map-model";
-import { mapUi, useMapUi, type PendingRoute } from "./map-ui";
+import { mapUi, useMapUiSelector, type PendingRoute } from "./map-ui";
 
 let mapCanvasModule: Promise<typeof import("./MapCanvas")> | undefined;
 
@@ -26,9 +26,25 @@ export function preloadMapCanvas() {
 
 const MapCanvas = lazy(loadMapCanvas);
 
-function useSelectedMap(roomId: string) {
+function useSelectedMap(roomId: string, includeDialogState: boolean) {
   const model = useRoomMaps(roomId);
-  const ui = useMapUi(roomId);
+  // 屏蔽 cameras 变化：大图滚轮缩放不再触发侧栏小地图或弹窗外壳重渲染。
+  const ui = useMapUiSelector(
+    roomId,
+    (state) => ({
+      mapId: state.mapId,
+      plan: state.plan,
+      routes: state.routes,
+      open: includeDialogState ? state.open : false,
+      planning: includeDialogState ? state.planning : false,
+    }),
+    (a, b) =>
+      a.mapId === b.mapId &&
+      a.plan === b.plan &&
+      a.routes === b.routes &&
+      a.open === b.open &&
+      a.planning === b.planning,
+  );
   const selected =
     model.maps.find((item) => item.resource.id === ui.mapId) ??
     model.maps.find((item) => item.resource.id === model.own?.map) ??
@@ -94,7 +110,7 @@ function MapSwitcher({
 
 /** 左侧栏的小地图；点击放大查看或规划移动。 */
 export function MapPanel({ roomId }: { roomId: string }) {
-  const { model, ui, selected } = useSelectedMap(roomId);
+  const { model, ui, selected } = useSelectedMap(roomId, false);
   if (!selected) return null;
   const routes = activeRoutes(selected, ui.routes);
   return (
@@ -136,6 +152,7 @@ export function MapPanel({ roomId }: { roomId: string }) {
             ownToken={model.own?.token.id}
             routes={routes}
             plan={ui.plan?.map === selected.resource.id ? ui.plan : undefined}
+            maxFogResolution={512}
             className="aspect-[4/3] w-full"
           />
         </Suspense>
@@ -146,7 +163,7 @@ export function MapPanel({ roomId }: { roomId: string }) {
 
 /** 大图：平移缩放，规划本人角色的移动路线。 */
 export function MapDialog({ roomId }: { roomId: string }) {
-  const { model, ui, selected } = useSelectedMap(roomId);
+  const { model, ui, selected } = useSelectedMap(roomId, true);
   const returnToComposer = useRef(false);
   const [warning, setWarning] = useState("");
   const own = model.own;

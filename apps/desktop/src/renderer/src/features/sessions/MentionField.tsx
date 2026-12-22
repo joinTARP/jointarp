@@ -174,6 +174,7 @@ export const MentionField = forwardRef<
   }
 >(function MentionField({ value, mentions, placeholder, onChange, onSubmit, onToggleMode }, ref) {
   const area = useRef<HTMLDivElement>(null);
+  const lastSyncedValue = useRef<MentionDraft | null>(null);
   const text = draftText(value);
   const composing = useRef(false);
   const savedSelection = useRef({ start: text.length, end: text.length });
@@ -193,6 +194,8 @@ export const MentionField = forwardRef<
   function rememberSelection() {
     const selected = selectionOffsets(area.current!);
     if (selected) {
+      const prev = savedSelection.current;
+      if (prev.start === selected.start && prev.end === selected.end) return;
       savedSelection.current = selected;
       setPosition(selected.start);
     }
@@ -214,6 +217,7 @@ export const MentionField = forwardRef<
     }
     rememberSelection();
     setDismissed(null);
+    lastSyncedValue.current = body;
     onChange(body);
   }
   function copySelection(event: ClipboardEvent<HTMLDivElement>) {
@@ -269,6 +273,8 @@ export const MentionField = forwardRef<
   useLayoutEffect(() => {
     const root = area.current!;
     if (composing.current) return;
+    if (lastSyncedValue.current === value) return;
+    lastSyncedValue.current = null;
     if (JSON.stringify(readDraft(root)) !== JSON.stringify(value)) {
       const focused = document.activeElement === root;
       const index = caret(root);

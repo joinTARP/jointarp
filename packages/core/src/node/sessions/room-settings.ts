@@ -24,25 +24,59 @@ function settingsFile(directory: string) {
   });
 }
 
+const settingsCache = new Map<string, { stamp: string; value: RoomSettings }>();
+const MAX_CACHED_SETTINGS = 32;
+
+function statStamp(stat: {
+  dev: number;
+  ino: number;
+  size: number;
+  mtimeMs: number;
+  ctimeMs: number;
+}) {
+  return `${stat.dev}:${stat.ino}:${stat.size}:${stat.mtimeMs}:${stat.ctimeMs}`;
+}
+
+function cacheSettings(directory: string, stamp: string, value: RoomSettings) {
+  settingsCache.delete(directory);
+  settingsCache.set(directory, { stamp, value: structuredClone(value) });
+  while (settingsCache.size > MAX_CACHED_SETTINGS) {
+    settingsCache.delete(settingsCache.keys().next().value!);
+  }
+}
+
+export function forgetRoomSettingsCache(directory: string): void {
+  settingsCache.delete(directory);
+}
+
 /** 仅在尚未发布的冒险 staging 目录初始化。 */
 export function initializeRoomSettings(
   directory: string,
   defaults: z.input<typeof gameDefaultsSchema> = {},
 ): void {
-  settingsFile(directory).writeSync(snapshotGameDefaults(defaults));
+  const value = snapshotGameDefaults(defaults);
+  settingsFile(directory).writeSync(value);
+  const path = join(directory, "settings.json");
+  cacheSettings(directory, statStamp(assertRegularFile(path)), value);
 }
 
 export function readRoomSettings(directory: string): RoomSettings {
-  assertRegularFile(join(directory, "settings.json"));
-  return settingsFile(directory).readSync();
+  const path = join(directory, "settings.json");
+  const stamp = statStamp(assertRegularFile(path));
+  const cached = settingsCache.get(directory);
+  if (cached && cached.stamp === stamp) return structuredClone(cached.value);
+  const value = settingsFile(directory).readSync();
+  cacheSettings(directory, stamp, value);
+  return structuredClone(value);
 }
 
 export function updateRoomSettings(
   directory: string,
   change: (settings: RoomSettings) => RoomSettings,
 ): RoomSettings {
-  assertRegularFile(join(directory, "settings.json"));
-  return settingsFile(directory).updateSync((current) => {
+  const path = join(directory, "settings.json");
+  assertRegularFile(path);
+  const written = settingsFile(directory).updateSync((current) => {
     const next = change(current);
     return {
       ...next,
@@ -54,6 +88,8 @@ export function updateRoomSettings(
       },
     };
   });
+  cacheSettings(directory, statStamp(assertRegularFile(path)), written);
+  return structuredClone(written);
 }
 
 /** 房间更新保留主持声音覆盖，应用默认值永远不参与已有冒险的读取。 */

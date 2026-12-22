@@ -1,3 +1,4 @@
+import type { Character } from "@jointarp/module/character";
 import { useQuery } from "@tanstack/react-query";
 import { Link, Outlet, useMatch, useNavigate, useParams } from "@tanstack/react-router";
 import {
@@ -8,7 +9,7 @@ import {
   PanelRightClose,
   PanelRightOpen,
 } from "lucide-react";
-import { useCallback, useEffect, useId, useRef, useState } from "react";
+import { useCallback, useEffect, useId, useMemo, useRef, useState } from "react";
 
 import { GameSidebar } from "../../components/GameSidebar";
 import { SidebarToggle } from "../../components/SidebarToggle";
@@ -26,7 +27,7 @@ import { LoadingIndicator } from "../../components/ui/loading-indicator";
 import { ScrollAreaPane } from "../../components/ui/scroll-area";
 import { Tooltip } from "../../components/ui/tooltip";
 import { desktopOrpc, desktopRpc } from "../../desktop-rpc";
-import { useMapUi } from "../maps/map-ui";
+import { useMapUiSelector } from "../maps/map-ui";
 import { MapDialog, MapPanel } from "../maps/MapPanel";
 import { preloadDocumentMarkdown } from "../modules/document-markdown";
 import { DocumentReferences } from "../modules/DocumentReferences";
@@ -40,6 +41,8 @@ import { RoomDocumentScope } from "./room-document";
 import { RoomNotes } from "./RoomNotes";
 import { useRoomLaunch, useRoomSession } from "./use-room-state";
 import { WorldStateCard } from "./WorldStateCard";
+
+const emptyCharacters: readonly Character[] = [];
 
 function formatBytes(bytes: number): string {
   const safe = Math.max(0, bytes);
@@ -102,12 +105,33 @@ export function GamePage() {
   const { roomId } = useParams({ from: "/game/$roomId" });
   const navigate = useNavigate();
   const lan = useQuery(desktopOrpc.lan.status.queryOptions({ input: { roomId } }));
-  const openRoomSettings = () =>
-    void navigate({ to: "/game/$roomId/settings", params: { roomId } });
+  const openRoomSettings = useCallback(
+    () => void navigate({ to: "/game/$roomId/settings", params: { roomId } }),
+    [navigate, roomId],
+  );
   const display = useQuery(desktopOrpc.sessions.display.get.queryOptions({ input: { roomId } }));
   const session = useRoomSession(roomId);
-  const mapOpen = useMapUi(roomId).open;
+  const mapOpen = useMapUiSelector(roomId, (state) => state.open);
   const launch = useRoomLaunch(roomId);
+  const characters = launch.data?.characters ?? emptyCharacters;
+  const roles = useMemo(
+    () =>
+      characters.flatMap((item) =>
+        item.playerId
+          ? [
+              {
+                playerId: item.playerId,
+                characterId: item.id,
+                name: item.name,
+                image: item.image,
+                path: item.sourcePath,
+                avatar: item.avatar,
+              },
+            ]
+          : [],
+      ),
+    [characters],
+  );
   const player = useQuery(desktopOrpc.player.get.queryOptions());
   const character = launch.data?.characters.find((c) => c.playerId === player.data?.id);
   const ready = launch.data
@@ -273,7 +297,7 @@ export function GamePage() {
                       key={roomId}
                       roomId={roomId}
                       session={session.data}
-                      characters={launch.data?.characters ?? []}
+                      characters={characters}
                       player={player.data}
                       isHost={lan.data?.remote === false}
                       onMention={
@@ -432,7 +456,7 @@ export function GamePage() {
                           }
                           roomId={roomId}
                           session={session.data}
-                          characters={launch.data?.characters ?? []}
+                          characters={characters}
                           statusSlot={chatStatusSlot}
                           showReasoning={display.data?.showReasoning ?? false}
                           onOpenRoomSettings={openRoomSettings}
@@ -441,22 +465,7 @@ export function GamePage() {
                           prelude={launch.data?.room.intro === "ready"}
                           onGateChange={setAtGate}
                           onViewReady={finishBoot}
-                          roles={
-                            launch.data?.characters.flatMap((item) =>
-                              item.playerId
-                                ? [
-                                    {
-                                      playerId: item.playerId,
-                                      characterId: item.id,
-                                      name: item.name,
-                                      image: item.image,
-                                      path: item.sourcePath,
-                                      avatar: item.avatar,
-                                    },
-                                  ]
-                                : [],
-                            ) ?? []
-                          }
+                          roles={roles}
                         />
                       </div>
                     </div>

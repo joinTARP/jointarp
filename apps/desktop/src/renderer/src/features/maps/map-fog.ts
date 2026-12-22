@@ -44,8 +44,19 @@ export function fogCanvas(width: number, height: number) {
   return canvas;
 }
 
-export function createFogLayers(resource: MapResource, view: MapView, image?: HTMLImageElement) {
-  const scale = Math.min(1, fogResolution / Math.max(resource.width, resource.height));
+export function releaseFogCanvas(canvas: HTMLCanvasElement | undefined) {
+  if (!canvas) return;
+  canvas.width = 0;
+  canvas.height = 0;
+}
+
+export function createFogLayers(
+  resource: MapResource,
+  view: MapView,
+  image?: HTMLImageElement,
+  maxResolution = fogResolution,
+) {
+  const scale = Math.min(1, maxResolution / Math.max(resource.width, resource.height));
   const width = Math.ceil(resource.width * scale);
   const height = Math.ceil(resource.height * scale);
   const memory = fogCanvas(width, height);

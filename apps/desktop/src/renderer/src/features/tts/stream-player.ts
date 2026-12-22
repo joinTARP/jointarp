@@ -2,8 +2,27 @@ import type { TtsChunk } from "@shared/tts";
 
 import { playAudio } from "./speech-player";
 
-// 一个窗口复用一个音频设备上下文；节点归每次播放所有，停止不会影响下一次播放。
+// 一个窗口复用一个音频设备上下文；闲置超时后挂起以释放常驻音频硬件线程。
 let context: AudioContext | undefined;
+let activeStreams = 0;
+let idleSuspendTimer: ReturnType<typeof setTimeout> | undefined;
+
+function cancelIdleSuspend() {
+  if (!idleSuspendTimer) return;
+  clearTimeout(idleSuspendTimer);
+  idleSuspendTimer = undefined;
+}
+
+function scheduleIdleSuspend() {
+  cancelIdleSuspend();
+  if (activeStreams > 0 || !context || context.state !== "running") return;
+  idleSuspendTimer = setTimeout(() => {
+    idleSuspendTimer = undefined;
+    if (activeStreams === 0 && context?.state === "running") {
+      void context.suspend().catch(() => undefined);
+    }
+  }, 10_000);
+}
 
 /** PCM16LE 解码保留网络片段边界处的不完整帧。 */
 export class PcmDecoder {
@@ -36,6 +55,8 @@ export async function playStream(
   onPlaying: () => void,
 ): Promise<void> {
   signal.throwIfAborted();
+  cancelIdleSuspend();
+  activeStreams++;
   context ??= new AudioContext();
   const audioContext = context;
   const sources = new Set<AudioBufferSourceNode>();
@@ -111,5 +132,7 @@ export async function playStream(
     clearTimeout(timer);
     signal.removeEventListener("abort", stop);
     stop();
+    activeStreams = Math.max(0, activeStreams - 1);
+    scheduleIdleSuspend();
   }
 }

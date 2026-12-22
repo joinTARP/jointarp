@@ -121,6 +121,8 @@ export class ChatRuns {
     running.done = (async () => {
       let buffer = createRunEventBuffer(this.context.store, state, resources, message, abort);
       let companionMessages: Extract<ChatMessage, { kind: "assistant" }>["agentMessages"] = [];
+      let companionEstimatedLength = 0;
+      let companionRevealed = false;
       let hostTurn: string | undefined;
       let withdrewAction = false;
       let chatResponses: typeof companionMessages = [];
@@ -257,11 +259,24 @@ export class ChatRuns {
                 if (abort.signal.aborted) return;
                 const parsed = publicAgentEventSchema.parse(event);
                 companionMessages = applyAgentParts(companionMessages, [parsed]);
-                if (JSON.stringify(companionMessages).length > 100_000)
+                if ("delta" in parsed && typeof parsed.delta === "string") {
+                  companionEstimatedLength += parsed.delta.length;
+                } else {
+                  companionEstimatedLength += 256;
+                }
+                if (
+                  companionEstimatedLength > 40_000 &&
+                  JSON.stringify(companionMessages).length > 100_000
+                )
                   throw new Error("队友输出过长");
-                if (companionSegments(companionMessages).some((segment) => segment.text.trim()))
+                if (
+                  !companionRevealed &&
+                  companionSegments(companionMessages).some((segment) => segment.text.trim())
+                ) {
+                  companionRevealed = true;
                   buffer.reveal();
-                buffer.event(parsed);
+                }
+                buffer.event(parsed, true);
               }
             : (event) => buffer.event(event),
         });

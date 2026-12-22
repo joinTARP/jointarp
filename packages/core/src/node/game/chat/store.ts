@@ -9,7 +9,7 @@ import {
   discardAdventureEdit,
 } from "../../sessions/adventure-state";
 import { chatField } from "../../storage/session-database";
-import { chatEvents, type ChatChange } from "./events";
+import { agentEventsAffectRoomState, chatEvents, type ChatChange } from "./events";
 import type { RoomState } from "./types";
 
 export interface SubmissionRequest {
@@ -23,7 +23,12 @@ export interface SubmissionRequest {
 export class ChatStore {
   private pending = new WeakMap<RoomState, ChatChange[]>();
 
-  transaction<T>(state: RoomState, fn: () => T, onCommitted?: (result: T) => void): T {
+  transaction<T>(
+    state: RoomState,
+    fn: () => T,
+    onCommitted?: (result: T) => void,
+    options?: { notify?: "change" | "chat" },
+  ): T {
     state.db.sqlite.exec("BEGIN IMMEDIATE");
     let result: T;
     const pending: ChatChange[] = [];
@@ -42,13 +47,14 @@ export class ChatStore {
       if (state.db.sqlite.inTransaction) state.db.sqlite.exec("ROLLBACK");
       throw error;
     }
-    state.events.emit("change");
+    state.events.emit(options?.notify ?? "change");
     return result;
   }
   event(state: RoomState, change: ChatChange) {
     const pending = this.pending.get(state);
     if (!pending) throw new Error("聊天通知必须在写事务中暂存");
-    pending.push(JSON.parse(JSON.stringify(change)));
+    // ChatEvents.publish 提交时会统一序列化快照，此处无需提前做第二遍 JSON 深拷贝。
+    pending.push(change);
   }
   /** 设置文件已原子落盘；仅发布配置通知，不开启空的数据库事务。 */
   publishSubmissionMode(state: RoomState, snapshot: SubmissionModeSnapshot) {
@@ -154,21 +160,27 @@ export class ChatStore {
       revision: message.revision + 1,
       agentMessages: applyAgentParts(message.agentMessages, events),
     };
-    this.transaction(state, () => {
-      state.db.run(
-        state.db.query
-          .updateTable("chat_messages")
-          .set({ data: JSON.stringify(next) })
-          .where("id", "=", next.id),
-      );
-      this.event(state, {
-        type: "agent",
-        messageId: next.id,
-        attemptId: next.attemptId!,
-        revision: next.revision,
-        events,
-      });
-    });
+    const affectsRoomState = agentEventsAffectRoomState(events);
+    this.transaction(
+      state,
+      () => {
+        state.db.run(
+          state.db.query
+            .updateTable("chat_messages")
+            .set({ data: JSON.stringify(next) })
+            .where("id", "=", next.id),
+        );
+        this.event(state, {
+          type: "agent",
+          messageId: next.id,
+          attemptId: next.attemptId!,
+          revision: next.revision,
+          events,
+        });
+      },
+      undefined,
+      { notify: affectsRoomState ? "change" : "chat" },
+    );
     return next;
   }
 
