@@ -11,9 +11,12 @@ mock.module("../../desktop-rpc", () => ({
 }));
 mock.module("./use-room-state", () => ({
   roomDocuments: () => [],
+  roomEntitiesDocuments: () => [],
   useRoomError: () => null,
   useRoomLaunch: () => ({ data: undefined, error: null, refetch: async () => ({}) }),
   useRoomReplica: () => undefined,
+  useRoomReplicaSelector: (_roomId: string, selector: (replica: undefined) => unknown) =>
+    selector(undefined),
   useRoomSession: () => undefined,
 }));
 mock.module("../maps/map-model", () => ({
