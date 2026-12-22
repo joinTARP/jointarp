@@ -24,7 +24,8 @@ mock.module("../maps/map-model", () => ({
 
 const { TooltipProvider } = await import("../../components/ui/tooltip");
 const { LaunchCard } = await import("./LaunchCard");
-const { ChatComposer } = await import("./ChatComposer");
+const { ChatComposer, activeTrayReserve } = await import("./ChatComposer");
+const { planBottomInsetChange } = await import("./ChatMessageList");
 
 test("开局方案卡片对房主显示可点击按钮，对客机显示只读等待提示与方案预览", () => {
   const startCard: Extract<ChatMessage, { kind: "card" }> = {
@@ -139,7 +140,6 @@ test("聊天输入区按房主与客机权限区分开场继续、手动继续�
             } as unknown as Parameters<typeof ChatComposer>[0]["speech"]
           }
           mentions={[]}
-          dockRef={() => undefined}
         />
       </TooltipProvider>,
     );
@@ -164,4 +164,110 @@ test("聊天输入区按房主与客机权限区分开场继续、手动继续�
     showPendingBanner: false,
   });
   expect(autoHandoffHtml).not.toContain("已标记 1 条消息");
+});
+
+test("悬浮托盘占位仅统计激活高度并扣除渐隐区，常态零预留", () => {
+  expect(activeTrayReserve(108, 0)).toBe(0);
+  expect(activeTrayReserve(0, 44)).toBe(0);
+  expect(activeTrayReserve(108, 44)).toBe(32);
+  expect(activeTrayReserve(108, 32 + 44)).toBe(64);
+  expect(activeTrayReserve(108, 10)).toBe(0);
+});
+
+test("底部占位变化按补位抵消、无补位收缩与部分补位防上冲决策", () => {
+  // 点击「继续」：新消息 +68px 与托盘消失 -32px 同帧抵消，净增量交给 followBottom 平滑追随
+  expect(
+    planBottomInsetChange({
+      currentSpacer: 140,
+      targetSpacer: 108,
+      scrollHeight: 1208,
+      clientHeight: 600,
+      scrollTop: 540,
+      positioned: true,
+      atBottom: true,
+      reducedMotion: false,
+    }),
+  ).toEqual({ kind: "snap", spacer: 108, follow: true });
+
+  // 撤回最后一条待提交行动：无新消息补位，从当前高度平滑收缩
+  expect(
+    planBottomInsetChange({
+      currentSpacer: 140,
+      targetSpacer: 108,
+      scrollHeight: 1140,
+      clientHeight: 600,
+      scrollTop: 540,
+      positioned: true,
+      atBottom: true,
+      reducedMotion: false,
+    }),
+  ).toEqual({ kind: "shrink", startSpacer: 140, targetSpacer: 108 });
+
+  // 部分补位（新消息 +24px、托盘 -32px）：先抵消 24px 避免上冲，再平滑收缩剩余 8px
+  expect(
+    planBottomInsetChange({
+      currentSpacer: 140,
+      targetSpacer: 108,
+      scrollHeight: 1164,
+      clientHeight: 600,
+      scrollTop: 540,
+      positioned: true,
+      atBottom: true,
+      reducedMotion: false,
+    }),
+  ).toEqual({ kind: "shrink", startSpacer: 116, targetSpacer: 108 });
+
+  // 占位增大：直接更新 spacer 并交给 followBottom 平滑追随
+  expect(
+    planBottomInsetChange({
+      currentSpacer: 108,
+      targetSpacer: 140,
+      scrollHeight: 1108,
+      clientHeight: 600,
+      scrollTop: 508,
+      positioned: true,
+      atBottom: true,
+      reducedMotion: false,
+    }),
+  ).toEqual({ kind: "snap", spacer: 140, follow: true });
+
+  // 未定位、离底、减少动效或不足一屏：不启动收缩动画
+  expect(
+    planBottomInsetChange({
+      currentSpacer: 140,
+      targetSpacer: 108,
+      scrollHeight: 1140,
+      clientHeight: 600,
+      scrollTop: 200,
+      positioned: true,
+      atBottom: false,
+      reducedMotion: false,
+    }),
+  ).toEqual({ kind: "snap", spacer: 108, follow: false });
+
+  expect(
+    planBottomInsetChange({
+      currentSpacer: 140,
+      targetSpacer: 108,
+      scrollHeight: 400,
+      clientHeight: 600,
+      scrollTop: 0,
+      positioned: true,
+      atBottom: true,
+      reducedMotion: false,
+    }),
+  ).toEqual({ kind: "snap", spacer: 108, follow: false });
+
+  expect(
+    planBottomInsetChange({
+      currentSpacer: 140,
+      targetSpacer: 108,
+      scrollHeight: 1140,
+      clientHeight: 600,
+      scrollTop: 540,
+      positioned: true,
+      atBottom: true,
+      reducedMotion: true,
+    }),
+  ).toEqual({ kind: "snap", spacer: 108, follow: true });
 });

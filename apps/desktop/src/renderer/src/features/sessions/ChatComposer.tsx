@@ -1,6 +1,15 @@
 import { ArrowLeftRight, ArrowUp, CornerUpLeft, Footprints, Play, Square, X } from "lucide-react";
 import { AnimatePresence, motion, useReducedMotion } from "motion/react";
-import { useRef, type MouseEvent, type ReactNode } from "react";
+import {
+  useCallback,
+  useEffect,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  type MouseEvent,
+  type ReactNode,
+  type RefObject,
+} from "react";
 
 import { Button } from "../../components/ui/button";
 import {
@@ -27,6 +36,15 @@ const submissionModeOptions = [
   { value: "manual", label: "手动提交" },
 ] as const;
 const bannerEase = [0.22, 1, 0.36, 1] as const;
+const trayEnterTransition = { duration: 0.19, ease: bannerEase } as const;
+const trayExitTransition = { duration: 0.15, ease: bannerEase } as const;
+const useIsomorphicLayoutEffect = typeof document === "undefined" ? useEffect : useLayoutEffect;
+
+/** 计算激活态悬浮托盘需要追加到列表底部的占位高度（扣除输入区顶部渐隐留白）。 */
+export function activeTrayReserve(dockHeight: number, activeTrayHeight: number, fadeHeight = 12) {
+  if (dockHeight <= 0 || activeTrayHeight <= 0) return 0;
+  return Math.max(0, activeTrayHeight - fadeHeight);
+}
 
 function ComposerBanner({
   reduced,
@@ -43,9 +61,9 @@ function ComposerBanner({
       animate={{ opacity: 1, height: "auto", y: 0 }}
       exit={reduced ? { opacity: 0 } : { opacity: 0, height: 0, y: 6 }}
       transition={{ duration: reduced ? 0 : 0.22, ease: bannerEase }}
-      className={flush ? "overflow-hidden px-4 pt-2" : "-mx-3 overflow-hidden px-3"}
+      className={flush ? "relative z-10 overflow-hidden px-4" : "-mx-3 overflow-hidden px-3"}
     >
-      <div className={flush ? undefined : "pb-2"}>{children}</div>
+      <div className={flush ? "pt-2" : "pb-2"}>{children}</div>
     </motion.div>
   );
 }
@@ -55,7 +73,7 @@ function CompanionActivity({ name }: { name: string }) {
     <div
       role="status"
       aria-live="polite"
-      className="text-muted-foreground flex min-h-6 items-center gap-2 px-1 text-xs"
+      className={`${styles.companionActivity} text-muted-foreground inline-flex min-h-6 items-center gap-2 rounded-full px-2.5 py-0.5 text-xs`}
     >
       <span
         aria-hidden="true"
@@ -74,8 +92,7 @@ export function ChatComposer({
   profile,
   speech,
   mentions,
-  dockRef,
-  trayRef,
+  onBottomInsetChange,
   relay,
 }: {
   roomId: string;
@@ -84,8 +101,7 @@ export function ChatComposer({
   profile: PlayerProfile;
   speech: ReturnType<typeof useSpeech>;
   mentions: readonly MentionCandidate[];
-  dockRef(node: HTMLDivElement | null): (() => void) | undefined;
-  trayRef?: (node: HTMLDivElement | null) => (() => void) | undefined;
+  onBottomInsetChange?: (height: number) => void;
   relay?: { pending: boolean; error?: string; reclaim(): void };
 }) {
   const { player } = profile;
@@ -137,6 +153,47 @@ export function ChatComposer({
   }
   const backgroundCompanion =
     activeMessage?.companionId && activeMessage.internal ? activeMessage : undefined;
+  const dockNode = useRef<HTMLDivElement | null>(null);
+  const companionTrayNode = useRef<HTMLDivElement | null>(null);
+  const pendingTrayNode = useRef<HTMLDivElement | null>(null);
+  const onBottomInsetChangeRef = useRef(onBottomInsetChange);
+  onBottomInsetChangeRef.current = onBottomInsetChange;
+  // 退场期间 AnimatePresence 仍保留 DOM 节点，占位高度仅统计当前激活的托盘。
+  const activeTray = useRef({ companion: false, pending: false });
+  activeTray.current = {
+    companion: !relay && Boolean(backgroundCompanion),
+    pending: !relay && composer.showPendingBanner,
+  };
+  const syncBottomInset = useCallback(() => {
+    const dockHeight = dockNode.current?.getBoundingClientRect().height ?? 0;
+    const activeTrayHeight =
+      (activeTray.current.companion
+        ? (companionTrayNode.current?.getBoundingClientRect().height ?? 0)
+        : 0) +
+      (activeTray.current.pending
+        ? (pendingTrayNode.current?.getBoundingClientRect().height ?? 0)
+        : 0);
+    onBottomInsetChangeRef.current?.(dockHeight + activeTrayReserve(dockHeight, activeTrayHeight));
+  }, []);
+  const observeNode = useCallback(
+    (target: RefObject<HTMLDivElement | null>) => (node: HTMLDivElement | null) => {
+      target.current = node;
+      if (!node) return;
+      syncBottomInset();
+      const observer = new ResizeObserver(syncBottomInset);
+      observer.observe(node);
+      return () => {
+        observer.disconnect();
+        if (target.current === node) target.current = null;
+      };
+    },
+    [syncBottomInset],
+  );
+  const dockRef = useMemo(() => observeNode(dockNode), [observeNode]);
+  const companionTrayRef = useMemo(() => observeNode(companionTrayNode), [observeNode]);
+  const pendingTrayRef = useMemo(() => observeNode(pendingTrayNode), [observeNode]);
+  // 直接同步底部占位，托盘激活态切换在同一次提交内生效，不等待退场动画结束。
+  useIsomorphicLayoutEffect(syncBottomInset);
   const canStop = (busy || Boolean(composer.queuedMessage)) && composer.isHost;
   const stopping = pendingRun !== null;
   const canSendWhileRunning =
@@ -192,19 +249,24 @@ export function ChatComposer({
       <div aria-hidden="true" className={styles.composerVeil} />
       <div className="relative mx-auto w-full max-w-5xl px-4 pb-4 sm:px-6">
         <div className="relative">
-          {/* 轻量状态条紧贴输入框顶边滑出/收回：脱离输入区高度流，避免列表随之伸缩抽搐。 */}
-          <div
-            ref={trayRef}
-            className="pointer-events-none absolute inset-x-0 bottom-full z-10 overflow-hidden px-4 pt-4"
-          >
+          {/* 轻量状态条浮在输入区顶边做纯位移进出，与底部占位解耦避免退场抖动。 */}
+          <div className="pointer-events-none absolute inset-x-0 bottom-full z-10 overflow-hidden px-4 pt-4">
             <AnimatePresence initial={false}>
               {backgroundCompanion ? (
                 <motion.div
                   key="companion-activity"
-                  initial={reducedMotion ? false : { opacity: 0, y: 10 }}
-                  animate={{ opacity: 1, y: 0 }}
-                  exit={reducedMotion ? { opacity: 0 } : { opacity: 0, y: 8 }}
-                  transition={{ duration: reducedMotion ? 0 : 0.2, ease: bannerEase }}
+                  ref={companionTrayRef}
+                  initial={reducedMotion ? false : { opacity: 0, y: "100%" }}
+                  animate={{
+                    opacity: 1,
+                    y: 0,
+                    transition: reducedMotion ? { duration: 0 } : trayEnterTransition,
+                  }}
+                  exit={
+                    reducedMotion
+                      ? { opacity: 0, transition: { duration: 0 } }
+                      : { opacity: 0, y: "100%", transition: trayExitTransition }
+                  }
                   className="pb-2"
                 >
                   <CompanionActivity name={backgroundCompanion.nickname} />
@@ -213,10 +275,18 @@ export function ChatComposer({
               {composer.showPendingBanner ? (
                 <motion.div
                   key="pending-messages"
+                  ref={pendingTrayRef}
                   initial={reducedMotion ? false : { opacity: 0, y: "100%" }}
-                  animate={{ opacity: 1, y: 0 }}
-                  exit={reducedMotion ? { opacity: 0 } : { opacity: 0, y: "100%" }}
-                  transition={{ duration: reducedMotion ? 0 : 0.22, ease: bannerEase }}
+                  animate={{
+                    opacity: 1,
+                    y: 0,
+                    transition: reducedMotion ? { duration: 0 } : trayEnterTransition,
+                  }}
+                  exit={
+                    reducedMotion
+                      ? { opacity: 0, transition: { duration: 0 } }
+                      : { opacity: 0, y: "100%", transition: trayExitTransition }
+                  }
                   className="pointer-events-auto"
                 >
                   <div

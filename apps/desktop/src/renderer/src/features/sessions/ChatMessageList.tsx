@@ -19,7 +19,53 @@ import type { ChatTimelineEntry } from "./chat-timeline";
 import styles from "./ChatPanel.module.css";
 
 const bottomThreshold = 80;
+const shrinkTau = 45;
 const pillEase = [0.22, 1, 0.36, 1] as const;
+
+export type BottomInsetPlan =
+  | { kind: "snap"; spacer: number; follow: boolean }
+  | { kind: "shrink"; startSpacer: number; targetSpacer: number };
+
+/** 决策底部占位变化：有补位时一步抵消交给追底，无补位时平滑收缩剩余差值。 */
+export function planBottomInsetChange(params: {
+  currentSpacer: number;
+  targetSpacer: number;
+  scrollHeight: number;
+  clientHeight: number;
+  scrollTop: number;
+  positioned: boolean;
+  atBottom: boolean;
+  reducedMotion: boolean;
+}): BottomInsetPlan {
+  const {
+    currentSpacer,
+    targetSpacer,
+    scrollHeight,
+    clientHeight,
+    scrollTop,
+    positioned,
+    atBottom,
+    reducedMotion,
+  } = params;
+  if (!positioned || !atBottom || reducedMotion)
+    return { kind: "snap", spacer: targetSpacer, follow: positioned && atBottom };
+  if (targetSpacer >= currentSpacer) return { kind: "snap", spacer: targetSpacer, follow: true };
+  const contentHeight = Math.max(0, scrollHeight - currentSpacer);
+  const nextMaxScroll = Math.max(0, contentHeight + targetSpacer - clientHeight);
+  if (scrollTop <= nextMaxScroll + 0.5) {
+    return {
+      kind: "snap",
+      spacer: targetSpacer,
+      follow: nextMaxScroll - scrollTop >= 0.5,
+    };
+  }
+  // 先抵消已增长的内容高度避免上冲，再对超出部分做平滑收缩。
+  const neededSpacer = scrollTop + clientHeight - contentHeight;
+  const startSpacer = Math.min(currentSpacer, Math.max(targetSpacer, neededSpacer));
+  if (startSpacer - targetSpacer < 0.5)
+    return { kind: "snap", spacer: targetSpacer, follow: false };
+  return { kind: "shrink", startSpacer, targetSpacer };
+}
 
 export interface ChatMessageListHandle {
   scrollToBottom: () => void;
@@ -52,12 +98,14 @@ export function ChatMessageList({
   const spacer = useRef<HTMLDivElement>(null);
   const emptyContainer = useRef<HTMLDivElement>(null);
   const jumpButton = useRef<HTMLDivElement>(null);
-  const bottomInset = useRef(0);
+  const targetInset = useRef(0);
+  const currentSpacer = useRef(0);
   const positioned = useRef(false);
   const atBottom = useRef(true);
   const syncingLayout = useRef(false);
   const reducedMotion = Boolean(useReducedMotion());
   const followFrame = useRef<number | undefined>(undefined);
+  const shrinkFrame = useRef<number | undefined>(undefined);
   const followPos = useRef<number | undefined>(undefined);
   const writtenScrollTop = useRef<number | undefined>(undefined);
   const lastScrollTop = useRef(0);
@@ -88,19 +136,65 @@ export function ChatMessageList({
     }
   }
 
+  const applySpacerHeight = useCallback((height: number) => {
+    currentSpacer.current = height;
+    if (spacer.current) spacer.current.style.height = `${height}px`;
+  }, []);
+  const syncClampedScroll = useCallback((element: HTMLDivElement) => {
+    const top = element.scrollTop;
+    if (top < lastScrollTop.current) {
+      if (followPos.current !== undefined) followPos.current = Math.min(followPos.current, top);
+      writtenScrollTop.current = top;
+      lastScrollTop.current = top;
+    }
+  }, []);
   const cancelFollowFrame = useCallback(() => {
     if (followFrame.current !== undefined) cancelAnimationFrame(followFrame.current);
     followFrame.current = undefined;
   }, []);
+  const cancelShrinkFrame = useCallback(() => {
+    if (shrinkFrame.current !== undefined) cancelAnimationFrame(shrinkFrame.current);
+    shrinkFrame.current = undefined;
+  }, []);
   const stopFollowing = useCallback(() => {
     cancelFollowFrame();
     followPos.current = undefined;
+    if (shrinkFrame.current !== undefined) {
+      cancelShrinkFrame();
+      applySpacerHeight(targetInset.current);
+      // 中止收缩若触发浏览器钳制 scrollTop，保留基准避免 onScroll 误把离底翻回贴底。
+      if (viewport.current) syncClampedScroll(viewport.current);
+      return;
+    }
     writtenScrollTop.current = undefined;
-  }, [cancelFollowFrame]);
+  }, [applySpacerHeight, cancelFollowFrame, cancelShrinkFrame, syncClampedScroll]);
   const followBottom = useCallback(() => {
-    if (!atBottom.current || !positioned.current || followFrame.current !== undefined) return;
+    if (!atBottom.current || !positioned.current) return;
     const current = viewport.current;
     if (!current) return;
+    if (shrinkFrame.current !== undefined) {
+      const plan = planBottomInsetChange({
+        currentSpacer: currentSpacer.current,
+        targetSpacer: targetInset.current,
+        scrollHeight: current.scrollHeight,
+        clientHeight: current.clientHeight,
+        scrollTop: current.scrollTop,
+        positioned: positioned.current,
+        atBottom: atBottom.current,
+        reducedMotion,
+      });
+      if (plan.kind === "shrink") {
+        if (plan.startSpacer < currentSpacer.current) {
+          applySpacerHeight(plan.startSpacer);
+          syncClampedScroll(current);
+        }
+        return;
+      }
+      cancelShrinkFrame();
+      applySpacerHeight(plan.spacer);
+      syncClampedScroll(current);
+    }
+    if (followFrame.current !== undefined) return;
     const initialTarget = Math.max(0, current.scrollHeight - current.clientHeight);
     if (initialTarget - current.scrollTop < 0.5) return;
     if (reducedMotion) {
@@ -139,7 +233,48 @@ export function ChatMessageList({
       if (target - nextX >= 0.5) followFrame.current = requestAnimationFrame(step);
     };
     followFrame.current = requestAnimationFrame(step);
-  }, [reducedMotion]);
+  }, [applySpacerHeight, cancelShrinkFrame, reducedMotion, syncClampedScroll]);
+  const startShrink = useCallback(() => {
+    if (shrinkFrame.current !== undefined) return;
+    let previous: number | undefined;
+    const step = (time: number) => {
+      shrinkFrame.current = undefined;
+      const element = viewport.current;
+      if (!element || !atBottom.current) {
+        applySpacerHeight(targetInset.current);
+        if (element) syncClampedScroll(element);
+        return;
+      }
+      const plan = planBottomInsetChange({
+        currentSpacer: currentSpacer.current,
+        targetSpacer: targetInset.current,
+        scrollHeight: element.scrollHeight,
+        clientHeight: element.clientHeight,
+        scrollTop: element.scrollTop,
+        positioned: positioned.current,
+        atBottom: atBottom.current,
+        reducedMotion,
+      });
+      if (plan.kind === "snap") {
+        applySpacerHeight(plan.spacer);
+        syncClampedScroll(element);
+        if (plan.follow) followBottom();
+        return;
+      }
+      const dt = previous === undefined ? 16 : Math.max(0, time - previous);
+      previous = time;
+      const remaining = plan.startSpacer - plan.targetSpacer;
+      const next = plan.targetSpacer + remaining * Math.exp(-dt / shrinkTau);
+      const settled = next - plan.targetSpacer <= 0.5;
+      applySpacerHeight(settled ? plan.targetSpacer : next);
+      const top = element.scrollTop;
+      followPos.current = top;
+      writtenScrollTop.current = top;
+      lastScrollTop.current = top;
+      if (!settled) shrinkFrame.current = requestAnimationFrame(step);
+    };
+    shrinkFrame.current = requestAnimationFrame(step);
+  }, [applySpacerHeight, followBottom, reducedMotion, syncClampedScroll]);
   const onVirtualizerChange = useCallback(() => {
     if (!syncingLayout.current) followBottom();
   }, [followBottom]);
@@ -202,43 +337,67 @@ export function ChatMessageList({
     atBottom.current = true;
     setAwayFromBottom(false);
     onBottomChange(true);
+    if (shrinkFrame.current !== undefined) {
+      cancelShrinkFrame();
+      applySpacerHeight(targetInset.current);
+    }
     followBottom();
-  }, [onBottomChange, followBottom]);
+  }, [applySpacerHeight, cancelShrinkFrame, onBottomChange, followBottom]);
   const setBottomInset = useCallback(
     (nextHeight: number) => {
       const height = Math.max(0, nextHeight);
-      const delta = height - bottomInset.current;
-      if (Math.abs(delta) < 0.01) return;
-      bottomInset.current = height;
-      if (spacer.current) spacer.current.style.height = `${height}px`;
+      if (Math.abs(height - targetInset.current) < 0.01) return;
+      targetInset.current = height;
       if (emptyContainer.current) emptyContainer.current.style.paddingBottom = `${20 + height}px`;
       if (jumpButton.current) jumpButton.current.style.bottom = `${height + 8}px`;
-      if (!positioned.current) return;
       const element = viewport.current;
-      if (!element || !atBottom.current) return;
-      const maxScroll = Math.max(0, element.scrollHeight - element.clientHeight);
-      if (delta > 0) {
-        // 输入区逐帧增高时与绘制同帧上推，避免横幅遮挡或迟滞抽搐。
-        const base =
-          followPos.current !== undefined && Math.abs(element.scrollTop - followPos.current) <= 1.5
-            ? followPos.current
-            : element.scrollTop;
-        const next = Math.min(maxScroll, base + delta);
-        followPos.current = next;
-        element.scrollTop = next;
-        writtenScrollTop.current = element.scrollTop;
-        lastScrollTop.current = element.scrollTop;
-        if (maxScroll - next < 0.5) cancelFollowFrame();
-      } else {
-        // 容器缩短触发浏览器同步钳制 scrollTop 时更新基准，避免 onScroll 误判成用户向上滚。
-        if (followPos.current !== undefined)
-          followPos.current = Math.min(followPos.current, maxScroll);
-        writtenScrollTop.current = element.scrollTop;
-        lastScrollTop.current = element.scrollTop;
-        if (maxScroll - element.scrollTop < 0.5) cancelFollowFrame();
+      if (!element) {
+        cancelShrinkFrame();
+        applySpacerHeight(height);
+        return;
       }
+      const plan = planBottomInsetChange({
+        currentSpacer: currentSpacer.current,
+        targetSpacer: height,
+        scrollHeight: element.scrollHeight,
+        clientHeight: element.clientHeight,
+        scrollTop: element.scrollTop,
+        positioned: positioned.current,
+        atBottom: atBottom.current,
+        reducedMotion,
+      });
+      if (plan.kind === "snap") {
+        cancelShrinkFrame();
+        applySpacerHeight(plan.spacer);
+        syncClampedScroll(element);
+        if (plan.follow) {
+          followBottom();
+        } else if (
+          positioned.current &&
+          atBottom.current &&
+          Math.max(0, element.scrollHeight - element.clientHeight) - element.scrollTop < 0.5
+        ) {
+          cancelFollowFrame();
+          followPos.current = element.scrollTop;
+        }
+        return;
+      }
+      cancelFollowFrame();
+      if (plan.startSpacer < currentSpacer.current) {
+        applySpacerHeight(plan.startSpacer);
+        syncClampedScroll(element);
+      }
+      startShrink();
     },
-    [cancelFollowFrame],
+    [
+      applySpacerHeight,
+      cancelFollowFrame,
+      cancelShrinkFrame,
+      followBottom,
+      reducedMotion,
+      startShrink,
+      syncClampedScroll,
+    ],
   );
   useImperativeHandle(ref, () => ({ scrollToBottom, setBottomInset }), [
     scrollToBottom,
@@ -249,7 +408,8 @@ export function ChatMessageList({
     if (!count || positioned.current) return;
     positioned.current = true;
     // 初次打开历史直接定位到底部（包含输入区占位），后续增量才平滑追随。
-    if (spacer.current) spacer.current.style.height = `${bottomInset.current}px`;
+    cancelShrinkFrame();
+    applySpacerHeight(targetInset.current);
     virtualizer.scrollToEnd();
     const element = viewport.current;
     if (element) {
@@ -259,7 +419,7 @@ export function ChatMessageList({
       writtenScrollTop.current = element.scrollTop;
       lastScrollTop.current = element.scrollTop;
     }
-  }, [count, virtualizer]);
+  }, [applySpacerHeight, cancelShrinkFrame, count, virtualizer]);
 
   useLayoutEffect(() => {
     if (!positioned.current) return;
@@ -269,13 +429,12 @@ export function ChatMessageList({
       // 追随滚动期间 virtualizer 会跳过新挂载行即时测量，队友拆分等变更也会延迟到下一帧 ResizeObserver；
       // 绘制前同步可见项真实高度，消除估算偏大或拆分导致的超调回弹。
       syncMountedSizes();
-      const maxScroll = Math.max(0, element.scrollHeight - element.clientHeight);
-      if (element.scrollTop < lastScrollTop.current) {
-        if (followPos.current !== undefined)
-          followPos.current = Math.min(followPos.current, element.scrollTop);
-        writtenScrollTop.current = element.scrollTop;
-        lastScrollTop.current = element.scrollTop;
+      if (shrinkFrame.current !== undefined) {
+        followBottom();
+        return;
       }
+      const maxScroll = Math.max(0, element.scrollHeight - element.clientHeight);
+      syncClampedScroll(element);
       if (maxScroll - element.scrollTop < 0.5) {
         cancelFollowFrame();
         followPos.current = element.scrollTop;
@@ -283,7 +442,7 @@ export function ChatMessageList({
       }
     }
     followBottom();
-  }, [cancelFollowFrame, entries, followBottom, syncMountedSizes]);
+  }, [cancelFollowFrame, entries, followBottom, syncClampedScroll, syncMountedSizes]);
 
   useEffect(() => {
     const element = viewport.current;
@@ -334,7 +493,7 @@ export function ChatMessageList({
           <div
             ref={emptyContainer}
             className="mx-auto w-full max-w-5xl pt-2"
-            style={{ paddingBottom: 20 + bottomInset.current }}
+            style={{ paddingBottom: 20 + targetInset.current }}
           >
             {emptyState}
           </div>
@@ -379,7 +538,7 @@ export function ChatMessageList({
                 );
               })}
             </div>
-            <div ref={spacer} aria-hidden="true" style={{ height: bottomInset.current }} />
+            <div ref={spacer} aria-hidden="true" style={{ height: currentSpacer.current }} />
           </>
         )}
       </ScrollAreaPane>
@@ -393,8 +552,8 @@ export function ChatMessageList({
               animate={{ opacity: 1, y: 0, scale: 1 }}
               exit={reducedMotion ? { opacity: 0 } : { opacity: 0, y: 6, scale: 0.96 }}
               transition={{ duration: reducedMotion ? 0 : 0.18, ease: pillEase }}
-              className="absolute right-7 z-30"
-              style={{ bottom: bottomInset.current + 8 }}
+              className={`${styles.jumpButton} absolute right-7 z-30`}
+              style={{ bottom: targetInset.current + 8 }}
             >
               <Button
                 className="rounded-full shadow-sm"

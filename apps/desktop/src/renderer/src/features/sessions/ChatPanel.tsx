@@ -10,7 +10,6 @@ import {
   useCallback,
   useEffect,
   useImperativeHandle,
-  useLayoutEffect,
   useMemo,
   useRef,
   useState,
@@ -224,46 +223,9 @@ function RoomChat({
     for (const id of roleMap.keys()) ids.add(id);
     return ids;
   }, [mentionTargets.data, player?.id, roleMap]);
-  const dockNode = useRef<HTMLDivElement | null>(null);
-  const trayNode = useRef<HTMLDivElement | null>(null);
-  // 底部常驻预留单行贴顶托盘高度（待提交条/队友思考提示），滑出与收回期间列表占位保持恒定零抖动。
-  const syncDockHeight = useCallback(() => {
-    const dockHeight = dockNode.current?.getBoundingClientRect().height ?? 0;
-    // trayNode 顶部有 pt-4 (16px) 给阴影留白；composerDock 自身含 12px 顶部渐隐区，扣除后对齐实际高度。
-    const trayHeight = Math.max(0, (trayNode.current?.getBoundingClientRect().height ?? 0) - 16);
-    const reserve = dockHeight > 0 ? Math.max(36, trayHeight - 12) : 0;
-    messageList.current?.setBottomInset(dockHeight + reserve);
+  const onBottomInsetChange = useCallback((height: number) => {
+    messageList.current?.setBottomInset(height);
   }, []);
-  const dockRef = useCallback(
-    (node: HTMLDivElement | null) => {
-      dockNode.current = node;
-      if (!node) return;
-      syncDockHeight();
-      const observer = new ResizeObserver(syncDockHeight);
-      observer.observe(node);
-      return () => {
-        observer.disconnect();
-        if (dockNode.current === node) dockNode.current = null;
-      };
-    },
-    [syncDockHeight],
-  );
-  const trayRef = useCallback(
-    (node: HTMLDivElement | null) => {
-      trayNode.current = node;
-      if (!node) return;
-      syncDockHeight();
-      const observer = new ResizeObserver(syncDockHeight);
-      observer.observe(node);
-      return () => {
-        observer.disconnect();
-        if (trayNode.current === node) trayNode.current = null;
-      };
-    },
-    [syncDockHeight],
-  );
-  // 直接同步底部占位节点，输入区托盘动画期间不触发 React 重渲染，与绘制同帧贴合。
-  useLayoutEffect(syncDockHeight);
 
   const announcedView = useRef(false);
   const onGateChangeRef = useRef(onGateChange);
@@ -432,8 +394,7 @@ function RoomChat({
               profile={profile}
               speech={speech}
               mentions={mentions}
-              dockRef={dockRef}
-              trayRef={trayRef}
+              onBottomInsetChange={onBottomInsetChange}
               relay={
                 relayActive
                   ? {
