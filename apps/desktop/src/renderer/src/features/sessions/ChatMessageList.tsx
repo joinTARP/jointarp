@@ -2,6 +2,7 @@ import { useVirtualizer } from "@tanstack/react-virtual";
 import { ArrowDown } from "lucide-react";
 import { AnimatePresence, motion, useReducedMotion } from "motion/react";
 import {
+  memo,
   useCallback,
   useEffect,
   useImperativeHandle,
@@ -73,7 +74,7 @@ export interface ChatMessageListHandle {
   setBottomInset: (height: number) => void;
 }
 
-export function ChatMessageList({
+export const ChatMessageList = memo(function ChatMessageList({
   ref,
   entries,
   renderMessage,
@@ -310,15 +311,19 @@ export function ChatMessageList({
     ? () => false
     : undefined;
   const syncMountedSizes = useCallback(() => {
+    // 两阶段先批量读 offsetHeight，再批量写 resizeItem，避免循环内读写交错引发强制同步回流。
+    const updates: Array<[number, number]> = [];
+    for (const item of virtualizer.getVirtualItems()) {
+      const node = virtualizer.elementsCache.get(item.key);
+      if (!node?.isConnected) continue;
+      const measured = node.offsetHeight;
+      if (virtualizer.itemSizeCache.get(item.key) !== measured)
+        updates.push([item.index, measured]);
+    }
+    if (!updates.length) return;
     syncingLayout.current = true;
     try {
-      for (const item of virtualizer.getVirtualItems()) {
-        const node = virtualizer.elementsCache.get(item.key);
-        if (!node?.isConnected) continue;
-        const measured = node.offsetHeight;
-        if (virtualizer.itemSizeCache.get(item.key) !== measured)
-          virtualizer.resizeItem(item.index, measured);
-      }
+      for (const [index, measured] of updates) virtualizer.resizeItem(index, measured);
     } finally {
       syncingLayout.current = false;
     }
@@ -570,4 +575,4 @@ export function ChatMessageList({
       </div>
     </>
   );
-}
+});

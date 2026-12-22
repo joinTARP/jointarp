@@ -16,7 +16,7 @@ import {
   type RoomMap,
   type TokenPortrait,
 } from "./map-model";
-import { mapUi, useMapUi, type MovementPlan, type PendingRoute } from "./map-ui";
+import { mapUi, useMapUiSelector, type MovementPlan, type PendingRoute } from "./map-ui";
 import { MapTerrain } from "./MapTerrain";
 
 function useLoadedImage(src: string | undefined, onError?: (src: string) => void) {
@@ -178,6 +178,7 @@ export default function MapCanvas({
   plan,
   planning = false,
   interactive = false,
+  maxFogResolution,
   onAddWaypoint,
   className,
 }: {
@@ -190,6 +191,7 @@ export default function MapCanvas({
   plan?: MovementPlan;
   planning?: boolean;
   interactive?: boolean;
+  maxFogResolution?: number;
   onAddWaypoint?: (point: MapPoint) => void;
   className?: string;
 }) {
@@ -208,8 +210,9 @@ export default function MapCanvas({
       y: (size.height - resource.height * scale) / 2,
     };
   }, [size.width, size.height, resource.width, resource.height]);
-  const ui = useMapUi(roomId);
-  const saved = ui.cameras[resource.id];
+  const saved = useMapUiSelector(roomId, (state) =>
+    interactive ? state.cameras[resource.id] : undefined,
+  );
   const camera = saved ? cameraTransform(saved, size) : fit;
   const setCamera = (next: { scale: number; x: number; y: number }) => {
     setPointer(undefined);
@@ -292,7 +295,14 @@ export default function MapCanvas({
           draggable={interactive}
           dragDistance={4}
           onMouseMove={(event) => {
-            if (planning && !dragging) setPointer(pointAtPointer(event.target.getStage()));
+            if (!planning || dragging) return;
+            const next = pointAtPointer(event.target.getStage());
+            setPointer((current) => {
+              if (!next && !current) return current;
+              if (next && current && next[0] === current[0] && next[1] === current[1])
+                return current;
+              return next;
+            });
           }}
           onMouseLeave={() => {
             setPointer(undefined);
@@ -312,7 +322,12 @@ export default function MapCanvas({
           onClick={handleClick}
         >
           <Layer listening={false}>
-            <MapTerrain key={`${roomId}:${resource.id}`} map={map} image={image} />
+            <MapTerrain
+              key={`${roomId}:${resource.id}`}
+              map={map}
+              image={image}
+              maxResolution={maxFogResolution}
+            />
             {last && previewPoint ? (
               <>
                 <Line
@@ -389,7 +404,19 @@ export default function MapCanvas({
                     fill={colors.fill}
                     stroke={colors.stroke}
                     interactive={interactive && !planning}
-                    onHover={(point) => setHover(point ? { name, ...point } : undefined)}
+                    onHover={(point) =>
+                      setHover((current) => {
+                        if (!point) return current ? undefined : current;
+                        if (
+                          current &&
+                          current.name === name &&
+                          Math.abs(current.x - point.x) < 2 &&
+                          Math.abs(current.y - point.y) < 2
+                        )
+                          return current;
+                        return { name, ...point };
+                      })
+                    }
                   />
                 );
               })}

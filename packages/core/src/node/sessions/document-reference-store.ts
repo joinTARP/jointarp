@@ -91,9 +91,27 @@ function store(directory: string): ReferenceStore {
   return current;
 }
 
+const typeFingerprints = new WeakMap<DocumentType, string>();
+
+function typeFingerprint(type: DocumentType): string {
+  let cached = typeFingerprints.get(type);
+  if (!cached) {
+    cached = createHash("sha256").update(JSON.stringify(type)).digest("hex");
+    typeFingerprints.set(type, cached);
+  }
+  return cached;
+}
+
 function fingerprint(document: ReferenceDocument): string {
   return createHash("sha256")
-    .update(JSON.stringify([3, document.documentType, document.computed, document.values]))
+    .update(
+      JSON.stringify([
+        4,
+        typeFingerprint(document.documentType),
+        document.computed,
+        document.values,
+      ]),
+    )
     .digest("hex");
 }
 

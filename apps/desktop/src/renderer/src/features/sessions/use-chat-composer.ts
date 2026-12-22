@@ -9,7 +9,7 @@ import { parseMentionRefs } from "@jointarp/core/shared/mentions";
 import type { ChatActivitySnapshot } from "@jointarp/core/shared/room-state";
 import { useCallback, useEffect, useRef, useState } from "react";
 
-import { mapUi, useMapUi } from "../maps/map-ui";
+import { mapUi, useMapUiSelector } from "../maps/map-ui";
 import { errorMessage, type GameClient } from "./game-client";
 import {
   draftText,
@@ -74,7 +74,7 @@ export function useChatComposer({
   const [convertingMessageId, setConvertingMessageId] = useState<string | null>(null);
   const convertLock = useRef(false);
   const [failedSends, setFailedSends] = useState<SendInput[]>([]);
-  const plan = useMapUi(roomId).plan;
+  const plan = useMapUiSelector(roomId, (state) => state.plan);
   const draftRetryPayload = failedSends.find(
     (item) =>
       item.text === currentText.trim() &&
@@ -386,22 +386,25 @@ export function useChatComposer({
     }
   }
 
-  async function convertToChat(messageId: string) {
-    if (!player || convertLock.current || continueLock.current) return;
-    convertLock.current = true;
-    setConvertingMessageId(messageId);
-    reportError("");
-    const signal = actions.requestSignal();
-    try {
-      const message = await client.chat.convertToChat({ roomId, messageId }, { signal });
-      if (!signal?.aborted) actions.acceptMessage(message);
-    } catch (reason) {
-      if (!signal?.aborted) reportError(`改为聊天失败：${errorMessage(reason)}`);
-    } finally {
-      convertLock.current = false;
-      if (!signal?.aborted) setConvertingMessageId(null);
-    }
-  }
+  const convertToChat = useCallback(
+    async (messageId: string) => {
+      if (!playerId || convertLock.current || continueLock.current) return;
+      convertLock.current = true;
+      setConvertingMessageId(messageId);
+      reportError("");
+      const signal = actions.requestSignal();
+      try {
+        const message = await client.chat.convertToChat({ roomId, messageId }, { signal });
+        if (!signal?.aborted) actions.acceptMessage(message);
+      } catch (reason) {
+        if (!signal?.aborted) reportError(`改为聊天失败：${errorMessage(reason)}`);
+      } finally {
+        convertLock.current = false;
+        if (!signal?.aborted) setConvertingMessageId(null);
+      }
+    },
+    [actions, client, playerId, reportError, roomId],
+  );
 
   const actOnRun = useCallback(
     async (messageId: string) => {

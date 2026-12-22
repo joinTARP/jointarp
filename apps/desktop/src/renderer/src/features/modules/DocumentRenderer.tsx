@@ -27,7 +27,7 @@ export function DocumentRenderer({
   useLayoutEffect(() => {
     registerDocumentRenderers();
     ref.current!.input = { layout, context, runtime };
-  });
+  }, [layout, context, runtime]);
   useLayoutEffect(() => {
     const element = ref.current!;
     const listener = (event: Event) => {

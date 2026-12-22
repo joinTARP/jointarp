@@ -261,6 +261,22 @@ export const MessageEntry = memo(function MessageEntry(props: MessageEntryProps)
       ),
     [roles],
   );
+  const segments = useMemo(() => {
+    if (message.kind !== "assistant" || message.companionId) return [];
+    if (message.internal && message.status === "running") return [];
+    const sources = visibleAgentMessages(message).map((item) =>
+      item.content
+        .filter((part) => part.type === "text")
+        .map((part) => part.text)
+        .join(""),
+    );
+    return sources.flatMap((text, index) =>
+      parseNarrative(text, playerCharacterNames, playerCharacterPaths).map((segment) => ({
+        ...segment,
+        renderKey: `${index}:${segment.key}`,
+      })),
+    );
+  }, [message, playerCharacterNames, playerCharacterPaths]);
   if (message.kind !== "assistant") return <MessageSegment {...props} />;
   if (message.companionId) {
     // 队友已结束时由后端落盘字段权威渲染；包成单元素数组以复用流式态 key="chat"，避免结束瞬间卸载重建。
@@ -282,12 +298,7 @@ export const MessageEntry = memo(function MessageEntry(props: MessageEntryProps)
       : undefined;
     if (!chatBody && !actionBody)
       return [
-        <MessageSegment
-          {...props}
-          key="chat"
-          message={{ ...message, chatOnly: undefined }}
-          textOverride=""
-        />,
+        <MessageSegment {...props} key="chat" chatOnlyOverride={undefined} textOverride="" />,
       ];
     if (chatBody && actionBody)
       return [
@@ -295,7 +306,8 @@ export const MessageEntry = memo(function MessageEntry(props: MessageEntryProps)
           {...props}
           key="chat"
           speechId={`${props.speechId}:chat`}
-          message={{ ...message, status: "complete", chatOnly: true }}
+          settled
+          chatOnlyOverride
           textOverride={chatBody}
           detailsMessage={props.detailsMessage}
         />,
@@ -303,7 +315,7 @@ export const MessageEntry = memo(function MessageEntry(props: MessageEntryProps)
           {...props}
           key="action"
           speechId={`${props.speechId}:action`}
-          message={{ ...message, chatOnly: false }}
+          chatOnlyOverride={false}
           grouped={false}
           textOverride={actionBody}
           detailsMessage={undefined}
@@ -315,7 +327,7 @@ export const MessageEntry = memo(function MessageEntry(props: MessageEntryProps)
           {...props}
           key="chat"
           speechId={`${props.speechId}:action`}
-          message={{ ...message, chatOnly: false }}
+          chatOnlyOverride={false}
           textOverride={actionBody}
         />,
       ];
@@ -324,7 +336,7 @@ export const MessageEntry = memo(function MessageEntry(props: MessageEntryProps)
         {...props}
         key="chat"
         speechId={`${props.speechId}:chat`}
-        message={{ ...message, chatOnly: true }}
+        chatOnlyOverride
         textOverride={chatBody}
       />,
     ];
@@ -332,18 +344,6 @@ export const MessageEntry = memo(function MessageEntry(props: MessageEntryProps)
   // 开场初始化复用普通主持消息的等待与运行状态，不把内部回复当作剧情展示。
   if (message.internal && message.status === "running")
     return <MessageSegment {...props} textOverride="" />;
-  const sources = visibleAgentMessages(message).map((item) =>
-    item.content
-      .filter((part) => part.type === "text")
-      .map((part) => part.text)
-      .join(""),
-  );
-  const segments = sources.flatMap((text, index) =>
-    parseNarrative(text, playerCharacterNames, playerCharacterPaths).map((segment) => ({
-      ...segment,
-      renderKey: `${index}:${segment.key}`,
-    })),
-  );
   // 首字沿用等待行的实例，避免头像与正文卸载重建、丢失流式缓冲。
   if (!segments.length) return [<MessageSegment key="0:0" {...props} textOverride="" />];
   return segments.map((segment, index) => (
@@ -351,7 +351,7 @@ export const MessageEntry = memo(function MessageEntry(props: MessageEntryProps)
       {...props}
       key={segment.renderKey}
       speechId={`${props.speechId}:${segment.renderKey}`}
-      message={index === segments.length - 1 ? message : { ...message, status: "complete" }}
+      settled={index < segments.length - 1}
       speaker={segment}
       textOverride={segment.text}
       detailsMessage={index === 0 ? props.detailsMessage : undefined}
@@ -370,6 +370,8 @@ const MessageSegment = memo(function MessageSegment({
   detailsMessage,
   speaker,
   textOverride,
+  settled = false,
+  chatOnlyOverride,
   hostName,
   hostAvatar,
   resolveNpcPortrait,
@@ -383,13 +385,18 @@ const MessageSegment = memo(function MessageSegment({
 }: MessageEntryProps & {
   speaker?: NarrativeSegment;
   textOverride?: string;
+  settled?: boolean;
+  chatOnlyOverride?: boolean;
 }) {
   const companionMessage =
     message.kind === "assistant" && message.companionId ? message : undefined;
+  const effectiveStatus = settled ? "complete" : message.status;
+  const effectiveChatOnly =
+    chatOnlyOverride !== undefined ? chatOnlyOverride : companionMessage?.chatOnly;
   const speechSource = textOverride ?? chatText(message);
   const live =
-    (message.kind === "assistant" || message.kind === "scripted") && message.status === "running";
-  const buffered = useFrameText(speechSource, live, !live && message.status !== "complete");
+    (message.kind === "assistant" || message.kind === "scripted") && effectiveStatus === "running";
+  const buffered = useFrameText(speechSource, live, !live && effectiveStatus !== "complete");
   const revealing = buffered !== speechSource;
   const text = buffered;
   const npc = speaker?.kind === "npc";
@@ -402,7 +409,7 @@ const MessageSegment = memo(function MessageSegment({
     !message.companionId &&
     message.retryable === true &&
     Boolean(message.inputBatch) &&
-    ["failed", "interrupted"].includes(message.status) &&
+    ["failed", "interrupted"].includes(effectiveStatus) &&
     Boolean(onRetry);
   const host = (message.kind === "assistant" && !npc && !companion) || scriptedHost;
   const roles = useContext(PlayerRolesContext);
@@ -541,8 +548,7 @@ const MessageSegment = memo(function MessageSegment({
                   待提交给主持人
                 </span>
               ) : null}
-              {(message.kind === "player" && !message.chatOnly) ||
-              companionMessage?.chatOnly === false ? (
+              {(message.kind === "player" && !message.chatOnly) || effectiveChatOnly === false ? (
                 <Tooltip content="行动 · 交给主持裁定">
                   <span
                     role="img"
@@ -586,7 +592,7 @@ const MessageSegment = memo(function MessageSegment({
               aria-busy={live}
               className="[&_a]:text-ring [&_pre]:bg-muted text-foreground [&_blockquote]:border-border [&_blockquote]:bg-muted [&_strong]:text-foreground min-h-7 space-y-3 text-[15px] leading-7 break-words [&_a]:underline [&_blockquote]:rounded-r-md [&_blockquote]:border-l-2 [&_blockquote]:px-4 [&_blockquote]:py-1 [&_h1]:text-2xl [&_h1]:font-semibold [&_h2]:text-xl [&_h2]:font-semibold [&_h3]:font-semibold [&_img]:max-h-96 [&_img]:rounded-xl [&_li]:ml-5 [&_ol]:list-decimal [&_p]:my-2 [&_p:first-child]:mt-0 [&_p:last-child]:mb-0 [&_pre]:overflow-auto [&_pre]:rounded-lg [&_pre]:p-3 [&_strong]:font-semibold [&_ul]:list-disc"
             >
-              {message.status === "queued" ? (
+              {effectiveStatus === "queued" ? (
                 <p className="text-muted-foreground">等待响应…</p>
               ) : (live || revealing) && !text.trim() ? (
                 <WaitingLine host={host} />
@@ -616,12 +622,12 @@ const MessageSegment = memo(function MessageSegment({
               ) : null}
             </>
           ) : null}
-          {message.status !== "complete" && message.status !== "queued" && !live ? (
+          {effectiveStatus !== "complete" && effectiveStatus !== "queued" && !live ? (
             <div
               role="status"
               className="text-muted-foreground mt-1 flex flex-wrap items-center gap-2 text-xs"
             >
-              <span>{message.error || statusLabels[message.status]}</span>
+              <span>{message.error || statusLabels[effectiveStatus]}</span>
               {retryable ? (
                 <Button
                   type="button"
@@ -643,7 +649,7 @@ const MessageSegment = memo(function MessageSegment({
   );
 });
 
-function MessagePortrait({
+const MessagePortrait = memo(function MessagePortrait({
   roomId,
   host,
   assistant,
@@ -690,4 +696,4 @@ function MessagePortrait({
       )}
     </span>
   );
-}
+});

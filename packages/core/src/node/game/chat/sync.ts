@@ -30,6 +30,8 @@ type SyncContext = Pick<ChatContext, "root" | "state" | "store" | "activity" | "
   inputs: ChatInputBatches;
   launch: Pick<ChatLaunch, "syncLaunch">;
   mentions: Pick<ChatMentionQueue, "hasPending">;
+  onRoomActive?: (roomId: string) => void;
+  onRoomIdle?: (roomId: string) => void;
 };
 
 /** 房间投影与订阅生命周期。 */
@@ -210,6 +212,7 @@ export class ChatSync {
       }),
     );
     const releaseViewer = this.context.activity.retainPlayer(state, player);
+    this.context.onRoomActive?.(input.roomId);
     notifyRoomChanged(roomDirectoryForDatabase(state.db));
     const delivery = new RoomDeliveryWindow();
     this.deliveries.set(delivery.id, {
@@ -239,7 +242,15 @@ export class ChatSync {
         this.projection(state).playerProjections.delete(player.id);
         notifyRoomChanged(roomDirectoryForDatabase(state.db));
       }
+      if (!this.hasSubscribers(input.roomId)) this.context.onRoomIdle?.(input.roomId);
     }
+  }
+
+  hasSubscribers(roomId: string): boolean {
+    for (const delivery of this.deliveries.values()) {
+      if (delivery.roomId === roomId) return true;
+    }
+    return false;
   }
 
   acknowledgeRoom(

@@ -18,6 +18,12 @@ export function notifyRoomChanged(directory: string) {
   room.generation++;
   for (const listener of room.listeners) listener();
 }
+/** 仅唤醒订阅者推送增量聊天事件，不递增房间状态代数、不触发全量投影。 */
+export function wakeRoomSubscribers(directory: string) {
+  const room = rooms.get(directory);
+  if (!room) return;
+  for (const listener of room.listeners) listener();
+}
 function releaseUnused(directory: string) {
   const room = rooms.get(directory);
   if (room && !room.owners && !room.listeners.size) rooms.delete(directory);

@@ -16,7 +16,7 @@ import { useMemo, useSyncExternalStore } from "react";
 import { desktopRpc } from "../../desktop-rpc";
 import { localRoomModuleLoader } from "../sessions/local-room-module";
 import { roomConnection } from "../sessions/room-connection";
-import { roomDocuments, useRoomReplica } from "../sessions/use-room-state";
+import { roomEntitiesDocuments, useRoomReplicaSelector } from "../sessions/use-room-state";
 import type { MovementPlan } from "./map-ui";
 
 export interface RoomMap {
@@ -38,10 +38,28 @@ export function useRoomMaps(roomId: string) {
     connection.subscribe,
     () => connection.getSnapshot().resources,
   )?.maps;
-  const replica = useRoomReplica(roomId);
-  const section = replica?.sections.map;
-  const viewerId = replica?.sections.viewerId;
-  const documents = replica ? roomDocuments(replica) : undefined;
+  const slice = useRoomReplicaSelector(
+    roomId,
+    (replica) =>
+      replica
+        ? {
+            section: replica.sections.map,
+            viewerId: replica.sections.viewerId,
+            entities: replica.entities,
+          }
+        : undefined,
+    (a, b) =>
+      a === b ||
+      (a !== undefined &&
+        b !== undefined &&
+        a.section === b.section &&
+        a.viewerId === b.viewerId &&
+        a.entities === b.entities),
+  );
+  const section = slice?.section;
+  const viewerId = slice?.viewerId;
+  const entities = slice?.entities;
+  const documents = entities ? roomEntitiesDocuments(entities) : undefined;
   return useMemo(() => {
     const maps: RoomMap[] = [];
     for (const view of section?.maps ?? []) {
@@ -52,7 +70,7 @@ export function useRoomMaps(roomId: string) {
       (documents ?? []).map((document) => [documentIdentity(document.path), document.title]),
     );
     const portraits = new Map(
-      Object.values(replica?.entities ?? {}).map((entity) => [
+      Object.values(entities ?? {}).map((entity) => [
         documentIdentity(entity.document.path),
         {
           path: entity.document.path,
@@ -79,15 +97,49 @@ export function useRoomMaps(roomId: string) {
       tokenPortrait: (token: MapTokenView) =>
         token.document ? portraits.get(token.document) : undefined,
     };
-  }, [resources, section, viewerId, documents, replica]);
+  }, [resources, section, viewerId, documents, entities]);
+}
+
+const resourceWallSegmentsCache = new WeakMap<MapResource, Segment[]>();
+const viewKnownWallsCache = new WeakMap<MapView, { resource: MapResource; segments: Segment[] }>();
+const viewExplorationCache = new WeakMap<
+  MapView,
+  {
+    resource: MapResource;
+    grid: ReturnType<typeof explorationGrid>;
+    bits: Uint8Array;
+  }
+>();
+
+function cachedResourceWalls(resource: MapResource): Segment[] {
+  let cached = resourceWallSegmentsCache.get(resource);
+  if (!cached) {
+    cached = resource.walls.flatMap((points) => polylineSegments(points));
+    resourceWallSegmentsCache.set(resource, cached);
+  }
+  return cached;
 }
 
 /** 玩家可知的阻挡：配置的墙与尚未揭示的秘门。 */
 export function knownWalls(resource: MapResource, view: MapView): Segment[] {
-  return [
-    ...resource.walls.flatMap((points) => polylineSegments(points)),
-    ...view.barriers.map(([a, b]) => ({ a, b })),
-  ];
+  const cached = viewKnownWallsCache.get(view);
+  if (cached && cached.resource === resource) return cached.segments;
+  const base = cachedResourceWalls(resource);
+  const segments = view.barriers.length
+    ? [...base, ...view.barriers.map(([a, b]) => ({ a, b }))]
+    : base;
+  viewKnownWallsCache.set(view, { resource, segments });
+  return segments;
+}
+
+function cachedExploration(resource: MapResource, view: MapView) {
+  const cached = viewExplorationCache.get(view);
+  if (cached && cached.resource === resource) return cached;
+  const grid = explorationGrid(resource);
+  const bits = decodeExploration(view.explored, grid);
+  const entry = { resource, grid, bits };
+  viewExplorationCache.set(view, entry);
+  return entry;
 }
 
 export function unitLabel(resource: MapResource) {
@@ -105,8 +157,8 @@ export function summarizePlan(map: RoomMap, plan: MovementPlan): PlanSummary | u
   const token = map.view.tokens.find((item) => item.id === plan.token);
   if (!token) return undefined;
   const path: MapPoint[] = [token.at, ...plan.waypoints];
-  const grid = explorationGrid(map.resource);
-  const explore = !isExplored(decodeExploration(map.view.explored, grid), grid, path.at(-1)!);
+  const { grid, bits } = cachedExploration(map.resource, map.view);
+  const explore = !isExplored(bits, grid, path.at(-1)!);
   return {
     path,
     length: explore ? null : round(measurePath(map.resource.grid, path).total),

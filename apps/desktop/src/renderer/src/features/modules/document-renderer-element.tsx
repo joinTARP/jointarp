@@ -90,7 +90,24 @@ export function registerDocumentRenderers() {
         target.classList.toggle("dark", document.documentElement.classList.contains("dark"));
       copyStyles();
       theme();
-      const stylesObserver = new MutationObserver(copyStyles);
+      const isStyleNode = (node: Node): boolean =>
+        node instanceof HTMLElement &&
+        (node.tagName === "STYLE" ||
+          (node.tagName === "LINK" && node.getAttribute("rel") === "stylesheet"));
+      const stylesObserver = new MutationObserver((records) => {
+        const relevant = records.some((record) => {
+          if (record.type === "childList") {
+            return (
+              Array.from(record.addedNodes).some(isStyleNode) ||
+              Array.from(record.removedNodes).some(isStyleNode)
+            );
+          }
+          const target =
+            record.target.nodeType === Node.TEXT_NODE ? record.target.parentNode : record.target;
+          return Boolean(target && isStyleNode(target));
+        });
+        if (relevant) copyStyles();
+      });
       stylesObserver.observe(document.head, {
         childList: true,
         subtree: true,

@@ -7,7 +7,7 @@ import { desktopRpc } from "../../desktop-rpc";
 import { localRoomModuleLoader } from "./local-room-module";
 import { roomConnection } from "./room-connection";
 import { roomDocumentPlaceholder, type RoomDocumentErrorFallback } from "./room-document";
-import { useRoomReplica } from "./use-room-state";
+import { useRoomReplicaSelector } from "./use-room-state";
 
 export default function LiveRoomDocument({
   roomId,
@@ -22,22 +22,39 @@ export default function LiveRoomDocument({
   errorFallback?: RoomDocumentErrorFallback;
   pendingFallback?: ReactNode;
 }) {
-  const replica = useRoomReplica(roomId);
-  const entity =
-    (document.id && replica?.entities[document.id]) ||
-    Object.values(replica?.entities ?? {}).find((item) => item.document.path === document.path);
-  if (!entity)
-    return !replica && pendingFallback !== undefined
+  const target = useRoomReplicaSelector(
+    roomId,
+    (replica) => {
+      if (!replica) return null;
+      const entity =
+        (document.id && replica.entities[document.id]) ||
+        Object.values(replica.entities).find((item) => item.document.path === document.path);
+      return {
+        viewerId: replica.sections.viewerId,
+        documentRevision: replica.documentRevision,
+        entity,
+      };
+    },
+    (a, b) =>
+      a === b ||
+      (a !== null &&
+        b !== null &&
+        a.viewerId === b.viewerId &&
+        a.documentRevision === b.documentRevision &&
+        a.entity === b.entity),
+  );
+  if (!target?.entity)
+    return !target && pendingFallback !== undefined
       ? pendingFallback
-      : children(roomDocumentPlaceholder(document, !!replica));
+      : children(roomDocumentPlaceholder(document, Boolean(target)));
   return (
     <EntityDocument
-      key={JSON.stringify([roomId, replica!.sections.viewerId, entity.id])}
+      key={JSON.stringify([roomId, target.viewerId, target.entity.id])}
       roomId={roomId}
-      viewerId={replica!.sections.viewerId}
+      viewerId={target.viewerId}
       document={document}
-      entity={entity}
-      version={replica!.documentRevision}
+      entity={target.entity}
+      version={target.documentRevision}
       errorFallback={errorFallback}
       pendingFallback={pendingFallback}
     >

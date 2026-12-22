@@ -1,7 +1,10 @@
+import { lstatSync } from "node:fs";
+
 import { Kysely, SqliteDialect, sql, type Compilable, type Generated } from "kysely";
 import { Migrator } from "kysely/migration";
 
 import { chatMessagesMigration } from "./migrations/001-chat-messages";
+import { chatIndexesMigration } from "./migrations/002-chat-indexes";
 import { SqliteDatabase, type SqliteOptions } from "./sqlite";
 
 interface SessionSchema {
@@ -36,6 +39,7 @@ export function chatField<T = string>(path: string) {
 /** Kysely 构建 SQL，内置 SQLite 同步执行，业务事务中不引入异步让出。 */
 export class SessionDatabase {
   private static migrations = new Map<string, Promise<void>>();
+  private static migratedFiles = new Map<string, string>();
   private readonly closeListeners = new Set<() => void>();
   readonly sqlite: SqliteDatabase;
   readonly query: Kysely<SessionSchema>;
@@ -47,12 +51,29 @@ export class SessionDatabase {
     });
   }
 
+  private static fileIdentity(path: string): string | undefined {
+    if (path === ":memory:") return undefined;
+    try {
+      const stat = lstatSync(path);
+      return `${stat.dev}:${stat.ino}`;
+    } catch {
+      return undefined;
+    }
+  }
+
   async migrate() {
     // 同进程打开同一文件时共用迁移任务，避免同步 SQLite 锁等待阻塞另一连接的异步提交。
     const path = this.sqlite.name;
+    const identity = SessionDatabase.fileIdentity(path);
+    if (identity && SessionDatabase.migratedFiles.get(path) === identity) return;
     const pending = SessionDatabase.migrations.get(path);
     if (pending) return pending;
-    const migration = this.applyMigrations().finally(() => SessionDatabase.migrations.delete(path));
+    const migration = this.applyMigrations()
+      .then(() => {
+        const nextIdentity = SessionDatabase.fileIdentity(path);
+        if (nextIdentity) SessionDatabase.migratedFiles.set(path, nextIdentity);
+      })
+      .finally(() => SessionDatabase.migrations.delete(path));
     SessionDatabase.migrations.set(path, migration);
     return migration;
   }
@@ -60,7 +81,12 @@ export class SessionDatabase {
   private async applyMigrations() {
     const migrator = new Migrator({
       db: this.query,
-      provider: { getMigrations: async () => ({ "001-chat-messages": chatMessagesMigration }) },
+      provider: {
+        getMigrations: async () => ({
+          "001-chat-messages": chatMessagesMigration,
+          "002-chat-indexes": chatIndexesMigration,
+        }),
+      },
     });
     if ((await migrator.getMigrations()).every((migration) => migration.executedAt)) return;
     // Kysely 的 SQLite 迁移默认不包事务；将结构与迁移记录一并提交，失败时全部回滚。

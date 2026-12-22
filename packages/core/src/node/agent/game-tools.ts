@@ -1,3 +1,4 @@
+import { AsyncLocalStorage } from "node:async_hooks";
 import { basename, dirname, join } from "node:path";
 
 import type { ToolDefinition } from "@earendil-works/pi-coding-agent";
@@ -43,10 +44,16 @@ function output(value: unknown) {
   };
 }
 
-async function withDatabase<T>(
-  room: string,
-  fn: (db: Awaited<ReturnType<typeof openSessionDatabase>>) => Promise<T>,
-) {
+type SessionDb = Awaited<ReturnType<typeof openSessionDatabase>>;
+const activeToolDatabase = new AsyncLocalStorage<{
+  room: string;
+  db: SessionDb;
+  types?: ReturnType<typeof storedTypes>;
+}>();
+
+async function withDatabase<T>(room: string, fn: (db: SessionDb) => Promise<T>) {
+  const scoped = activeToolDatabase.getStore();
+  if (scoped && scoped.room === room) return fn(scoped.db);
   const db = await openSessionDatabase(dirname(room), basename(room));
   try {
     return await fn(db);
@@ -64,8 +71,11 @@ export async function createGameTools(
     gameRoot,
     async (path) =>
       withDatabase(room, async (db) => {
+        const scoped = activeToolDatabase.getStore();
+        const types =
+          scoped && scoped.room === room ? (scoped.types ??= storedTypes(db)) : storedTypes(db);
         const type = /\.(json|toml|md)$/iu.test(path)
-          ? storedTypes(db).find((type) => type.id === documentTypeId(path))
+          ? types.find((type) => type.id === documentTypeId(path))
           : undefined;
         if (!type) return undefined;
         const { body, ...fields } = parseDocumentContent(
@@ -83,13 +93,14 @@ export async function createGameTools(
   const tools = filesystem.filter((tool) => tool.name !== "read");
   const grep = tools.find((tool) => tool.name === "grep")!;
   const search = grep.execute;
-  grep.execute = async (id, params, ...rest) => {
-    const input = z.object({ path: z.string().optional() }).passthrough().parse(params);
-    const path = input.path
-      ? await withDatabase(room, async (db) => resolveGameReadPath(db, gameRoot, input.path!))
-      : undefined;
-    return search(id, path !== undefined ? { ...input, path: path || "." } : params, ...rest);
-  };
+  grep.execute = async (id, params, ...rest) =>
+    withDatabase(room, async (db) =>
+      activeToolDatabase.run({ room, db }, async () => {
+        const input = z.object({ path: z.string().optional() }).passthrough().parse(params);
+        const path = input.path ? resolveGameReadPath(db, gameRoot, input.path) : undefined;
+        return search(id, path !== undefined ? { ...input, path: path || "." } : params, ...rest);
+      }),
+    );
   tools.unshift({
     name: "read",
     label: "读取本局文件",

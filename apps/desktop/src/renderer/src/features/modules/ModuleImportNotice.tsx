@@ -17,10 +17,15 @@ export function ModuleImportNotice() {
   const pathname = useRouterState({ select: (state) => state.location.pathname });
   const reference = pathname.startsWith("/reference/");
   const navigate = useNavigate();
+  const inGame = pathname.startsWith("/game/");
   const query = useQuery({
     ...desktopOrpc.modules.importState.queryOptions(),
     enabled: !reference,
-    refetchInterval: 1000,
+    refetchInterval: (current) => {
+      const status = current.state.data?.status;
+      if (status && status !== "idle") return 1000;
+      return inGame ? 10_000 : 3000;
+    },
   });
   const state = query.data;
   const handled = useRef(0);

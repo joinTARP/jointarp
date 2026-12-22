@@ -13,7 +13,7 @@ import { z } from "zod";
 
 import { gameReadableEntries } from "../sessions/game-file-access";
 import { overlayPath, overlayEntries } from "../sessions/game-overlay";
-import { loadQuickJS } from "./quickjs";
+import { loadQuickJS, type QuickJSHandle } from "./quickjs";
 
 const MAX_FILE_BYTES = 5 * 1024 * 1024;
 const MAX_FIND_ENTRIES = 10_000;
@@ -74,15 +74,33 @@ export async function createModuleTools(
       const current = await statPath(actual);
       if (current.ino !== stat.ino || current.dev !== stat.dev) throw new Error("文件发生变化");
 
-      const buffer = Buffer.alloc(MAX_FILE_BYTES + 1);
-      let size = 0;
-      while (size < buffer.length) {
-        const { bytesRead } = await file.read(buffer, size, buffer.length - size, size);
-        if (!bytesRead) break;
-        size += bytesRead;
+      const initialCap = Math.min(stat.size + 1, MAX_FILE_BYTES + 1);
+      const chunks: Buffer[] = [];
+      let total = 0;
+      let nextCap = Math.max(initialCap, 1);
+      while (total <= MAX_FILE_BYTES) {
+        const chunk = Buffer.allocUnsafe(nextCap);
+        let filled = 0;
+        while (filled < chunk.length) {
+          const { bytesRead } = await file.read(
+            chunk,
+            filled,
+            chunk.length - filled,
+            total + filled,
+          );
+          if (!bytesRead) break;
+          filled += bytesRead;
+        }
+        if (filled) {
+          chunks.push(filled === chunk.length ? chunk : chunk.subarray(0, filled));
+          total += filled;
+        }
+        if (filled < chunk.length) break;
+        if (total > MAX_FILE_BYTES) throw new Error("文件超过 5 MiB 限制");
+        nextCap = Math.min(64 * 1024, MAX_FILE_BYTES + 1 - total);
       }
-      if (size > MAX_FILE_BYTES) throw new Error("文件超过 5 MiB 限制");
-      return buffer.subarray(0, size);
+      if (total > MAX_FILE_BYTES) throw new Error("文件超过 5 MiB 限制");
+      return chunks.length === 1 ? chunks[0]! : Buffer.concat(chunks, total);
     } finally {
       await file.close();
     }
@@ -191,63 +209,99 @@ export async function createModuleTools(
       const pending = [directory];
       const output: string[] = [];
       const limit = Math.max(1, Math.min(input.limit ?? 100, 1000));
-      const pattern = input.literal
-        ? input.pattern.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")
-        : input.pattern;
-      const { quickJS, shouldInterruptAfterDeadline } = await loadQuickJS();
-      let visited = 0;
-      while (pending.length && output.length < limit && visited++ < MAX_FIND_ENTRIES) {
-        signal?.throwIfAborted();
-        const path = pending.pop()!;
-        const stat = await statPath(path);
-        if (stat.isSymbolicLink()) continue;
-        if (stat.isDirectory()) {
-          for (const entry of await entriesAt(path, files))
-            if (
-              entry.name !== ".git" &&
-              entry.name !== "node_modules" &&
-              (entry.isDirectory() || entry.isFile())
-            )
-              pending.push(resolve(path, entry.name));
-          continue;
-        }
-        const name = relative(root, path).split(sep).join("/");
-        if (
-          !stat.isFile() ||
-          !/\.(json|toml|md|txt|ya?ml)$/iu.test(name) ||
-          (input.glob && !matchesGlob(input.glob, name))
-        )
-          continue;
-        const lines = (await read(path, files)).toString("utf8").split(/\r?\n/u);
-        // 模组文本与搜索正则都不可信，限制正则运行时间，避免阻塞主进程。
-        const matches: number[] = JSON.parse(
-          String(
-            quickJS.evalCode(
-              `JSON.stringify((() => {
-          const expression = new RegExp(${JSON.stringify(pattern)}, ${JSON.stringify(input.ignoreCase ? "i" : "")});
-          const lines = ${JSON.stringify(lines)};
-          const matches = [];
-          for (let i = 0; i < lines.length && matches.length < ${limit}; i++) if (expression.test(lines[i])) matches.push(i);
-          return matches;
-        })())`,
-              {
-                shouldInterrupt: shouldInterruptAfterDeadline(Date.now() + 200),
-                memoryLimitBytes: 64 * 1024 * 1024,
-              },
-            ),
-          ),
+      let runtime:
+        | ReturnType<Awaited<ReturnType<typeof loadQuickJS>>["quickJS"]["newRuntime"]>
+        | undefined;
+      let context: ReturnType<NonNullable<typeof runtime>["newContext"]> | undefined;
+      let testFn: QuickJSHandle | undefined;
+      let shouldInterruptAfterDeadline:
+        | Awaited<ReturnType<typeof loadQuickJS>>["shouldInterruptAfterDeadline"]
+        | undefined;
+      const literalNeedle = input.literal
+        ? input.ignoreCase
+          ? input.pattern.toLowerCase()
+          : input.pattern
+        : undefined;
+      if (!input.literal) {
+        const loaded = await loadQuickJS();
+        shouldInterruptAfterDeadline = loaded.shouldInterruptAfterDeadline;
+        runtime = loaded.quickJS.newRuntime();
+        runtime.setMemoryLimit(64 * 1024 * 1024);
+        context = runtime.newContext();
+        const compileResult = context.evalCode(
+          `(() => {
+            const expression = new RegExp(${JSON.stringify(input.pattern)}, ${JSON.stringify(input.ignoreCase ? "i" : "")});
+            return (line) => expression.test(line);
+          })()`,
         );
-        for (const i of matches) {
-          if (output.length < limit) {
-            const context = Math.min(5, Math.max(0, input.context ?? 0));
-            for (
-              let j = Math.max(0, i - context);
-              j <= Math.min(lines.length - 1, i + context) && output.length < limit;
-              j++
-            )
-              output.push(`${name}:${j + 1}: ${lines[j].slice(0, 500)}`);
+        testFn = context.unwrapResult(compileResult);
+      }
+      try {
+        let visited = 0;
+        while (pending.length && output.length < limit && visited++ < MAX_FIND_ENTRIES) {
+          signal?.throwIfAborted();
+          const path = pending.pop()!;
+          const stat = await statPath(path);
+          if (stat.isSymbolicLink()) continue;
+          if (stat.isDirectory()) {
+            for (const entry of await entriesAt(path, files))
+              if (
+                entry.name !== ".git" &&
+                entry.name !== "node_modules" &&
+                (entry.isDirectory() || entry.isFile())
+              )
+                pending.push(resolve(path, entry.name));
+            continue;
+          }
+          const name = relative(root, path).split(sep).join("/");
+          if (
+            !stat.isFile() ||
+            !/\.(json|toml|md|txt|ya?ml)$/iu.test(name) ||
+            (input.glob && !matchesGlob(input.glob, name))
+          )
+            continue;
+          const lines = (await read(path, files)).toString("utf8").split(/\r?\n/u);
+          const matches: number[] = [];
+          const remaining = limit - output.length;
+          if (literalNeedle !== undefined) {
+            for (let i = 0; i < lines.length && matches.length < remaining; i++) {
+              const hay = input.ignoreCase ? lines[i]!.toLowerCase() : lines[i]!;
+              if (hay.includes(literalNeedle)) matches.push(i);
+            }
+          } else {
+            // 模组文本与搜索正则都不可信，复用单个 QuickJS 上下文并限制每文件正则耗时，避免阻塞主进程。
+            runtime!.setInterruptHandler(shouldInterruptAfterDeadline!(Date.now() + 200));
+            for (let i = 0; i < lines.length && matches.length < remaining; i++) {
+              const lineHandle = context!.newString(lines[i]!);
+              try {
+                const call = context!.callFunction(testFn!, context!.undefined, lineHandle);
+                const resultHandle = context!.unwrapResult(call);
+                try {
+                  if (context!.dump(resultHandle)) matches.push(i);
+                } finally {
+                  resultHandle.dispose();
+                }
+              } finally {
+                lineHandle.dispose();
+              }
+            }
+          }
+          for (const i of matches) {
+            if (output.length < limit) {
+              const contextLines = Math.min(5, Math.max(0, input.context ?? 0));
+              for (
+                let j = Math.max(0, i - contextLines);
+                j <= Math.min(lines.length - 1, i + contextLines) && output.length < limit;
+                j++
+              )
+                output.push(`${name}:${j + 1}: ${lines[j]!.slice(0, 500)}`);
+            }
           }
         }
+      } finally {
+        testFn?.dispose();
+        context?.dispose();
+        runtime?.dispose();
       }
       return {
         content: [

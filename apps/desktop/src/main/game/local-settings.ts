@@ -1,5 +1,4 @@
-import { createHash } from "node:crypto";
-import { readFile } from "node:fs/promises";
+import { stat } from "node:fs/promises";
 import { dirname, join } from "node:path";
 
 import type { AuthContext, Model, Provider } from "@earendil-works/pi-ai";
@@ -117,8 +116,8 @@ interface PlayerCache {
 
 async function fileFingerprint(filePath: string): Promise<FileFingerprint> {
   try {
-    const content = await readFile(filePath);
-    return createHash("sha256").update(content).digest("hex");
+    const meta = await stat(filePath, { bigint: true });
+    return `${meta.dev}:${meta.ino}:${meta.size}:${meta.mtimeNs}:${meta.ctimeNs}`;
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code === "ENOENT") return null;
     return undefined;

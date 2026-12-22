@@ -27,6 +27,9 @@ export async function evaluateDisplayFields(
     if (!definition && value !== undefined) values[key] = value;
   }
   const errors = publicFieldErrors(type.fields, document.fieldErrors) ?? {};
+  const errorKeys = Object.keys(errors);
+  // 展示公式只能通过只读 Proxy 访问，循环外克隆一次快照即可避免多字段重复深拷贝。
+  const snapshot = structuredClone(values);
   const displayValues: Record<string, string | number | boolean | null> = {};
   const displayErrors: Record<string, string> = {};
   for (const [key, definition] of definitions) {
@@ -46,7 +49,7 @@ export async function evaluateDisplayFields(
                 : `${path}.${key}`
               : key;
             if (
-              Object.keys(errors).some(
+              errorKeys.some(
                 (error) =>
                   next === error || next.startsWith(`${error}.`) || next.startsWith(`${error}[`),
               )
@@ -85,7 +88,7 @@ export async function evaluateDisplayFields(
       };
       const compute = compiler(definition.compute);
       if (typeof compute !== "function") throw new Error("compute 必须是函数");
-      const result = compute(protect(structuredClone(values)));
+      const result = compute(protect(snapshot));
       if (sourceFailed) throw new Error("来源字段计算失败");
       if (
         result !== null &&

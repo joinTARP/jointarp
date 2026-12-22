@@ -25,6 +25,13 @@ export class SqliteDatabase {
       strict: true,
     });
     this.database.exec(`PRAGMA busy_timeout = ${timeout}`);
+    if (!options.readonly && name !== ":memory:") {
+      this.database.exec(
+        "PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL; PRAGMA temp_store = MEMORY; PRAGMA cache_size = -16000;",
+      );
+    } else {
+      this.database.exec("PRAGMA temp_store = MEMORY;");
+    }
   }
   get open(): boolean {
     return !this.closed;

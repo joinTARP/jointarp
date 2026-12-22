@@ -192,8 +192,15 @@ export function ChatComposer({
   const dockRef = useMemo(() => observeNode(dockNode), [observeNode]);
   const companionTrayRef = useMemo(() => observeNode(companionTrayNode), [observeNode]);
   const pendingTrayRef = useMemo(() => observeNode(pendingTrayNode), [observeNode]);
-  // 直接同步底部占位，托盘激活态切换在同一次提交内生效，不等待退场动画结束。
-  useIsomorphicLayoutEffect(syncBottomInset);
+  const hasRelay = Boolean(relay);
+  const hasBackgroundCompanion = Boolean(backgroundCompanion);
+  // 托盘激活态切换在同一次提交内同步底部占位；尺寸变化已由 ResizeObserver 覆盖，避免每次击键同步回流。
+  useIsomorphicLayoutEffect(syncBottomInset, [
+    syncBottomInset,
+    hasRelay,
+    hasBackgroundCompanion,
+    composer.showPendingBanner,
+  ]);
   const canStop = (busy || Boolean(composer.queuedMessage)) && composer.isHost;
   const stopping = pendingRun !== null;
   const canSendWhileRunning =

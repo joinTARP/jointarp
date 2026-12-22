@@ -92,9 +92,9 @@ export function createRunEventBuffer(
       }
       if (firstTool) state.events.emit("change");
     },
-    event: (raw: PublicAgentEvent) => {
+    event: (raw: PublicAgentEvent, validated = false) => {
       if (raw.type === "toolcall_start" || raw.type === "toolcall_end") hasToolCall = true;
-      const event = publicAgentEventSchema.parse(raw);
+      const event = validated ? raw : publicAgentEventSchema.parse(raw);
       if (event.type === "usage") {
         pendingEvents = pendingEvents.filter(
           (pending) => pending.type !== "usage" || pending.messageIndex !== event.messageIndex,

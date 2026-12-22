@@ -255,7 +255,94 @@ function RoomChat({
     onSuccess: (message) => log.actions.acceptMessage(message),
     onError: (reason) => log.reportError(`重试失败：${errorMessage(reason)}`),
   });
-  const { chatStatus, quickMention } = composer;
+  const retryMutate = retry.mutate;
+  const handleRetry = useCallback(
+    (messageId: string) => {
+      retryMutate({ messageId });
+    },
+    [retryMutate],
+  );
+  const handleConvertToChat = useCallback(
+    (id: string) => {
+      void composer.convertToChat(id);
+    },
+    [composer.convertToChat],
+  );
+  const handleLoadOlder = useCallback(() => {
+    void loadOlder();
+  }, [loadOlder]);
+  const retryingMessageId = retry.isPending ? retry.variables?.messageId : undefined;
+  const retryDisabled = retry.isPending || Boolean(log.chatActivity?.running);
+  const emptyState = useMemo(
+    () =>
+      !messages.length ? (
+        <div className="flex min-h-72 flex-col items-center justify-center py-16 text-center">
+          <BookOpen className="text-ring mx-auto mb-5 size-8" strokeWidth={1.3} />
+          <h3 className="text-xl font-semibold">{ready ? "开始这场冒险" : "正在加载消息"}</h3>
+          <p className="text-muted-foreground mt-3 text-sm">
+            {ready ? "发条消息，和主持人一起开始故事。" : "正在同步这段冒险的记录…"}
+          </p>
+        </div>
+      ) : null,
+    [messages.length, ready],
+  );
+  const { chatStatus, quickMention, convertingMessageId } = composer;
+  const renderMessage = useCallback(
+    ({ message, key, grouped, detailsMessage }: ReturnType<typeof chatTimeline>[number]) => {
+      if (message.kind === "card")
+        return (
+          <LaunchCard
+            message={message}
+            roomId={roomId}
+            isHost={log.isHost}
+            onOpenCharacterCard={setOpenCharacterId}
+          />
+        );
+      if (message.kind === "dice")
+        return <DiceCard message={message} player={player} client={client} />;
+      return (
+        <MessageEntry
+          currentPlayerId={player?.id}
+          speechOwner={roomId}
+          speechId={`${roomId}:${key}`}
+          speechEnabled={speech.available}
+          message={message}
+          hostName={session.module.hostName}
+          hostAvatar={session.module.hostAvatar}
+          resolveNpcPortrait={resolveNpcPortrait}
+          grouped={grouped}
+          onOpenCharacterCard={setOpenCharacterId}
+          onQuickMention={quickMention}
+          mentionTargetIds={mentionTargetIds}
+          onConvertToChat={handleConvertToChat}
+          convertingMessageId={convertingMessageId}
+          isHost={log.isHost}
+          onRetry={handleRetry}
+          retryingMessageId={retryingMessageId}
+          retryDisabled={retryDisabled}
+          detailsMessage={showReasoning ? detailsMessage : undefined}
+        />
+      );
+    },
+    [
+      client,
+      convertingMessageId,
+      handleConvertToChat,
+      handleRetry,
+      log.isHost,
+      mentionTargetIds,
+      player,
+      quickMention,
+      resolveNpcPortrait,
+      retryDisabled,
+      retryingMessageId,
+      roomId,
+      session.module.hostAvatar,
+      session.module.hostName,
+      showReasoning,
+      speech.available,
+    ],
+  );
   useImperativeHandle(actionsRef, () => ({ mention: quickMention }), [quickMention]);
   const readyCard = findReadyCard(messages);
   const storyStarted = messages.some(
@@ -334,58 +421,11 @@ function RoomChat({
               entries={timeline}
               hasMore={hasMore}
               loadingHistory={loadingHistory}
-              onLoadOlder={() => void loadOlder()}
+              onLoadOlder={handleLoadOlder}
               onBottomChange={onBottomChange}
               unread={unread}
-              emptyState={
-                !messages.length ? (
-                  <div className="flex min-h-72 flex-col items-center justify-center py-16 text-center">
-                    <BookOpen className="text-ring mx-auto mb-5 size-8" strokeWidth={1.3} />
-                    <h3 className="text-xl font-semibold">
-                      {ready ? "开始这场冒险" : "正在加载消息"}
-                    </h3>
-                    <p className="text-muted-foreground mt-3 text-sm">
-                      {ready ? "发条消息，和主持人一起开始故事。" : "正在同步这段冒险的记录…"}
-                    </p>
-                  </div>
-                ) : null
-              }
-              renderMessage={({ message, key, grouped, detailsMessage }) => {
-                if (message.kind === "card")
-                  return (
-                    <LaunchCard
-                      message={message}
-                      roomId={roomId}
-                      isHost={log.isHost}
-                      onOpenCharacterCard={setOpenCharacterId}
-                    />
-                  );
-                if (message.kind === "dice")
-                  return <DiceCard message={message} player={player} client={client} />;
-                return (
-                  <MessageEntry
-                    currentPlayerId={player?.id}
-                    speechOwner={roomId}
-                    speechId={`${roomId}:${key}`}
-                    speechEnabled={speech.available}
-                    message={message}
-                    hostName={session.module.hostName}
-                    hostAvatar={session.module.hostAvatar}
-                    resolveNpcPortrait={resolveNpcPortrait}
-                    grouped={grouped}
-                    onOpenCharacterCard={setOpenCharacterId}
-                    onQuickMention={quickMention}
-                    mentionTargetIds={mentionTargetIds}
-                    onConvertToChat={(id) => void composer.convertToChat(id)}
-                    convertingMessageId={composer.convertingMessageId}
-                    isHost={log.isHost}
-                    onRetry={(messageId) => retry.mutate({ messageId })}
-                    retryingMessageId={retry.isPending ? retry.variables?.messageId : undefined}
-                    retryDisabled={retry.isPending || Boolean(log.chatActivity?.running)}
-                    detailsMessage={showReasoning ? detailsMessage : undefined}
-                  />
-                );
-              }}
+              emptyState={emptyState}
+              renderMessage={renderMessage}
             />
             <ChatComposer
               roomId={roomId}
