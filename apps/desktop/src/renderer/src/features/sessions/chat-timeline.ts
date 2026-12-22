@@ -10,7 +10,7 @@ export interface ChatTimelineEntry {
 }
 
 /** 先整理完整时间线，再截取可见窗口，避免分组和推理入口随滚动变化。 */
-export function chatTimeline(messages: ChatMessage[], showReasoning = false): ChatTimelineEntry[] {
+export function chatTimeline(messages: ChatMessage[]): ChatTimelineEntry[] {
   const originals = new Map(messages.map((message) => [message.id, message]));
   const seen = new Set<string>();
   const timeline = diceTimeline(messages);
@@ -20,7 +20,6 @@ export function chatTimeline(messages: ChatMessage[], showReasoning = false): Ch
     if (
       (message.kind === "assistant" &&
         message.internal &&
-        !(showReasoning && message.companionId) &&
         (message.status === "complete" ||
           (message.status === "running" && Boolean(message.companionId)))) ||
       (message.kind === "card" && message.card.type === "ready")

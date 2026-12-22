@@ -11,6 +11,7 @@ import {
   DialogFooter,
   DialogHeader,
   DialogTitle,
+  useRetainedDialogValue,
 } from "../../components/ui/dialog";
 import { Tooltip } from "../../components/ui/tooltip";
 
@@ -163,23 +164,37 @@ export function AdventureActionDialog({
   onDismiss: () => void;
   onConfirm: () => void;
 }) {
+  const dialogOpen = action !== null;
+  const [activeAction, clearActiveAction] = useRetainedDialogValue(action, dialogOpen);
+  const [activeError, clearActiveError] = useRetainedDialogValue(error, dialogOpen);
+
   return (
     <Dialog
-      open={action !== null}
+      open={dialogOpen}
       onOpenChange={(open) => {
         if (!open && !pending) onDismiss();
+      }}
+      onOpenChangeComplete={(open) => {
+        if (!open) {
+          clearActiveAction();
+          clearActiveError();
+        }
       }}
     >
       <DialogContent showCloseButton={!pending}>
         <DialogHeader>
-          <DialogTitle>{action ? actionCopy[action.action].title : "管理冒险"}</DialogTitle>
+          <DialogTitle>
+            {activeAction ? actionCopy[activeAction.action].title : "管理冒险"}
+          </DialogTitle>
           <DialogDescription>
-            {action ? `“${action.room.name}”：${actionCopy[action.action].description}` : ""}
+            {activeAction
+              ? `“${activeAction.room.name}”：${actionCopy[activeAction.action].description}`
+              : ""}
           </DialogDescription>
         </DialogHeader>
-        {error ? (
+        {activeError ? (
           <p role="alert" className="text-destructive text-sm">
-            操作失败：{error.message}
+            操作失败：{activeError.message}
           </p>
         ) : null}
         <DialogFooter>
@@ -187,11 +202,21 @@ export function AdventureActionDialog({
             取消
           </Button>
           <Button
-            variant={action && actionCopy[action.action].destructive ? "destructive" : "default"}
-            disabled={!action || pending}
-            onClick={onConfirm}
+            variant={
+              activeAction && actionCopy[activeAction.action].destructive
+                ? "destructive"
+                : "default"
+            }
+            disabled={!activeAction || pending}
+            onClick={() => {
+              if (action) onConfirm();
+            }}
           >
-            {pending ? "正在处理…" : action ? actionCopy[action.action].confirm : "确认"}
+            {pending
+              ? "正在处理…"
+              : activeAction
+                ? actionCopy[activeAction.action].confirm
+                : "确认"}
           </Button>
         </DialogFooter>
       </DialogContent>

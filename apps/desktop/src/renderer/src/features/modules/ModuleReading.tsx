@@ -3,11 +3,11 @@ import { TriangleAlert } from "lucide-react";
 import { Suspense } from "react";
 
 import { PageToolbarHeader } from "../../components/StickyPageToolbar";
-import { LoadingIndicator } from "../../components/ui/loading-indicator";
 import { DocumentMarkdown, documentMarkdownPlugins } from "./document-markdown";
 import { documentMarkdownComponents } from "./DocumentReferences";
 
 export function ModuleReading({ page }: { readonly page: ModulePageDocument }) {
+  const body = page.body ?? "";
   return (
     <>
       <PageToolbarHeader widthClassName="max-w-5xl" title={page.title} resetKey={page.path} />
@@ -24,19 +24,13 @@ export function ModuleReading({ page }: { readonly page: ModulePageDocument }) {
           </div>
         ) : (
           <div className="prose prose-sm prose-zinc dark:prose-invert mt-8 max-w-none font-sans">
-            <Suspense
-              fallback={
-                <div className="flex min-h-32 items-center justify-center">
-                  <LoadingIndicator label="正在加载正文…" />
-                </div>
-              }
-            >
+            <Suspense fallback={body ? <p className="whitespace-pre-wrap">{body}</p> : null}>
               <DocumentMarkdown
                 skipHtml
                 components={documentMarkdownComponents}
                 remarkPlugins={documentMarkdownPlugins}
               >
-                {page.body ?? ""}
+                {body}
               </DocumentMarkdown>
             </Suspense>
           </div>

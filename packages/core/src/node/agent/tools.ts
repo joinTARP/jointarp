@@ -9,11 +9,11 @@ import {
   detectSupportedImageMimeTypeFromFile,
   type ToolDefinition,
 } from "@earendil-works/pi-coding-agent";
-import { getQuickJS, shouldInterruptAfterDeadline } from "quickjs-emscripten";
 import { z } from "zod";
 
 import { gameReadableEntries } from "../sessions/game-file-access";
 import { overlayPath, overlayEntries } from "../sessions/game-overlay";
+import { loadQuickJS } from "./quickjs";
 
 const MAX_FILE_BYTES = 5 * 1024 * 1024;
 const MAX_FIND_ENTRIES = 10_000;
@@ -194,7 +194,7 @@ export async function createModuleTools(
       const pattern = input.literal
         ? input.pattern.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")
         : input.pattern;
-      const quickJS = await getQuickJS();
+      const { quickJS, shouldInterruptAfterDeadline } = await loadQuickJS();
       let visited = 0;
       while (pending.length && output.length < limit && visited++ < MAX_FIND_ENTRIES) {
         signal?.throwIfAborted();

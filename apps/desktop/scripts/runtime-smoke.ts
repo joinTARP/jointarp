@@ -1,9 +1,9 @@
 import { strict as assert } from "node:assert";
 
+import { loadQuickJS } from "@jointarp/core/node/agent/quickjs";
 import { SqliteDatabase } from "@jointarp/core/node/storage/sqlite";
 import { Kysely, SqliteDialect } from "kysely";
 import rtc from "node-datachannel";
-import { getQuickJS } from "quickjs-emscripten";
 
 import { NativePeer, type PeerSignal } from "../src/main/online/native-peer";
 
@@ -38,7 +38,7 @@ try {
 } finally {
   reopened.close();
 }
-const context = (await getQuickJS()).newContext();
+const context = (await loadQuickJS()).quickJS.newContext();
 try {
   const result = context.evalCode("6 * 7");
   assert.equal(result.error, undefined);

@@ -9,14 +9,14 @@ import {
   Sparkles,
   Users,
 } from "lucide-react";
-import { Activity, useId, useRef, useState } from "react";
+import { Activity, useEffect, useId, useRef, useState } from "react";
 
 import { NavigationHighlight, NavigationMotion } from "../../components/NavigationMotion";
 import { Button } from "../../components/ui/button";
 import { Dialog, DialogContent, DialogDescription, DialogTitle } from "../../components/ui/dialog";
 import { ScrollAreaPane } from "../../components/ui/scroll-area";
 import { desktopOrpc } from "../../desktop-rpc";
-import { AutosaveScope, useFlushSettings } from "../settings/AutosaveScope";
+import { AutosaveScope, useFlushSettingsNow } from "../settings/AutosaveScope";
 import { SettingsCardLayout, SettingsSection } from "../settings/SettingsSection";
 import { speechPlayer } from "../tts/use-speech";
 import { RoomCompanionSettings } from "./RoomCompanionSettings";
@@ -119,33 +119,54 @@ export function RoomSettingsPage() {
 }
 
 function RoomSettingsContent({ roomId }: { roomId: string }) {
-  const flush = useFlushSettings();
+  const flushNow = useFlushSettingsNow();
   const session = useRoomSession(roomId);
   const [section, setSection] = useState<SettingsSectionId>("host");
   const [visited, setVisited] = useState(() => new Set<SettingsSectionId>(["host"]));
-  const [switching, setSwitching] = useState(false);
+  const [savingNotice, setSavingNotice] = useState(false);
   const changingSection = useRef(false);
+  const savingTimer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
   const sectionId = useId();
-  async function selectSection(next: SettingsSectionId) {
+  useEffect(
+    () => () => {
+      if (savingTimer.current) clearTimeout(savingTimer.current);
+    },
+    [],
+  );
+  function activateSection(next: SettingsSectionId) {
+    speechPlayer.stop(`configuration-voice-preview:${roomId}`);
+    setVisited((previous) => (previous.has(next) ? previous : new Set(previous).add(next)));
+    setSection(next);
+  }
+  function selectSection(next: SettingsSectionId) {
     if (next === section || changingSection.current) return;
-    changingSection.current = true;
-    setSwitching(true);
-    try {
-      if (!(await flush())) return;
-      speechPlayer.stop(`configuration-voice-preview:${roomId}`);
-      setVisited((previous) => new Set(previous).add(next));
-      setSection(next);
-    } finally {
-      changingSection.current = false;
-      setSwitching(false);
+    const saved = flushNow();
+    if (saved === true) {
+      activateSection(next);
+      return;
     }
+    if (saved === false) return;
+    changingSection.current = true;
+    savingTimer.current = setTimeout(() => setSavingNotice(true), 150);
+    void saved
+      .then((ok) => {
+        if (ok) activateSection(next);
+      })
+      .finally(() => {
+        if (savingTimer.current) {
+          clearTimeout(savingTimer.current);
+          savingTimer.current = undefined;
+        }
+        changingSection.current = false;
+        setSavingNotice(false);
+      });
   }
   return (
     <div className="flex min-h-0 min-w-0 flex-1 overflow-hidden">
       <aside className="border-border/50 bg-sidebar text-sidebar-foreground flex w-44 shrink-0 flex-col border-r px-3 py-4 lg:w-48">
-        <ScrollAreaPane className="min-h-0 flex-1">
+        <ScrollAreaPane className="min-h-0 flex-1" contentClassName="w-full min-w-0! max-w-full">
           <NavigationMotion>
-            <nav aria-label="冒险设置分类" aria-busy={switching} className="space-y-3">
+            <nav aria-label="冒险设置分类" aria-busy={savingNotice} className="space-y-3">
               {settingsGroups.map((group) => (
                 <div key={group.label} role="group" aria-label={group.label}>
                   <div className="space-y-1">
@@ -155,19 +176,20 @@ function RoomSettingsContent({ roomId }: { roomId: string }) {
                         <Button
                           key={id}
                           variant="ghost"
-                          className={`relative h-9 w-full justify-start gap-2.5 px-2.5 text-[13px] ${selected ? "text-sidebar-accent-foreground hover:bg-transparent dark:hover:bg-transparent" : "text-muted-foreground hover:bg-sidebar-accent/60 hover:text-sidebar-accent-foreground"}`}
+                          className={`hover:bg-sidebar-accent/60 active:bg-sidebar-accent/60 hover:text-sidebar-accent-foreground relative h-9 w-full min-w-0 justify-start gap-2.5 px-2.5 text-[13px] ${selected ? "text-sidebar-accent-foreground" : "text-muted-foreground"}`}
                           aria-current={selected ? "page" : undefined}
                           aria-controls={visited.has(id) ? `${sectionId}-${id}` : undefined}
-                          disabled={switching}
-                          onClick={() => void selectSection(id)}
+                          onClick={() => selectSection(id)}
                         >
                           <NavigationHighlight active={selected} />
                           <Icon
                             className="relative size-4 shrink-0"
-                            strokeWidth={selected ? 2 : 1.8}
+                            strokeWidth={1.8}
                             aria-hidden="true"
                           />
-                          <span className="relative">{label}</span>
+                          <span className="relative min-w-0 flex-1 truncate text-left">
+                            {label}
+                          </span>
                         </Button>
                       );
                     })}
@@ -179,9 +201,9 @@ function RoomSettingsContent({ roomId }: { roomId: string }) {
         </ScrollAreaPane>
         <p
           role="status"
-          className={switching ? "text-muted-foreground shrink-0 px-3 pt-4 text-xs" : "sr-only"}
+          className={savingNotice ? "text-muted-foreground shrink-0 px-3 pt-4 text-xs" : "sr-only"}
         >
-          {switching ? "正在保存当前分类…" : ""}
+          {savingNotice ? "正在保存当前分类…" : ""}
         </p>
       </aside>
       <div className="flex min-h-0 min-w-0 flex-1 flex-col">

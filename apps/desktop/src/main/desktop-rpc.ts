@@ -1,4 +1,4 @@
-import { gameRouter } from "@jointarp/core/node";
+import { gameRouter } from "@jointarp/core/node/game/game-router";
 import { gameDefaultsPatchSchema } from "@jointarp/core/shared/game-defaults";
 import { onError } from "@orpc/server";
 import { RPCHandler } from "@orpc/server/message-port";

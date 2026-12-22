@@ -102,7 +102,7 @@ export function TtsSettingsPanel() {
         title="语音供应商"
         description="连接供冒险使用的语音服务。默认声音和自动朗读在冒险默认设置中调整。"
       />
-      <div className="mx-auto max-w-4xl space-y-5 px-9 pt-8">
+      <div className="mx-auto w-full max-w-4xl space-y-5 px-9 pt-8">
         <p className="text-muted-foreground text-xs leading-6">
           密钥只保存在本机，不写入冒险。删除连接后，使用该供应商的冒险无法朗读；重新连接后恢复。
         </p>

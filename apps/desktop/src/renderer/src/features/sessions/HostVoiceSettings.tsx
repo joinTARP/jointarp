@@ -10,6 +10,7 @@ import {
   DialogHeader,
   DialogTitle,
   DialogTrigger,
+  useDialogSession,
 } from "../../components/ui/dialog";
 import { Label } from "../../components/ui/label";
 import { ScrollAreaPane } from "../../components/ui/scroll-area";
@@ -44,6 +45,8 @@ export function HostVoiceSettings({
   enabled?: boolean;
 }) {
   const [open, setOpen] = useState(false);
+  const dialogOpen = enabled && open;
+  const session = useDialogSession(dialogOpen);
   const options = desktopOrpc.tts.hostVoiceSettings.queryOptions({ input: { roomId } });
   const resolved = useQuery({ ...options, staleTime: 0 });
   const config = resolved.data?.config;
@@ -57,7 +60,13 @@ export function HostVoiceSettings({
 
   return (
     <SettingsSection title="主持人声音">
-      <Dialog open={enabled && open} onOpenChange={setOpen}>
+      <Dialog
+        open={dialogOpen}
+        onOpenChange={setOpen}
+        onOpenChangeComplete={(next) => {
+          if (!next) setOpen(false);
+        }}
+      >
         <div className="flex items-center justify-between gap-6">
           <div className="min-w-0">
             <h3 id="host-voice-heading" className="text-sm font-medium">
@@ -87,7 +96,7 @@ export function HostVoiceSettings({
             </DialogDescription>
           </DialogHeader>
           <ScrollAreaPane className="min-h-0 flex-1">
-            {open ? <HostVoiceForm roomId={roomId} onSaved={() => setOpen(false)} /> : null}
+            <HostVoiceForm key={session} roomId={roomId} onSaved={() => setOpen(false)} />
           </ScrollAreaPane>
         </DialogContent>
       </Dialog>

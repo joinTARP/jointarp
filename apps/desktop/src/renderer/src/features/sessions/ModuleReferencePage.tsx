@@ -1,11 +1,13 @@
 import { useQuery } from "@tanstack/react-query";
 import { useParams } from "@tanstack/react-router";
-import { useEffect } from "react";
+import { useEffect, useState } from "react";
 
 import { Button } from "../../components/ui/button";
 import { LoadingIndicator } from "../../components/ui/loading-indicator";
 import { desktopOrpc } from "../../desktop-rpc";
+import { preloadDocumentMarkdown } from "../modules/document-markdown";
 import { DocumentReferences } from "../modules/DocumentReferences";
+import { preloadRoomCollectionLoader } from "../modules/ReferenceCollection";
 import { RoomDocumentScope } from "./room-document";
 import { RoomModule } from "./RoomModule";
 import { useRoomSession } from "./use-room-state";
@@ -15,12 +17,27 @@ export function ModuleReferencePage() {
   const { roomId } = useParams({ from: "/reference/$roomId" });
   const display = useQuery(desktopOrpc.sessions.display.get.queryOptions({ input: { roomId } }));
   const lan = useQuery(desktopOrpc.lan.status.queryOptions({ input: { roomId } }));
+  const modePending = lan.isPending || display.isPending;
   const debug = lan.data?.remote === false && display.data?.showAllDocuments === true;
   const session = useRoomSession(roomId, debug);
+  const pending = modePending || session.isPending;
+  const [showPending, setShowPending] = useState(false);
   const title = session.data ? `模组设定 · ${session.data.room.moduleName}` : "模组设定";
+  useEffect(() => {
+    preloadDocumentMarkdown();
+    preloadRoomCollectionLoader();
+  }, []);
   useEffect(() => {
     document.title = title;
   }, [title]);
+  useEffect(() => {
+    if (!pending) {
+      setShowPending(false);
+      return;
+    }
+    const timer = window.setTimeout(() => setShowPending(true), 180);
+    return () => window.clearTimeout(timer);
+  }, [pending, roomId]);
 
   return (
     <RoomDocumentScope roomId={roomId} debug={debug}>
@@ -30,12 +47,12 @@ export function ModuleReferencePage() {
           aria-hidden="true"
         />
         <h1 className="sr-only">{title}</h1>
-        {session.isPending ? (
+        {pending ? (
           <div className="grid min-h-0 flex-1 place-items-center">
-            <LoadingIndicator label="正在读取模组设定…" />
+            {showPending ? <LoadingIndicator label="正在读取模组设定…" /> : null}
           </div>
         ) : null}
-        {session.error ? (
+        {!pending && session.error ? (
           <div role="alert" className="grid min-h-0 flex-1 place-items-center p-8">
             <div className="max-w-sm text-center">
               <p className="text-destructive mb-4">无法打开模组设定：{session.error.message}</p>
@@ -43,7 +60,7 @@ export function ModuleReferencePage() {
             </div>
           </div>
         ) : null}
-        {session.data ? (
+        {!pending && session.data ? (
           <DocumentReferences
             documents={session.data.documents}
             types={session.data.documentTypes}

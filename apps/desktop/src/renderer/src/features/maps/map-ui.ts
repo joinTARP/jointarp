@@ -29,6 +29,7 @@ interface RoomMapUi {
   readonly routes: Readonly<Record<string, PendingRoute>>;
 }
 
+const MAX_ROOM_MAP_STATES = 16;
 const initial: RoomMapUi = { open: false, planning: false, routes: {}, cameras: {} };
 const rooms = new Map<string, RoomMapUi>();
 const listeners = new Set<() => void>();
@@ -47,7 +48,13 @@ export const mapUi = {
     const current = mapUi.get(roomId);
     const next = change(current);
     if (next === current) return;
+    rooms.delete(roomId);
     rooms.set(roomId, next);
+    while (rooms.size > MAX_ROOM_MAP_STATES) {
+      const oldest = rooms.keys().next().value;
+      if (oldest === undefined) break;
+      rooms.delete(oldest);
+    }
     for (const listener of listeners) listener();
   },
   trackCharacter(roomId: string, token: string, map: string, center: MapPoint) {

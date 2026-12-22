@@ -22,7 +22,6 @@ export function SubscriptionLogin({
 
   useEffect(() => {
     mounted.current = true;
-    onConnected(false);
     let active = true;
     let timer: ReturnType<typeof setTimeout>;
     async function poll() {

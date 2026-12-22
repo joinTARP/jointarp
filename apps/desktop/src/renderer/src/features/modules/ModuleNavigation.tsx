@@ -44,10 +44,10 @@ export interface ModuleNavGroup {
 export function moduleNavItemClass(active: boolean) {
   return cn(
     buttonVariants({ variant: "ghost" }),
-    "h-9 w-full justify-start gap-3 px-2.5 text-sm",
+    "h-9 w-full min-w-0 justify-start gap-3 px-2.5 text-sm",
     active
-      ? "bg-sidebar-accent text-sidebar-accent-foreground ring-1 ring-inset ring-foreground/5"
-      : "text-muted-foreground hover:bg-sidebar-accent/60 hover:text-sidebar-accent-foreground",
+      ? "bg-sidebar-accent text-sidebar-accent-foreground hover:bg-sidebar-accent active:bg-sidebar-accent ring-1 ring-inset ring-foreground/5"
+      : "text-muted-foreground hover:bg-sidebar-accent/60 active:bg-sidebar-accent/60 hover:text-sidebar-accent-foreground",
   );
 }
 
@@ -83,7 +83,9 @@ export function ModuleNavScroll({ children }: { readonly children: ReactNode }) 
     <nav className="mt-7 min-h-0 flex-1" aria-label="模组导航">
       <ScrollArea className="h-full">
         <ScrollAreaViewport>
-          <ScrollAreaContent className="space-y-6">{children}</ScrollAreaContent>
+          <ScrollAreaContent className="w-full max-w-full min-w-0! space-y-6">
+            {children}
+          </ScrollAreaContent>
         </ScrollAreaViewport>
         <ScrollAreaScrollbar>
           <ScrollAreaThumb />
@@ -95,10 +97,23 @@ export function ModuleNavScroll({ children }: { readonly children: ReactNode }) 
 
 function ModuleNavPending() {
   return (
-    <div className="space-y-1" aria-hidden="true">
-      {["w-24", "w-20", "w-28"].map((width) => (
-        <div className={`bg-sidebar-accent/70 h-9 rounded-md ${width}`} key={width} />
-      ))}
+    <div className="space-y-6" aria-hidden="true">
+      <div>
+        <div className="bg-sidebar-accent/50 mb-2 ml-2 h-3.5 w-10 rounded" />
+        <div className="space-y-1">
+          {["w-32", "w-24", "w-28"].map((width) => (
+            <div className={`bg-sidebar-accent/70 h-9 rounded-md ${width}`} key={width} />
+          ))}
+        </div>
+      </div>
+      <div>
+        <div className="bg-sidebar-accent/50 mb-2 ml-2 h-3.5 w-10 rounded" />
+        <div className="space-y-1">
+          {["w-24", "w-28"].map((width) => (
+            <div className={`bg-sidebar-accent/60 h-9 rounded-md ${width}`} key={width} />
+          ))}
+        </div>
+      </div>
     </div>
   );
 }
@@ -194,7 +209,7 @@ export function ModuleNavigation({
                   aria-current={active ? "page" : undefined}
                 >
                   <ModuleNavIcon item={item} active={active} />
-                  {item.label}
+                  <span className="min-w-0 flex-1 truncate text-left">{item.label}</span>
                 </Link>
               ) : (
                 <Button
@@ -204,7 +219,7 @@ export function ModuleNavigation({
                   disabled
                 >
                   <ModuleNavIcon item={item} active={active} />
-                  {item.label}
+                  <span className="min-w-0 flex-1 truncate text-left">{item.label}</span>
                 </Button>
               )
             }

@@ -36,7 +36,8 @@ function StickyPageToolbar({
     // 观察实际滚动容器内的固定哨兵，只在越过吸顶边界时更新，避免逐帧重渲染列表。
     const observer = new IntersectionObserver(
       ([entry]) => {
-        setIsPinned(entry.boundingClientRect.top < entry.rootBounds!.top);
+        if (!entry?.rootBounds) return;
+        setIsPinned(entry.boundingClientRect.top < entry.rootBounds.top);
       },
       { root: viewport, rootMargin: "48px 0px 0px 0px", threshold: 1 },
     );

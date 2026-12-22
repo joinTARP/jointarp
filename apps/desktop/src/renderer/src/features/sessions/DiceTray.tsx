@@ -1,28 +1,81 @@
 import { cn } from "cn";
-import { memo, useEffect, useRef, useState } from "react";
+import { memo, useEffect, useRef } from "react";
+import { createPortal } from "react-dom";
 
-/** waiting：待掷浮动，shaking：摇晃，throwing：翻滚弹跳，settled：展示结果。 */
+import {
+  HAND_RELEASE_DELAY_SEC,
+  computeShakeHandPose,
+  computeThrowHandPose,
+  drawSilhouetteHand,
+} from "./dice-hand";
+import {
+  CAMERA_DIR,
+  CAMERA_DIST,
+  TAU,
+  add,
+  clamp,
+  dot,
+  mapFaceLabels,
+  normalize,
+  playDiceImpact,
+  primeDiceAudio,
+  projectCamera,
+  projectWorld,
+  quatFromAxisAngle,
+  quatMultiply,
+  rawMeshFor,
+  restQuatFor,
+  rotateVecByQuat,
+  sampleDieFrame,
+  scale,
+  sub,
+  supportHeightFor,
+  trayBoundsFor,
+  uprightTwistForFace,
+  worldToCamera,
+  type DieSpec,
+  type Face,
+  type Quat,
+  type ThrowSimulation,
+  type TrayBounds,
+  type Vec3,
+} from "./dice-physics";
+
+/** waiting：待掷静置，shaking：蓄力摇晃，throwing：从卡片外抛入翻滚弹跳，settled：展示结果。 */
 export type DiceTrayPhase = "waiting" | "shaking" | "throwing" | "settled";
 
-const THROW_MS = 1_180;
-const TAU = Math.PI * 2;
-type Vec3 = [number, number, number];
-type Face = number[];
-interface Mesh {
-  vertices: Vec3[];
-  faces: Face[];
+interface SettledDieState {
+  pos: Vec3;
+  quat: Quat;
+  labels: string[];
+  winFaceIndex: number;
+  faceUpTwist: number;
 }
-interface DieSpec {
-  sides: number;
-  digit?: "tens" | "units";
-  value?: number;
-}
-interface DieState {
+
+interface Ripple {
   x: number;
-  y: number;
-  seed: number;
-  rotation: Vec3;
-  finalRotation: Vec3;
+  z: number;
+  started: number;
+  strength: number;
+  kind: "floor" | "wall" | "die";
+}
+
+type DiceSimModule = typeof import("./dice-physics-sim");
+let loadedDiceSim: DiceSimModule | null = null;
+let loadingDiceSim: Promise<DiceSimModule> | null = null;
+
+function preloadDiceSim(): Promise<DiceSimModule> {
+  if (loadedDiceSim) return Promise.resolve(loadedDiceSim);
+  loadingDiceSim ??= import("./dice-physics-sim")
+    .then((mod) => {
+      loadedDiceSim = mod;
+      return mod;
+    })
+    .catch((error) => {
+      loadingDiceSim = null;
+      throw error;
+    });
+  return loadingDiceSim;
 }
 
 export const DiceTray = memo(function DiceTray({
@@ -30,6 +83,8 @@ export const DiceTray = memo(function DiceTray({
   count,
   values,
   phase,
+  interactive,
+  onTriggerRoll,
   onSettled,
   className,
 }: {
@@ -37,114 +92,506 @@ export const DiceTray = memo(function DiceTray({
   count: number;
   values?: readonly number[];
   phase: DiceTrayPhase;
+  interactive?: boolean;
+  onTriggerRoll?: () => void;
   onSettled?: () => void;
   className?: string;
 }) {
-  const canvasRef = useRef<HTMLCanvasElement>(null);
+  const containerRef = useRef<HTMLDivElement>(null);
+  const localCanvasRef = useRef<HTMLCanvasElement>(null);
+  const overlayCanvasRef = useRef<HTMLCanvasElement>(null);
   const callbackRef = useRef(onSettled);
   callbackRef.current = onSettled;
+
+  // 记住刚投完的自然物理停稳位置，切回本地 Canvas 时实现零跳变衔接
+  const settledRef = useRef<{
+    key: string;
+    trayWidth: number;
+    trayHeight: number;
+    dice: SettledDieState[];
+    glintStarted: number;
+  } | null>(null);
+  const hoveredRef = useRef(false);
+  const hoverAmountRef = useRef(0);
+  // 记录 shaking 阶段把预览骰子收进手心的进度，避免 RPC 极快返回时闪断消失
+  const pickupRef = useRef<{ progress: number; entrySide: 1 | -1 }>({
+    progress: 0,
+    entrySide: 1,
+  });
+  const wakeRef = useRef<(() => void) | null>(null);
+
   const valueKey = values?.join(",") ?? "";
-  const reduced = useReducedMotionPreference();
+  const stateKey = `${sides}:${count}:${valueKey}`;
+  const showOverlay = phase === "throwing" || phase === "shaking";
 
   useEffect(() => {
-    const canvas = canvasRef.current;
-    if (!canvas) return;
-    const context = canvas.getContext("2d");
-    if (!context) return;
+    const container = containerRef.current;
+    const localCanvas = localCanvasRef.current;
+    const localCtx = localCanvas?.getContext("2d");
+    if (!container || !localCanvas || !localCtx) return;
+
     const specs = createSpecs(sides, count, values);
-    const physical = specs.length;
-    const size = dieSize(physical);
-    const meshCache = new Map<number, Mesh>();
-    const states: DieState[] = specs.map((_, index) => ({
-      x: 0,
-      y: 0,
-      seed: index * 17.31 + sides * 3.7,
-      rotation: [0, 0, 0],
-      finalRotation: [noise(index, 7) * TAU, noise(index, 8) * TAU, noise(index, 9) * TAU],
-    }));
-    const started = performance.now();
+    const meshes = specs.map((spec) => rawMeshFor(spec.sides));
+    const preference = window.matchMedia("(prefers-reduced-motion: reduce)");
+    let started = performance.now();
+
+    let disposed = false;
     let frame = 0;
     let settledSent = false;
-    let width = 360;
-    let height = Math.max(92, size * 1.95);
+    let dark = false;
+    let width = 0;
+    let height = 0;
+    let tray: TrayBounds = trayBoundsFor(320, 136, specs.length);
+    let sim: ThrowSimulation | null = null;
+    let simLoading = false;
+    let nextImpactIdx = 0;
+    const ripples: Ripple[] = [];
+    let shakeEnergy = 0;
+    let shakeDirX = 0;
+    let shakeDirY = 0;
 
-    const resize = () => {
-      const nextWidth = Math.max(160, canvas.clientWidth || 360);
-      const nextHeight = Math.max(92, canvas.clientHeight || size * 1.95);
-      const dpr = Math.min(window.devicePixelRatio || 1, 2);
+    // 仅当界面出现待掷/摇骰骰子时预热 cannon-es，避免未掷骰房间加载 79 KB 物理引擎。
+    if (phase === "waiting" || phase === "shaking") void preloadDiceSim();
+
+    const getStaticSettled = (): SettledDieState[] => {
       if (
-        canvas.width !== Math.round(nextWidth * dpr) ||
-        canvas.height !== Math.round(nextHeight * dpr)
+        phase === "settled" &&
+        settledRef.current &&
+        settledRef.current.key === stateKey &&
+        Math.abs(settledRef.current.trayWidth - width) < 24 &&
+        Math.abs(settledRef.current.trayHeight - height) < 24
       ) {
-        canvas.width = Math.round(nextWidth * dpr);
-        canvas.height = Math.round(nextHeight * dpr);
-        context.setTransform(dpr, 0, 0, dpr, 0, 0);
+        return settledRef.current.dice;
       }
-      width = nextWidth;
-      height = nextHeight;
+      return layoutRestDice(specs, tray, phase);
     };
-    resize();
-    const observer = new ResizeObserver(resize);
-    observer.observe(canvas);
+
+    const resolveEntrySide = (): 1 | -1 => {
+      const rect = container.getBoundingClientRect();
+      const rightSpace = window.innerWidth - rect.right;
+      const leftSpace = rect.left;
+      // 优先从卡片右侧外部投进托盘；若贴近右边缘则改从左侧飞入
+      return rightSpace >= 100 || rightSpace >= leftSpace ? 1 : -1;
+    };
+
+    const prepareThrow = () => {
+      if (loadedDiceSim) {
+        const entrySide = resolveEntrySide();
+        sim = loadedDiceSim.simulateThrow(specs, tray, {
+          entrySide,
+          releaseDelay: HAND_RELEASE_DELAY_SEC,
+        });
+        nextImpactIdx = 0;
+        ripples.length = 0;
+        shakeEnergy = 0;
+        return;
+      }
+      if (simLoading) return;
+      simLoading = true;
+      void preloadDiceSim().then((mod) => {
+        simLoading = false;
+        if (disposed || sim) return;
+        const entrySide = resolveEntrySide();
+        sim = mod.simulateThrow(specs, tray, {
+          entrySide,
+          releaseDelay: HAND_RELEASE_DELAY_SEC,
+        });
+        started = performance.now();
+        nextImpactIdx = 0;
+        ripples.length = 0;
+        shakeEnergy = 0;
+        cancelAnimationFrame(frame);
+        frame = requestAnimationFrame(render);
+      });
+    };
+    const throwingStartPickup = pickupRef.current.progress;
+    if (phase === "waiting") {
+      pickupRef.current.progress = 0;
+    }
+
+    const resizeCanvas = (canvas: HTMLCanvasElement, w: number, h: number) => {
+      const dpr = Math.min(window.devicePixelRatio || 1, 3);
+      const targetW = Math.max(1, Math.round(w * dpr));
+      const targetH = Math.max(1, Math.round(h * dpr));
+      if (canvas.width !== targetW || canvas.height !== targetH) {
+        canvas.width = targetW;
+        canvas.height = targetH;
+      }
+      const ctx = canvas.getContext("2d");
+      ctx?.setTransform(dpr, 0, 0, dpr, 0, 0);
+      return ctx;
+    };
 
     const render = (now: number) => {
-      const elapsed = now - started;
-      const layout = layoutDice(width, height, physical, size);
-      context.clearRect(0, 0, width, height);
-      context.fillStyle = "rgba(15, 23, 42, 0.045)";
-      context.fillRect(0, 0, width, height);
-      let allThrown = true;
-      specs.forEach((spec, index) => {
-        const state = states[index];
-        const place = layout[index];
-        if (!state || !place) return;
-        const delay = Math.min(index * 54, 360);
-        const local = reduced ? 1 : clamp((elapsed - delay) / THROW_MS, 0, 1);
-        if (phase === "throwing" && local < 1) allThrown = false;
-        const motion = motionState(phase, local, elapsed, state, place, reduced);
-        state.rotation = motion.rotation;
-        state.x = motion.x;
-        state.y = motion.y;
-        drawShadow(context, motion.x, place.ground, size, motion.height);
-        const mesh = meshCache.get(spec.sides) ?? meshFor(spec.sides);
-        meshCache.set(spec.sides, mesh);
-        drawDie(context, mesh, spec, state, motion.height, size, place.ground, phase, local);
-      });
-      if (phase === "throwing" && allThrown && !settledSent) {
+      const elapsedSec = Math.max(0, (now - started) / 1000);
+      const reduced = preference.matches;
+
+      // ---- 投掷阶段：在全屏透明 Portal 画布破框绘制（从卡片外面飞入托盘） ----
+      if (phase === "throwing" && !reduced && sim) {
+        localCtx.clearRect(0, 0, width, height);
+        // 若此前 shaking 极短（本地/快速返回），在手未张开前的 ~90ms 内平滑把预览骰子收尾收进手心，绝不闪断
+        if (throwingStartPickup < 1 && elapsedSec < sim.releaseTime) {
+          const remain = 1 - throwingStartPickup;
+          const tail = clamp(elapsedSec / Math.max(0.05, sim.releaseTime * 0.85), 0, 1);
+          const p = clamp(throwingStartPickup + remain * tail, 0, 1);
+          pickupRef.current.progress = p;
+          if (p < 0.99) {
+            drawPickupPreviewDice(
+              localCtx,
+              layoutRestDice(specs, tray, "waiting"),
+              meshes,
+              specs,
+              width / 2,
+              height / 2,
+              tray.unitPx,
+              sim.entrySide,
+              p,
+              dark,
+            );
+          }
+        } else {
+          pickupRef.current.progress = 1;
+        }
+        const overlay = overlayCanvasRef.current;
+        const rect = container.getBoundingClientRect();
+        const inViewport =
+          rect.width > 0 &&
+          rect.height > 0 &&
+          rect.bottom > -120 &&
+          rect.top < window.innerHeight + 120;
+
+        const progress = Math.min(elapsedSec / sim.duration, 1);
+        const moving = progress < 1;
+
+        // 触发到达时间点的物理碰撞（音效 + 涟漪 + 托盘微震）
+        while (
+          nextImpactIdx < sim.impacts.length &&
+          sim.impacts[nextImpactIdx]!.time <= elapsedSec
+        ) {
+          const impact = sim.impacts[nextImpactIdx]!;
+          nextImpactIdx++;
+          if (inViewport) {
+            playDiceImpact(impact.kind, impact.strength);
+            if (impact.kind === "floor" || impact.kind === "wall") {
+              ripples.push({
+                x: impact.x,
+                z: impact.z,
+                started: now,
+                strength: impact.strength,
+                kind: impact.kind,
+              });
+            }
+            if (impact.strength > 0.28) {
+              shakeEnergy = Math.min(1, shakeEnergy + impact.strength * 0.72);
+              shakeDirX = impact.kind === "wall" ? -sim.entrySide : (Math.random() - 0.5) * 0.7;
+              shakeDirY = impact.kind === "floor" ? 1 : 0.45;
+            }
+          }
+        }
+
+        // 施加极克制的托盘砸击微震，增强硬质骰子落盒的重量感
+        if (shakeEnergy > 0.01) {
+          const amp = shakeEnergy * 2.2;
+          const phaseOsc = Math.sin(now * 0.085);
+          container.style.transform = `translate3d(${(shakeDirX * amp * phaseOsc).toFixed(2)}px, ${(shakeDirY * amp * Math.abs(phaseOsc)).toFixed(2)}px, 0)`;
+          shakeEnergy *= 0.82;
+        } else if (container.style.transform) {
+          container.style.transform = "";
+        }
+
+        if (overlay && inViewport) {
+          const vw = window.innerWidth;
+          const vh = window.innerHeight;
+          const overlayCtx = resizeCanvas(overlay, vw, vh);
+          if (overlayCtx) {
+            overlayCtx.clearRect(0, 0, vw, vh);
+            const originX = rect.left + rect.width / 2;
+            const originY = rect.top + rect.height / 2;
+
+            // 先在托盘区域内绘制落地冲击涟漪
+            drawRipples(overlayCtx, ripples, now, originX, originY, tray.unitPx, rect, dark);
+
+            // 按相机深度从远到近排序绘制骰子，保证多骰遮挡关系正确
+            const drawables = sim.dice
+              .map((die, index) => {
+                const sample = sampleDieFrame(die.frames, sim!.fps, elapsedSec);
+                const camCenter = worldToCamera(sample.pos);
+                return { die, index, sample, depth: camCenter[2] };
+              })
+              .filter((item) => item.sample.visible)
+              .sort((a, b) => a.depth - b.depth);
+
+            // 阴影先画在最底层，防止高空骰子阴影盖住另一颗已落地的骰子本体
+            for (const { sample, index } of drawables) {
+              drawDieShadow(
+                overlayCtx,
+                meshes[index]!,
+                sample.pos,
+                originX,
+                originY,
+                tray.unitPx,
+                dark,
+              );
+            }
+
+            // 极简剪影手：与第一颗骰子出生点精准对齐，张手瞬间放出骰子并丝滑退场
+            const releaseProj = projectWorld(sim.releaseOrigin, tray.unitPx);
+            const handPose = computeThrowHandPose({
+              elapsedSec,
+              releaseTimeSec: sim.releaseTime,
+              releaseScreenX: originX + releaseProj.x,
+              releaseScreenY: originY + releaseProj.y,
+              unitPx: tray.unitPx,
+              entrySide: sim.entrySide,
+            });
+            if (handPose) drawSilhouetteHand(overlayCtx, handPose, dark);
+
+            // 临近落定的最后 0.18s 平滑建立主次焦点，避免切回本地 Canvas 时突闪
+            const focusStrength = clamp((elapsedSec - (sim.duration - 0.18)) / 0.18, 0, 1);
+
+            for (const { die, sample, index } of drawables) {
+              drawDieBody(
+                overlayCtx,
+                meshes[index]!,
+                die.labels,
+                specs[index]!,
+                sample.pos,
+                sample.quat,
+                die.winFaceIndex,
+                die.faceUpTwist,
+                originX,
+                originY,
+                tray.unitPx,
+                dark,
+                0,
+                focusStrength,
+              );
+            }
+          }
+        }
+
+        if (!moving && !settledSent) {
+          settledSent = true;
+          container.style.transform = "";
+          settledRef.current = {
+            key: stateKey,
+            trayWidth: width,
+            trayHeight: height,
+            glintStarted: now,
+            dice: sim.dice.map((d) => ({
+              pos: d.finalPos,
+              quat: d.finalQuat,
+              labels: d.labels,
+              winFaceIndex: d.winFaceIndex,
+              faceUpTwist: d.faceUpTwist,
+            })),
+          };
+          callbackRef.current?.();
+          return;
+        }
+        if (moving) frame = requestAnimationFrame(render);
+        return;
+      }
+
+      // 降级（prefers-reduced-motion）直接落定
+      if (phase === "throwing" && reduced && !settledSent) {
         settledSent = true;
         callbackRef.current?.();
       }
+
+      // ---- 非投掷阶段（waiting / shaking / settled）：托盘内本地 Canvas 绘制 ----
+      if (container.style.transform) container.style.transform = "";
+      localCtx.clearRect(0, 0, width, height);
+      const originX = width / 2;
+      const originY = height / 2;
+      const baseDice = getStaticSettled();
+
+      const glintAge =
+        phase === "settled" &&
+        !reduced &&
+        settledRef.current?.key === stateKey &&
+        settledRef.current.glintStarted > 0
+          ? (now - settledRef.current.glintStarted) / 1000
+          : 99;
+      const glintProgress = glintAge < 0.42 ? glintAge / 0.42 : 0;
+
+      if (phase === "shaking" && !reduced) {
+        // 顺滑朝手的方向拾起收走并淡出，不做原地高频抽搐
+        const entrySide = resolveEntrySide();
+        const pickupProgress = clamp(elapsedSec / 0.14, 0, 1);
+        pickupRef.current = { progress: pickupProgress, entrySide };
+        if (pickupProgress < 0.99) {
+          drawPickupPreviewDice(
+            localCtx,
+            baseDice,
+            meshes,
+            specs,
+            originX,
+            originY,
+            tray.unitPx,
+            entrySide,
+            pickupProgress,
+            dark,
+          );
+        }
+
+        const overlay = overlayCanvasRef.current;
+        const rect = container.getBoundingClientRect();
+        if (
+          overlay &&
+          rect.width > 0 &&
+          rect.height > 0 &&
+          rect.bottom > 0 &&
+          rect.top < window.innerHeight
+        ) {
+          const vw = window.innerWidth;
+          const vh = window.innerHeight;
+          const overlayCtx = resizeCanvas(overlay, vw, vh);
+          if (overlayCtx) {
+            overlayCtx.clearRect(0, 0, vw, vh);
+            const shakeHand = computeShakeHandPose({
+              elapsedSec,
+              trayRect: rect,
+              unitPx: tray.unitPx,
+              entrySide,
+            });
+            drawSilhouetteHand(overlayCtx, shakeHand, dark);
+          }
+        }
+        frame = requestAnimationFrame(render);
+        return;
+      }
+
+      // 平滑逼近 hover 浮起系数，避免鼠标进出瞬间突跳
+      const hoverTarget = phase === "waiting" && interactive && hoveredRef.current ? 1 : 0;
+      const hoverDiff = hoverTarget - hoverAmountRef.current;
+      hoverAmountRef.current =
+        Math.abs(hoverDiff) < 0.01 ? hoverTarget : hoverAmountRef.current + hoverDiff * 0.22;
+      const hoverAmount = reduced ? 0 : hoverAmountRef.current;
+
+      const poses = baseDice.map((item) => {
+        if (reduced || phase === "settled" || hoverAmount <= 0.001) return { ...item };
+        // waiting 悬停时仅做丝滑轻抬，零高频晃动
+        return {
+          ...item,
+          pos: [item.pos[0], item.pos[1] + hoverAmount * 0.13, item.pos[2]] as Vec3,
+        };
+      });
+
+      const ordered = poses
+        .map((pose, index) => ({ pose, index, depth: worldToCamera(pose.pos)[2] }))
+        .sort((a, b) => a.depth - b.depth);
+
+      for (const { pose, index } of ordered) {
+        drawDieShadow(localCtx, meshes[index]!, pose.pos, originX, originY, tray.unitPx, dark);
+      }
+
+      for (const { pose, index } of ordered) {
+        drawDieBody(
+          localCtx,
+          meshes[index]!,
+          pose.labels,
+          specs[index]!,
+          pose.pos,
+          pose.quat,
+          pose.winFaceIndex,
+          pose.faceUpTwist,
+          originX,
+          originY,
+          tray.unitPx,
+          dark,
+          glintProgress,
+          1,
+        );
+      }
+
+      const keepLooping =
+        !reduced &&
+        ((phase === "waiting" && Math.abs(hoverTarget - hoverAmountRef.current) > 0.005) ||
+          (phase === "settled" && glintProgress > 0 && glintProgress < 1));
+      if (keepLooping) frame = requestAnimationFrame(render);
+    };
+
+    wakeRef.current = () => {
+      cancelAnimationFrame(frame);
       frame = requestAnimationFrame(render);
     };
-    frame = requestAnimationFrame(render);
-    return () => {
+
+    const refresh = () => {
       cancelAnimationFrame(frame);
-      observer.disconnect();
+      width = container.clientWidth;
+      height = container.clientHeight;
+      dark = document.documentElement.classList.contains("dark");
+      resizeCanvas(localCanvas, width, height);
+      tray = trayBoundsFor(width, height, specs.length);
+      if (phase === "throwing" && !sim && !preference.matches) {
+        prepareThrow();
+      }
+      render(performance.now());
     };
-  }, [count, phase, reduced, sides, valueKey]);
+
+    const resize = new ResizeObserver(refresh);
+    resize.observe(container);
+    const theme = new MutationObserver(refresh);
+    theme.observe(document.documentElement, { attributes: true, attributeFilter: ["class"] });
+    preference.addEventListener("change", refresh);
+    refresh();
+
+    return () => {
+      disposed = true;
+      wakeRef.current = null;
+      cancelAnimationFrame(frame);
+      container.style.transform = "";
+      resize.disconnect();
+      theme.disconnect();
+      preference.removeEventListener("change", refresh);
+    };
+  }, [count, interactive, phase, sides, stateKey, valueKey]);
+
+  const handleClick = () => {
+    if (!interactive || !onTriggerRoll) return;
+    primeDiceAudio();
+    onTriggerRoll();
+  };
 
   return (
-    <canvas
-      ref={canvasRef}
-      className={cn("h-[7.25rem] min-w-0 flex-1 rounded-lg", className)}
-      aria-hidden="true"
-    />
+    <div
+      ref={containerRef}
+      onClick={handleClick}
+      onMouseEnter={() => {
+        if (!interactive) return;
+        hoveredRef.current = true;
+        wakeRef.current?.();
+      }}
+      onMouseLeave={() => {
+        if (!hoveredRef.current) return;
+        hoveredRef.current = false;
+        wakeRef.current?.();
+      }}
+      title={interactive ? "点击掷骰" : undefined}
+      className={cn(
+        "relative h-[8.25rem] min-w-0 flex-1 select-none rounded-xl transition-shadow",
+        "shadow-[inset_0_2px_10px_rgba(0,0,0,0.06)] dark:shadow-[inset_0_2px_14px_rgba(0,0,0,0.42)]",
+        interactive && "cursor-pointer hover:ring-1 hover:ring-inset hover:ring-primary/35",
+        className,
+      )}
+    >
+      <canvas ref={localCanvasRef} className="block size-full" aria-hidden="true" />
+      {showOverlay && typeof document !== "undefined"
+        ? createPortal(
+            <canvas
+              ref={overlayCanvasRef}
+              className="pointer-events-none fixed inset-0 z-50 block size-full"
+              aria-hidden="true"
+            />,
+            document.body,
+          )
+        : null}
+    </div>
   );
 });
 
-function useReducedMotionPreference() {
-  const [reduced, setReduced] = useState(false);
-  useEffect(() => {
-    const query = window.matchMedia("(prefers-reduced-motion: reduce)");
-    const update = () => {
-      setReduced(query.matches);
-    };
-    update();
-    query.addEventListener("change", update);
-    return () => query.removeEventListener("change", update);
-  }, []);
-  return reduced;
-}
+// ---------- 静态排布与导出兼容 API ----------
 
 function createSpecs(sides: number, count: number, values?: readonly number[]): DieSpec[] {
   if (sides !== 100)
@@ -154,407 +601,511 @@ function createSpecs(sides: number, count: number, values?: readonly number[]): 
     { sides: 10, digit: "units" as const, value: values?.[index] },
   ]).flat();
 }
-function dieSize(count: number) {
-  if (count === 1) return 64;
-  if (count <= 3) return 56;
-  if (count <= 6) return 46;
-  if (count <= 12) return 38;
-  return 32;
-}
-function layoutDice(width: number, height: number, count: number, size: number) {
-  const gap = Math.max(5, size * 0.2);
-  const columns = Math.max(1, Math.floor((width + gap) / (size + gap)));
-  const rows = Math.ceil(count / columns);
-  const rowHeight = Math.min(size * 1.45, (height - 8) / rows);
-  return Array.from({ length: count }, (_, index) => {
-    const column = index % columns;
-    const row = Math.floor(index / columns);
-    const rowCount = Math.min(columns, count - row * columns);
-    const rowWidth = rowCount * size + (rowCount - 1) * gap;
+
+function layoutRestDice(
+  specs: readonly DieSpec[],
+  tray: TrayBounds,
+  phase: DiceTrayPhase,
+): SettledDieState[] {
+  const count = specs.length;
+  const cols = count <= 4 ? count : Math.ceil(Math.sqrt(count * 1.6));
+  const rows = Math.ceil(count / cols);
+  const spacingX = Math.min(2.35, (tray.halfX * 1.72) / Math.max(1, cols));
+  const spacingZ = Math.min(2.1, (tray.halfZ * 1.55) / Math.max(1, rows));
+
+  return specs.map((spec, index) => {
+    const row = Math.floor(index / cols);
+    const rowCount = Math.min(cols, count - row * cols);
+    const col = index % cols;
+    const x = (col - (rowCount - 1) / 2) * spacingX;
+    const z = (row - (rows - 1) / 2) * spacingZ;
+    const y = supportHeightFor(spec.sides);
+    // 给静态排列极微小的错落偏航角，消除呆板的排排坐感
+    const yaw = ((index % 2 ? 1 : -1) * 0.08 + ((index * 13) % 7) * 0.015) * (count > 1 ? 1 : 0.7);
+    const faces = rawMeshFor(spec.sides);
+    const preview = spec.digit
+      ? 42
+      : spec.sides - ((index + (spec.sides === 6 ? 1 : 0)) % spec.sides);
+    const val = phase === "settled" ? (spec.value ?? preview) : preview;
+    // 打散静态排布的获胜面索引，避免多颗同面数骰子露出整齐划一的相同邻面数字
+    const winFaceIndex = index % faces.length;
+    const labels = mapFaceLabels(spec.sides, val, spec.digit, winFaceIndex, faces.length);
+    const quat = restQuatFor(spec.sides, winFaceIndex, yaw);
     return {
-      x: (width - rowWidth) / 2 + column * (size + gap) + size / 2,
-      ground: 8 + row * rowHeight + rowHeight * 0.74,
+      pos: [x, y, z],
+      quat,
+      labels,
+      winFaceIndex,
+      faceUpTwist: uprightTwistForFace(faces[winFaceIndex]!, quat),
     };
   });
 }
 
-function motionState(
-  phase: DiceTrayPhase,
-  local: number,
-  elapsed: number,
-  state: DieState,
-  place: { x: number; ground: number },
-  reduced: boolean,
-) {
-  if (phase === "settled" || reduced)
-    return { x: place.x, y: place.ground, height: 0, rotation: state.finalRotation };
-  if (phase === "waiting") {
-    const float = Math.sin(elapsed / 850 + state.seed) * 2;
-    return {
-      x: place.x + Math.sin(elapsed / 1100 + state.seed) * 1.5,
-      y: place.ground + float,
-      height: -float,
-      rotation: [
-        state.finalRotation[0] + float * 0.01,
-        state.finalRotation[1] + float * 0.02,
-        state.finalRotation[2],
-      ] as Vec3,
-    };
-  }
-  if (phase === "shaking") {
-    const wobble = elapsed / 1000 + state.seed;
-    const hop = Math.abs(Math.sin(wobble * 6)) * 5;
-    return {
-      x: place.x + Math.sin(wobble * 8) * 3,
-      y: place.ground - hop,
-      height: -hop,
-      rotation: [wobble * 1.7, wobble * 1.3, Math.sin(wobble * 2) * 0.18] as Vec3,
-    };
-  }
-  const eased = 1 - Math.pow(1 - local, 3);
-  const bounce =
-    local < 0.78 ? 0 : Math.sin(((local - 0.78) / 0.22) * Math.PI * 2) * (1 - local) * 9;
-  const lift = Math.sin(Math.min(local, 1) * Math.PI) * 42 + Math.max(0, bounce);
-  return {
-    x: place.x + (1 - eased) * (noise(state.seed, 4) - 0.5) * 42,
-    y: place.ground - lift,
-    height: -lift,
-    rotation: [
-      state.finalRotation[0] + (1 - eased) * TAU * 2.2,
-      state.finalRotation[1] + (1 - eased) * TAU * 2.8,
-      state.finalRotation[2] + (1 - eased) * TAU * 1.7,
-    ] as Vec3,
-  };
+/** 兼容导出：验证各面数在落定时只有结果面正对玩家且其余面刻字不重复。 */
+export function dieFor({ sides, digit, value }: DieSpec, index: number, phase: DiceTrayPhase) {
+  const base = rawMeshFor(sides);
+  const front = base[0]!;
+  // 把第一个面旋转到 +Z 朝向，与既有测试断言（normal[2] 最大为正面）保持一致
+  const alignFront = (p: Vec3): Vec3 => [
+    dot(p, front.right),
+    dot(p, front.up),
+    dot(p, front.normal),
+  ];
+  const faces = alignFaces(base, alignFront);
+  const preview = digit ? 42 : sides - ((index + (sides === 6 ? 1 : 0)) % sides);
+  const labels = faceLabelsFor(sides, preview, digit, phase, 0, 0, faces.length);
+  const result = faceLabelsFor(sides, value ?? preview, digit, phase, 0, 0, faces.length);
+  if (sides !== faces.length) return { faces, labels: result };
+  const target = faces[labels.indexOf(result[0]!)];
+  if (!target || target === faces[0]) return { faces, labels };
+  const f0 = faces[0]!;
+  const align = (p: Vec3) =>
+    add(
+      add(scale(f0.right, dot(p, target.right)), scale(f0.up, dot(p, target.up))),
+      scale(f0.normal, dot(p, target.normal)),
+    );
+  return { faces: alignFaces(faces, align), labels };
 }
 
-function drawShadow(
-  context: CanvasRenderingContext2D,
-  x: number,
-  ground: number,
-  size: number,
-  height: number,
-) {
-  const spread = size * (0.52 + Math.min(0.35, Math.abs(height) / 90));
-  context.save();
-  context.globalAlpha = Math.max(0.12, 0.34 - Math.abs(height) / 180);
-  context.filter = "blur(3px)";
-  context.fillStyle = "#020617";
-  context.beginPath();
-  context.ellipse(x, ground + 3, spread, size * 0.13, 0, 0, TAU);
-  context.fill();
-  context.restore();
-}
-function drawDie(
-  context: CanvasRenderingContext2D,
-  mesh: Mesh,
-  spec: DieSpec,
-  state: DieState,
-  height: number,
-  size: number,
-  ground: number,
-  phase: DiceTrayPhase,
-  local: number,
-) {
-  const projected = mesh.vertices.map((vertex) =>
-    project(vertex, state.rotation, state.x, ground + height, size),
-  );
-  const visibleFaces = mesh.faces
-    .map((face, index) => ({
-      face,
-      index,
-      depth: average(face.map((point) => projected[point]!.z)),
-    }))
-    .sort((a, b) => a.depth - b.depth);
-  const front = visibleFaces.at(-1)?.index ?? 0;
-  const labels = faceLabelsFor(
-    spec.sides,
-    spec.value,
-    spec.digit,
-    phase,
-    local,
-    front,
-    mesh.faces.length,
-  );
-  for (const { face, index } of visibleFaces) {
-    const points = face
-      .map((vertex) => projected[vertex])
-      .filter((point): point is NonNullable<typeof point> => Boolean(point));
-    if (points.length < 3) continue;
-    const normal = faceNormal(face, mesh.vertices, state.rotation);
-    const light = clamp(0.46 + normal[1] * 0.18 + normal[2] * 0.56, 0.24, 1);
-    context.save();
-    context.beginPath();
-    context.moveTo(points[0]!.x, points[0]!.y);
-    for (const point of points.slice(1)) context.lineTo(point.x, point.y);
-    context.closePath();
-    context.fillStyle = `hsl(215 64% ${Math.round(29 + light * 29)}%)`;
-    context.strokeStyle = `rgba(226,232,240,${0.18 + light * 0.28})`;
-    context.lineWidth = Math.max(1, size * 0.035);
-    context.shadowColor = "rgba(2, 6, 23, 0.28)";
-    context.shadowBlur = size * 0.08;
-    context.fill();
-    context.stroke();
-    context.restore();
-    if (normal[2] < -0.05 && index !== front) continue;
-    const center = averagePoint(points);
-    const label = labels[index] ?? "?";
-    drawFaceLabel(
-      context,
-      label,
-      center.x,
-      center.y,
-      size,
-      spec.sides === 6 && index === front ? faceBounds(points) : undefined,
-    );
-  }
-}
-function drawFaceLabel(
-  context: CanvasRenderingContext2D,
-  label: string,
-  x: number,
-  y: number,
-  size: number,
-  bounds?: { width: number; height: number },
-) {
-  context.save();
-  context.fillStyle = "rgba(241,245,249,0.96)";
-  context.shadowColor = "rgba(2,6,23,0.55)";
-  context.shadowBlur = 2;
-  if (bounds && /^[1-6]$/.test(label)) {
-    const pipSize = Math.max(1.5, Math.min(bounds.width, bounds.height) * 0.075);
-    for (const [dx, dy] of pips(Number(label))) {
-      context.beginPath();
-      context.arc(x + dx * bounds.width, y + dy * bounds.height, pipSize, 0, TAU);
-      context.fill();
-    }
-  } else {
-    context.font = `700 ${Math.max(10, size * 0.28)}px ui-sans-serif, system-ui, sans-serif`;
-    context.textAlign = "center";
-    context.textBaseline = "middle";
-    context.fillText(label, x, y);
-  }
-  context.restore();
-}
 export function faceLabelsFor(
   sides: number,
   value: number | undefined,
   digit: "tens" | "units" | undefined,
-  phase: DiceTrayPhase,
-  local: number,
+  _phase: DiceTrayPhase,
+  _local: number,
   frontIndex: number,
   faceCount: number,
 ) {
-  return Array.from({ length: faceCount }, (_, faceIndex) => {
-    const front = faceIndex === frontIndex;
-    const showResult = front && (phase === "settled" || (phase === "throwing" && local > 0.86));
-    const random = 1 + Math.floor(noise(faceIndex + local * 100, sides) * sides);
-    const fallback = value !== undefined && random === value ? (random % sides) + 1 : random;
-    return faceLabel(showResult && value !== undefined ? value : fallback, digit);
+  return mapFaceLabels(sides, value, digit, frontIndex, faceCount);
+}
+
+function alignFaces(faces: Face[], align: (p: Vec3) => Vec3): Face[] {
+  return faces.map((face) => ({
+    points: face.points.map(align),
+    center: align(face.center),
+    normal: align(face.normal),
+    right: align(face.right),
+    up: align(face.up),
+    inset: face.inset,
+  }));
+}
+
+// ---------- Canvas 2D 多面体与阴影渲染（保留原建模质感，升级为真 3D 透视投影） ----------
+
+/** 预览骰子顺滑朝手掌方向收起并淡出（替代原地抽搐，衔接手从卡片外抛回）。 */
+function drawPickupPreviewDice(
+  ctx: CanvasRenderingContext2D,
+  baseDice: readonly SettledDieState[],
+  meshes: readonly Face[][],
+  specs: readonly DieSpec[],
+  originX: number,
+  originY: number,
+  unitPx: number,
+  entrySide: 1 | -1,
+  progress: number,
+  dark: boolean,
+) {
+  const ease = progress * progress;
+  const fade = clamp(1 - progress ** 1.4, 0, 1);
+  if (fade <= 0.01) return;
+
+  const lifted = baseDice.map((item, index) => {
+    const pos: Vec3 = [
+      item.pos[0] + entrySide * ease * 2.4,
+      item.pos[1] + ease * 1.5,
+      item.pos[2] - ease * 0.35,
+    ];
+    const tilt = quatFromAxisAngle([0.2, 0.3, -entrySide], ease * 0.55);
+    return {
+      pose: { ...item, pos, quat: quatMultiply(tilt, item.quat) },
+      index,
+      depth: worldToCamera(pos)[2],
+    };
   });
+  lifted.sort((a, b) => a.depth - b.depth);
+
+  ctx.save();
+  ctx.globalAlpha = fade;
+  for (const { pose, index } of lifted) {
+    drawDieShadow(ctx, meshes[index]!, pose.pos, originX, originY, unitPx, dark);
+  }
+  for (const { pose, index } of lifted) {
+    drawDieBody(
+      ctx,
+      meshes[index]!,
+      pose.labels,
+      specs[index]!,
+      pose.pos,
+      pose.quat,
+      pose.winFaceIndex,
+      pose.faceUpTwist,
+      originX,
+      originY,
+      unitPx,
+      dark,
+      0,
+      1 - progress * 0.6,
+    );
+  }
+  ctx.restore();
 }
 
-function faceLabel(value: number, digit?: "tens" | "units") {
-  if (digit === "tens") return `${Math.floor((value % 100) / 10)}0`;
-  if (digit === "units") return String(value % 10);
-  return String(value);
-}
-function faceBounds(points: { x: number; y: number }[]) {
-  const xs = points.map((point) => point.x);
-  const ys = points.map((point) => point.y);
-  return { width: Math.max(...xs) - Math.min(...xs), height: Math.max(...ys) - Math.min(...ys) };
-}
-function pips(value: number): [number, number][] {
-  const rows: Record<number, [number, number][]> = {
-    1: [[0, 0]],
-    2: [
-      [-0.22, -0.22],
-      [0.22, 0.22],
-    ],
-    3: [
-      [-0.22, -0.22],
-      [0, 0],
-      [0.22, 0.22],
-    ],
-    4: [
-      [-0.22, -0.22],
-      [0.22, -0.22],
-      [-0.22, 0.22],
-      [0.22, 0.22],
-    ],
-    5: [
-      [-0.22, -0.22],
-      [0.22, -0.22],
-      [0, 0],
-      [-0.22, 0.22],
-      [0.22, 0.22],
-    ],
-    6: [
-      [-0.22, -0.25],
-      [0.22, -0.25],
-      [-0.22, 0],
-      [0.22, 0],
-      [-0.22, 0.25],
-      [0.22, 0.25],
-    ],
-  };
-  return rows[value] ?? rows[1]!;
+function drawRipples(
+  ctx: CanvasRenderingContext2D,
+  ripples: Ripple[],
+  now: number,
+  originX: number,
+  originY: number,
+  unitPx: number,
+  clipRect: DOMRect,
+  dark: boolean,
+) {
+  ctx.save();
+  ctx.beginPath();
+  ctx.rect(clipRect.left, clipRect.top, clipRect.width, clipRect.height);
+  ctx.clip();
+  for (let i = ripples.length - 1; i >= 0; i--) {
+    const r = ripples[i]!;
+    const age = (now - r.started) / 280;
+    if (age >= 1) {
+      ripples.splice(i, 1);
+      continue;
+    }
+    const p = projectWorld([r.x, 0.02, r.z], unitPx);
+    const radiusX = unitPx * (0.45 + age * (0.95 + r.strength * 0.55));
+    const radiusY = radiusX * 0.56;
+    const alpha = (1 - age) * (1 - age) * r.strength * (dark ? 0.24 : 0.16);
+    ctx.strokeStyle = dark ? `rgba(255,255,255,${alpha})` : `rgba(30,41,59,${alpha})`;
+    ctx.lineWidth = Math.max(1, (1 - age) * 1.8);
+    ctx.beginPath();
+    ctx.ellipse(originX + p.x, originY + p.y, radiusX, radiusY, 0, 0, TAU);
+    ctx.stroke();
+  }
+  ctx.restore();
 }
 
-function meshFor(sides: number): Mesh {
-  if (sides === 6) return cubeMesh();
-  if (sides === 4)
-    return convexMesh([
-      [1, 1, 1],
-      [1, -1, -1],
-      [-1, 1, -1],
-      [-1, -1, 1],
-    ]);
-  if (sides === 8)
-    return convexMesh([
-      [1, 0, 0],
-      [-1, 0, 0],
-      [0, 1, 0],
-      [0, -1, 0],
-      [0, 0, 1],
-      [0, 0, -1],
-    ]);
-  if (sides === 10) return bipyramidMesh(5);
-  if (sides === 12) return bipyramidMesh(6);
-  if (sides === 20) {
-    const phi = (1 + Math.sqrt(5)) / 2;
-    return convexMesh([
-      [0, 1, phi],
-      [0, -1, phi],
-      [0, 1, -phi],
-      [0, -1, -phi],
-      [1, phi, 0],
-      [-1, phi, 0],
-      [1, -phi, 0],
-      [-1, -phi, 0],
-      [phi, 0, 1],
-      [phi, 0, -1],
-      [-phi, 0, 1],
-      [-phi, 0, -1],
-    ]);
-  }
-  return bipyramidMesh(6);
+function drawDieShadow(
+  ctx: CanvasRenderingContext2D,
+  faces: Face[],
+  pos: Vec3,
+  originX: number,
+  originY: number,
+  unitPx: number,
+  dark: boolean,
+) {
+  const supportY = Math.abs(dot(faces[0]!.center, faces[0]!.normal));
+  const clearance = Math.max(0, pos[1] - supportY);
+  // 右上方主光：越高时阴影越向右下方偏移、越扩散且越淡，砸地瞬间收紧变实
+  const shadowWorld: Vec3 = [pos[0] + clearance * 0.16, 0, pos[2] + clearance * 0.14];
+  const projected = projectWorld(shadowWorld, unitPx);
+  const spread = (0.96 + clearance * 0.15) * projected.scale * unitPx;
+  const rx = spread * 0.98;
+  const ry = spread * 0.66;
+  const alpha = (dark ? 0.62 : 0.28) / (1 + clearance * 0.72);
+  if (alpha < 0.015) return;
+
+  ctx.save();
+  ctx.translate(originX + projected.x, originY + projected.y);
+  ctx.scale(rx, ry);
+  const grad = ctx.createRadialGradient(0, 0, 0.12, 0, 0, 1);
+  grad.addColorStop(0, `rgba(0,0,0,${alpha})`);
+  grad.addColorStop(0.65, `rgba(0,0,0,${alpha * 0.42})`);
+  grad.addColorStop(1, "rgba(0,0,0,0)");
+  ctx.fillStyle = grad;
+  ctx.fillRect(-1, -1, 2, 2);
+  ctx.restore();
 }
-function cubeMesh(): Mesh {
-  return {
-    vertices: [
-      [-1, -1, -1],
-      [1, -1, -1],
-      [1, 1, -1],
-      [-1, 1, -1],
-      [-1, -1, 1],
-      [1, -1, 1],
-      [1, 1, 1],
-      [-1, 1, 1],
-    ],
-    faces: [
-      [0, 1, 2, 3],
-      [4, 7, 6, 5],
-      [0, 4, 5, 1],
-      [3, 2, 6, 7],
-      [1, 5, 6, 2],
-      [0, 3, 7, 4],
-    ],
+
+function drawDieBody(
+  ctx: CanvasRenderingContext2D,
+  faces: Face[],
+  labels: string[],
+  { sides, digit }: DieSpec,
+  pos: Vec3,
+  quat: Quat,
+  winFaceIndex: number,
+  faceUpTwist: number,
+  originX: number,
+  originY: number,
+  unitPx: number,
+  dark: boolean,
+  glintProgress: number,
+  focusStrength: number,
+) {
+  const cube = sides === 6;
+  const kite = sides === 10;
+
+  // 相机中心在世界空间中的位置，用于精确背面剔除（与透视投影完全一致）
+  const camPosWorld = scale(CAMERA_DIR, CAMERA_DIST);
+
+  const visible = faces
+    .map((face, index) => {
+      const normalWorld = rotateVecByQuat(face.normal, quat);
+      const centerWorld = add(pos, rotateVecByQuat(face.center, quat));
+      const toCam = normalize(sub(camPosWorld, centerWorld));
+      const facing = dot(normalWorld, toCam);
+      const centerCam = worldToCamera(centerWorld);
+      return { face, index, normalWorld, centerWorld, centerCam, facing };
+    })
+    .filter(({ facing }) => facing > 0.001)
+    .sort((a, b) => a.centerCam[2] - b.centerCam[2]);
+
+  if (!visible.length) return;
+
+  const projectPoint = (worldPoint: Vec3): [number, number] => {
+    const p = projectCamera(worldToCamera(worldPoint), unitPx);
+    return [originX + p.x, originY + p.y];
   };
-}
-function bipyramidMesh(ringCount: number): Mesh {
-  const vertices: Vec3[] = [
-    [0, 1.25, 0],
-    [0, -1.25, 0],
-  ];
-  for (let index = 0; index < ringCount; index += 1) {
-    const angle = (index / ringCount) * TAU;
-    vertices.push([Math.cos(angle), 0, Math.sin(angle)]);
+
+  const polygons = visible.map(({ face }) =>
+    face.points.map((pt) => projectPoint(add(pos, rotateVecByQuat(pt, quat)))),
+  );
+  const hull = silhouette(polygons.flat());
+  if (hull.length < 3) return;
+
+  ctx.save();
+  // 外轮廓倒圆角剪裁，保留原硬质多面体圆润边缘
+  ctx.beginPath();
+  const last = hull.at(-1)!;
+  ctx.moveTo((last[0] + hull[0]![0]) / 2, (last[1] + hull[0]![1]) / 2);
+  for (const [i, [x, y]] of hull.entries()) {
+    const prev = hull[(i + hull.length - 1) % hull.length]!;
+    const next = hull[(i + 1) % hull.length]!;
+    const round = cube ? 0.16 : 0.055;
+    ctx.lineTo(x + (prev[0] - x) * round, y + (prev[1] - y) * round);
+    ctx.quadraticCurveTo(x, y, x + (next[0] - x) * round, y + (next[1] - y) * round);
   }
-  const faces: Face[] = [];
-  for (let index = 0; index < ringCount; index += 1) {
-    const next = 2 + ((index + 1) % ringCount);
-    faces.push([0, 2 + index, next], [1, next, 2 + index]);
-  }
-  return { vertices, faces };
-}
-function convexMesh(vertices: Vec3[]): Mesh {
-  const faces: Face[] = [];
-  for (let a = 0; a < vertices.length - 2; a += 1)
-    for (let b = a + 1; b < vertices.length - 1; b += 1)
-      for (let c = b + 1; c < vertices.length; c += 1) {
-        const normal = cross(sub(vertices[b]!, vertices[a]!), sub(vertices[c]!, vertices[a]!));
-        if (length(normal) < 0.001) continue;
-        let positive = false;
-        let negative = false;
-        for (let index = 0; index < vertices.length; index += 1) {
-          if (index === a || index === b || index === c) continue;
-          const side = dot(normal, sub(vertices[index]!, vertices[a]!));
-          positive ||= side > 0.001;
-          negative ||= side < -0.001;
-        }
-        if (positive && negative) continue;
-        const center = scale(add(add(vertices[a]!, vertices[b]!), vertices[c]!), 1 / 3);
-        faces.push(dot(normal, center) < 0 ? [a, c, b] : [a, b, c]);
+  ctx.closePath();
+  ctx.clip();
+  ctx.fillStyle = dark ? "#51555e" : "#373b42";
+  ctx.fill();
+
+  const dieProj = projectWorld(pos, unitPx);
+  const screenRadius = Math.max(8, dieProj.scale * unitPx);
+
+  for (const [i, { face, index, normalWorld, centerWorld, facing }] of visible.entries()) {
+    const points = polygons[i]!;
+    // 将法线转到相机空间计算光照，保持与原明暗风格一致的立体质感
+    const [nx, ny, nz] = worldToCamera(normalWorld);
+    const light = -nx * 0.42 + ny * 0.62 + nz * 0.66;
+    const tone = clamp((dark ? 28 : 19) + light * 17 + (digit === "tens" ? 3 : 0), 10, 62);
+
+    const cx = originX + dieProj.x;
+    const cy = originY + dieProj.y;
+    const material = ctx.createLinearGradient(
+      cx - screenRadius * 0.45,
+      cy - screenRadius * 0.9,
+      cx + screenRadius * 0.45,
+      cy + screenRadius * 0.9,
+    );
+    material.addColorStop(0, `hsl(220 7% ${tone + 9}%)`);
+    material.addColorStop(0.55, `hsl(220 6% ${tone}%)`);
+    material.addColorStop(1, `hsl(220 7% ${Math.max(6, tone - 7)}%)`);
+
+    ctx.beginPath();
+    ctx.moveTo(points[0]![0], points[0]![1]);
+    for (let k = 1; k < points.length; k++) ctx.lineTo(points[k]![0], points[k]![1]);
+    ctx.closePath();
+    ctx.fillStyle = material;
+    ctx.fill();
+
+    ctx.save();
+    ctx.clip();
+    if (cube) {
+      let signedArea = 0;
+      for (let j = 0; j < points.length; j++) {
+        const [x1, y1] = points[j]!;
+        const [x2, y2] = points[(j + 1) % points.length]!;
+        signedArea += x1 * y2 - x2 * y1;
       }
-  return { vertices, faces };
+      const inward = signedArea >= 0 ? 1 : -1;
+      for (const [j, [x, y]] of points.entries()) {
+        const [x2, y2] = points[(j + 1) % points.length]!;
+        const size = Math.hypot(x2 - x, y2 - y);
+        if (size < 0.5) continue;
+        // 指向多边形内侧的单位法向（兼容屏幕坐标系正负绕序）
+        const dx = (inward * (y - y2)) / size;
+        const dy = (inward * (x2 - x)) / size;
+        const width = (0.025 + 0.055 * facing) * screenRadius;
+        const bevel = ctx.createLinearGradient(x, y, x + dx * width, y + dy * width);
+        const strength = clamp(0.17 + 0.075 * (dx - dy), 0.06, 0.28);
+        bevel.addColorStop(0, `rgba(255,255,255,${strength})`);
+        bevel.addColorStop(0.35, `rgba(255,255,255,${strength * 0.32})`);
+        bevel.addColorStop(1, "rgba(255,255,255,0)");
+        ctx.fillStyle = bevel;
+        ctx.fill();
+      }
+    } else {
+      const edge = ctx.createLinearGradient(
+        cx - screenRadius * 0.35,
+        cy - screenRadius * 0.8,
+        cx + screenRadius * 0.35,
+        cy + screenRadius * 0.8,
+      );
+      edge.addColorStop(0, "rgba(255,255,255,.42)");
+      edge.addColorStop(1, "rgba(255,255,255,.1)");
+      ctx.strokeStyle = edge;
+      ctx.lineWidth = Math.max(0.7, 0.018 * screenRadius);
+      ctx.stroke();
+    }
+
+    // 落定瞬间在结果面上扫过一道克制的镜面微光
+    if (glintProgress > 0 && glintProgress < 1 && index === winFaceIndex) {
+      const sweep = (glintProgress * 2.6 - 1.3) * screenRadius;
+      const glint = ctx.createLinearGradient(
+        cx + sweep - screenRadius * 0.5,
+        cy - screenRadius * 0.5,
+        cx + sweep + screenRadius * 0.5,
+        cy + screenRadius * 0.5,
+      );
+      const peak = Math.sin(glintProgress * Math.PI) * 0.28;
+      glint.addColorStop(0, "rgba(255,255,255,0)");
+      glint.addColorStop(0.5, `rgba(255,255,255,${peak})`);
+      glint.addColorStop(1, "rgba(255,255,255,0)");
+      ctx.fillStyle = glint;
+      ctx.fill();
+    }
+
+    // 刻字或圆点：在世界坐标用数值切线做精准透视贴面投影
+    const threshold = cube ? 0.19 : kite ? 0.28 : 0.18;
+    const opaque = cube || faces.length === 4 ? 0.76 : 0.92;
+    const alpha = clamp((facing - threshold) / (opaque - threshold), 0, 1);
+    if (alpha > 0) {
+      const baseRight = rotateVecByQuat(face.right, quat);
+      const baseUp = rotateVecByQuat(face.up, quat);
+      const label = labels[index]!;
+      const dots = cube && pips[Number(label)];
+      // 仅对数字刻字在获胜面上应用旋正角，确保停稳后数字端正易读；d6 圆点保持贴合正方形棱
+      const twist = !dots && index === winFaceIndex ? faceUpTwist : 0;
+      const cosT = Math.cos(twist);
+      const sinT = Math.sin(twist);
+      const rightWorld = twist ? sub(scale(baseRight, cosT), scale(baseUp, sinT)) : baseRight;
+      const upWorld = twist ? add(scale(baseUp, cosT), scale(baseRight, sinT)) : baseUp;
+
+      const placeAt = (worldP: Vec3) => {
+        const eps = 0.02;
+        const [x0, y0] = projectPoint(worldP);
+        const [xr, yr] = projectPoint(add(worldP, scale(rightWorld, eps)));
+        const [xu, yu] = projectPoint(add(worldP, scale(upWorld, eps)));
+        const rx = (xr - x0) / eps;
+        const ry = (yr - y0) / eps;
+        const ux = (xu - x0) / eps;
+        const uy = (yu - y0) / eps;
+        // 局部 Canvas +X 映射至 rightWorld，+Y 向下映射至 -upWorld
+        ctx.transform(rx, ry, -ux, -uy, x0, y0);
+      };
+
+      const baseAlpha = cube ? alpha ** 1.2 : kite ? alpha ** 2.1 : alpha ** 1.9;
+      const isWin = index === winFaceIndex;
+      // 落定后结果面保持满对比度清晰可读，非结果邻面柔和压暗避免抢镜（例如 d20 正前邻面反超）
+      const finalAlpha = isWin
+        ? baseAlpha + (1 - baseAlpha) * focusStrength
+        : baseAlpha * (1 - focusStrength * (cube ? 0.55 : 0.72));
+      ctx.globalAlpha = clamp(finalAlpha, 0, 1);
+      if (dots) {
+        const radius = dots.length === 1 ? 0.14 : 0.106;
+        for (const [dx, dy] of dots) {
+          ctx.save();
+          const pipWorld = add(
+            centerWorld,
+            add(scale(rightWorld, dx * 0.305), scale(upWorld, -dy * 0.305)),
+          );
+          placeAt(pipWorld);
+          const enamel = ctx.createLinearGradient(0, -radius, 0, radius);
+          enamel.addColorStop(0, "#a1a5ad");
+          enamel.addColorStop(0.32, "#ebedf1");
+          enamel.addColorStop(1, "#ffffff");
+          ctx.fillStyle = enamel;
+          ctx.beginPath();
+          ctx.arc(0, 0, radius, 0, TAU);
+          ctx.fill();
+          ctx.restore();
+        }
+      } else {
+        ctx.save();
+        placeAt(centerWorld);
+        const size =
+          face.inset *
+          (label.length > 1 ? (kite ? 1.24 : 1.35) : kite ? 1.46 : 1.54) *
+          (0.75 + 0.25 * alpha);
+        if (points.length === 3 && !twist) ctx.translate(0, face.inset * 0.07);
+        ctx.scale(size / 100, size / 100);
+        ctx.font = "700 100px system-ui, sans-serif";
+        ctx.textAlign = "center";
+        ctx.fillStyle = isWin ? "#ffffff" : "#e5e7eb";
+        if (isWin && focusStrength > 0.2) {
+          ctx.shadowColor = `rgba(0,0,0,${0.42 * focusStrength})`;
+          ctx.shadowBlur = 4;
+          ctx.shadowOffsetY = 1.5;
+        }
+        const metrics = ctx.measureText(label);
+        const textX = (metrics.actualBoundingBoxLeft - metrics.actualBoundingBoxRight) / 2;
+        const textY = (metrics.actualBoundingBoxAscent - metrics.actualBoundingBoxDescent) / 2;
+        ctx.fillText(label, textX, textY, 132);
+        // 10 面及以上骰子给 6 / 9 加底杠，随面切线一起透视旋转，避免混淆
+        if (sides >= 10 && (label === "6" || label === "9")) {
+          const underlineY = textY + metrics.actualBoundingBoxDescent + 6;
+          ctx.fillRect(-17, underlineY, 34, 7);
+        }
+        ctx.restore();
+      }
+    }
+    ctx.restore();
+  }
+  ctx.restore();
 }
-function project(vertex: Vec3, rotation: Vec3, x: number, y: number, size: number) {
-  const rotated = rotate(vertex, rotation);
-  const perspective = 5 / (5 - rotated[2] * 0.72);
-  const scale = size * 0.47 * perspective;
-  return { x: x + rotated[0] * scale, y: y - rotated[1] * scale, z: rotated[2] * perspective };
+
+function silhouette(points: [number, number][]): [number, number][] {
+  const sorted = [...points].sort((a, b) => a[0] - b[0] || a[1] - b[1]);
+  const chain = (list: [number, number][]) => {
+    const result: [number, number][] = [];
+    for (const p of list) {
+      while (result.length >= 2) {
+        const a = result.at(-2)!;
+        const b = result.at(-1)!;
+        if ((b[0] - a[0]) * (p[1] - a[1]) > (b[1] - a[1]) * (p[0] - a[0])) break;
+        result.pop();
+      }
+      result.push(p);
+    }
+    result.pop();
+    return result;
+  };
+  const lower = chain(sorted);
+  sorted.reverse();
+  return lower.concat(chain(sorted));
 }
-function faceNormal(face: Face, vertices: Vec3[], rotation: Vec3): Vec3 {
-  const a = rotate(vertices[face[0]!]!, rotation);
-  const b = rotate(vertices[face[1]!]!, rotation);
-  const c = rotate(vertices[face[2]!]!, rotation);
-  return normalize(cross(sub(b, a), sub(c, a)));
-}
-function rotate(vertex: Vec3, rotation: Vec3): Vec3 {
-  let [x, y, z] = vertex;
-  const [rx, ry, rz] = rotation;
-  const cosy = Math.cos(ry),
-    siny = Math.sin(ry);
-  [x, z] = [x * cosy - z * siny, x * siny + z * cosy];
-  const cosx = Math.cos(rx),
-    sinx = Math.sin(rx);
-  [y, z] = [y * cosx - z * sinx, y * sinx + z * cosx];
-  const cosz = Math.cos(rz),
-    sinz = Math.sin(rz);
-  return [x * cosz - y * sinz, x * sinz + y * cosz, z];
-}
-function noise(index: number, salt: number) {
-  const x = Math.sin(index * 12.9898 + salt * 78.233) * 43758.5453;
-  return x - Math.floor(x);
-}
-function clamp(value: number, min: number, max: number) {
-  return Math.min(max, Math.max(min, value));
-}
-function average(values: number[]) {
-  return values.reduce((sum, value) => sum + value, 0) / values.length;
-}
-function averagePoint(points: { x: number; y: number }[]) {
-  return { x: average(points.map((point) => point.x)), y: average(points.map((point) => point.y)) };
-}
-function add(a: Vec3, b: Vec3): Vec3 {
-  return [a[0] + b[0], a[1] + b[1], a[2] + b[2]];
-}
-function sub(a: Vec3, b: Vec3): Vec3 {
-  return [a[0] - b[0], a[1] - b[1], a[2] - b[2]];
-}
-function scale(a: Vec3, value: number): Vec3 {
-  return [a[0] * value, a[1] * value, a[2] * value];
-}
-function dot(a: Vec3, b: Vec3) {
-  return a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
-}
-function cross(a: Vec3, b: Vec3): Vec3 {
-  return [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]];
-}
-function length(a: Vec3) {
-  return Math.hypot(a[0], a[1], a[2]);
-}
-function normalize(a: Vec3): Vec3 {
-  const value = length(a) || 1;
-  return scale(a, 1 / value);
-}
+
+const pips: Record<number, [number, number][]> = {
+  1: [[0, 0]],
+  2: [
+    [-1, -1],
+    [1, 1],
+  ],
+  3: [
+    [-1, -1],
+    [0, 0],
+    [1, 1],
+  ],
+  4: [
+    [-1, -1],
+    [1, -1],
+    [-1, 1],
+    [1, 1],
+  ],
+  5: [
+    [-1, -1],
+    [1, -1],
+    [0, 0],
+    [-1, 1],
+    [1, 1],
+  ],
+  6: [
+    [-1, -1],
+    [1, -1],
+    [-1, 0],
+    [1, 0],
+    [-1, 1],
+    [1, 1],
+  ],
+};

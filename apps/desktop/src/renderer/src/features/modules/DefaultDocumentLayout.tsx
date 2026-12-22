@@ -87,7 +87,7 @@ export function DefaultDocumentLayout({
     ) : null;
   const markdown =
     body?.value && !body.error ? (
-      <Suspense fallback={<p>正在加载正文…</p>}>
+      <Suspense fallback={<p className="whitespace-pre-wrap">{String(body.value)}</p>}>
         <DocumentMarkdown
           skipHtml
           components={documentMarkdownComponents}

@@ -14,6 +14,7 @@ import {
   DialogDescription,
   DialogHeader,
   DialogTitle,
+  useDialogSession,
 } from "../../components/ui/dialog";
 import { ScrollAreaPane } from "../../components/ui/scroll-area";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "../../components/ui/tabs";
@@ -45,6 +46,7 @@ export function CompanionSettingsDialog({
   onOpenChange: (open: boolean) => void;
 }) {
   const [choosingModel, setChoosingModel] = useState(false);
+  const session = useDialogSession(open);
   const roomOptions = desktopOrpc.sessions.ai.get.queryOptions({ input: { roomId } });
   const room = useQuery({ ...roomOptions, enabled: open });
   const label = modelLabel(model, room.data?.selection?.name, room.isPending, Boolean(room.error));
@@ -63,68 +65,66 @@ export function CompanionSettingsDialog({
           <DialogTitle>设置{name}</DialogTitle>
           <DialogDescription>修改将在这名队友下次发言时生效。</DialogDescription>
         </DialogHeader>
-        {open ? (
-          <Tabs
-            key={`${roomId}:${companionId}`}
-            defaultValue="model"
-            className="min-h-0 flex-1 gap-4"
-          >
-            <TabsList className="w-full shrink-0" aria-label="队友设置">
-              <TabsTrigger value="model">模型</TabsTrigger>
-              <TabsTrigger value="voice">声音</TabsTrigger>
-              <TabsTrigger value="initiative">互动</TabsTrigger>
-            </TabsList>
-            <TabsContent value="model" className="min-h-0">
-              <ScrollAreaPane className="h-full">
-                <div className="flex items-center justify-between gap-6">
-                  <div className="min-w-0">
-                    <h3 className="text-sm font-medium">模型</h3>
-                    <p className="text-muted-foreground mt-1 flex flex-wrap items-center gap-1.5 text-xs leading-5 break-words">
-                      <span>{label}</span>
-                      {showFast ? (
-                        <span className="bg-primary/10 text-primary rounded px-1.5 py-0.5 text-[10px] leading-none font-medium">
-                          快速
-                        </span>
-                      ) : null}
-                    </p>
-                    {room.error ? (
-                      <p role="alert" className="text-destructive mt-1 text-xs">
-                        {errorMessage(room.error)}
-                      </p>
+        <Tabs
+          key={`${roomId}:${companionId}:${session}`}
+          defaultValue="model"
+          className="min-h-0 flex-1 gap-4"
+        >
+          <TabsList className="w-full shrink-0" aria-label="队友设置">
+            <TabsTrigger value="model">模型</TabsTrigger>
+            <TabsTrigger value="voice">声音</TabsTrigger>
+            <TabsTrigger value="initiative">互动</TabsTrigger>
+          </TabsList>
+          <TabsContent value="model" className="min-h-0">
+            <ScrollAreaPane className="h-full">
+              <div className="flex items-center justify-between gap-6">
+                <div className="min-w-0">
+                  <h3 className="text-sm font-medium">模型</h3>
+                  <p className="text-muted-foreground mt-1 flex flex-wrap items-center gap-1.5 text-xs leading-5 break-words">
+                    <span>{label}</span>
+                    {showFast ? (
+                      <span className="bg-primary/10 text-primary rounded px-1.5 py-0.5 text-[10px] leading-none font-medium">
+                        快速
+                      </span>
                     ) : null}
-                  </div>
-                  <Button
-                    variant="outline"
-                    size="sm"
-                    className="shrink-0"
-                    onClick={() => setChoosingModel(true)}
-                  >
-                    {model ? "更换模型" : "选择模型"}
-                  </Button>
+                  </p>
+                  {room.error ? (
+                    <p role="alert" className="text-destructive mt-1 text-xs">
+                      {errorMessage(room.error)}
+                    </p>
+                  ) : null}
                 </div>
-              </ScrollAreaPane>
-            </TabsContent>
-            <TabsContent value="voice" keepMounted className="min-h-0">
-              <ScrollAreaPane className="h-full">
-                <CompanionVoiceSettings roomId={roomId} companionId={companionId} name={name} />
-              </ScrollAreaPane>
-            </TabsContent>
-            <TabsContent value="initiative" keepMounted className="min-h-0">
-              <ScrollAreaPane className="h-full">
-                <CompanionDocumentSettings
-                  roomId={roomId}
-                  companionId={companionId}
-                  enabled={documentAccess}
-                />
-                <CompanionInitiativeSettings
-                  roomId={roomId}
-                  companionId={companionId}
-                  initiative={initiative ?? defaultCompanionInitiative}
-                />
-              </ScrollAreaPane>
-            </TabsContent>
-          </Tabs>
-        ) : null}
+                <Button
+                  variant="outline"
+                  size="sm"
+                  className="shrink-0"
+                  onClick={() => setChoosingModel(true)}
+                >
+                  {model ? "更换模型" : "选择模型"}
+                </Button>
+              </div>
+            </ScrollAreaPane>
+          </TabsContent>
+          <TabsContent value="voice" keepMounted className="min-h-0">
+            <ScrollAreaPane className="h-full">
+              <CompanionVoiceSettings roomId={roomId} companionId={companionId} name={name} />
+            </ScrollAreaPane>
+          </TabsContent>
+          <TabsContent value="initiative" keepMounted className="min-h-0">
+            <ScrollAreaPane className="h-full">
+              <CompanionDocumentSettings
+                roomId={roomId}
+                companionId={companionId}
+                enabled={documentAccess}
+              />
+              <CompanionInitiativeSettings
+                roomId={roomId}
+                companionId={companionId}
+                initiative={initiative ?? defaultCompanionInitiative}
+              />
+            </ScrollAreaPane>
+          </TabsContent>
+        </Tabs>
       </DialogContent>
       <ModelDialog
         roomId={roomId}
@@ -163,6 +163,11 @@ function ModelDialog({
   const room = useQuery({ ...roomOptions, enabled: open });
   const models = useQuery({ ...modelsOptions, enabled: open });
   const [managing, setManaging] = useState(false);
+  const [wasOpen, setWasOpen] = useState(open);
+  if (open !== wasOpen) {
+    setWasOpen(open);
+    if (open && managing) setManaging(false);
+  }
   const select = useMutation({
     mutationFn: (next: AiConfig | null) =>
       next
@@ -177,7 +182,6 @@ function ModelDialog({
         : desktopRpc.sessions.companion.clearModel({ roomId, id: companionId }),
     onSuccess: (value) => {
       client.setQueryData(companionOptions.queryKey, value);
-      setManaging(false);
       onOpenChange(false);
     },
   });
@@ -187,9 +191,9 @@ function ModelDialog({
   return (
     <Dialog
       open={open}
-      onOpenChange={(next) => {
+      onOpenChange={onOpenChange}
+      onOpenChangeComplete={(next) => {
         if (!next) setManaging(false);
-        onOpenChange(next);
       }}
     >
       <DialogContent

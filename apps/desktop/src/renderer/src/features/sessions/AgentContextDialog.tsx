@@ -3,7 +3,14 @@ import { useMutation, useQuery } from "@tanstack/react-query";
 import { Copy, RefreshCw } from "lucide-react";
 
 import { Button } from "../../components/ui/button";
-import { Dialog, DialogContent, DialogDescription, DialogTitle } from "../../components/ui/dialog";
+import {
+  Dialog,
+  DialogContent,
+  DialogDescription,
+  DialogTitle,
+  useDialogSession,
+  useRetainedDialogValue,
+} from "../../components/ui/dialog";
 import { ScrollAreaPane } from "../../components/ui/scroll-area";
 import { desktopRpc } from "../../desktop-rpc";
 
@@ -61,14 +68,12 @@ export function AgentContextContents({ context }: { context: AgentContext }) {
   );
 }
 
-export function AgentContextDialog({
+function AgentContextBody({
   roomId,
   actor,
-  onClose,
 }: {
   roomId: string;
   actor: { id: string; name: string };
-  onClose: () => void;
 }) {
   const query = useQuery({
     queryKey: ["agent-context", roomId, actor.id],
@@ -78,7 +83,7 @@ export function AgentContextDialog({
         companionId: actor.id === "host" ? undefined : actor.id,
       }),
     staleTime: 0,
-    gcTime: 0,
+    gcTime: 30_000,
     retry: false,
     refetchOnWindowFocus: false,
     refetchOnReconnect: false,
@@ -89,68 +94,99 @@ export function AgentContextDialog({
     },
   });
   return (
+    <>
+      <div className="space-y-2 border-b p-6 pr-14">
+        <DialogTitle>{actor.name} · 当前上下文</DialogTitle>
+        <DialogDescription>
+          按上下文注入顺序分组，展示已记录的有效内容；最终发送形式与 token 消耗由 Pi
+          和模型接口决定。
+        </DialogDescription>
+        <p className="text-muted-foreground text-xs">
+          待处理消息尚未计入。生成中可刷新查看已记录内容。
+        </p>
+      </div>
+      <div className="flex flex-wrap items-center justify-between gap-2 border-b px-6 py-3">
+        <p className="text-muted-foreground text-xs" role="status">
+          {query.isFetching
+            ? "正在读取上下文…"
+            : query.data
+              ? `读取于 ${new Date(query.data.readAt).toLocaleTimeString("zh-CN")}`
+              : "尚未读取"}
+        </p>
+        <div className="flex gap-2">
+          <Button
+            variant="outline"
+            size="sm"
+            disabled={query.isFetching}
+            onClick={() => {
+              copy.reset();
+              void query.refetch();
+            }}
+          >
+            <RefreshCw className={query.isFetching ? "animate-spin" : ""} />
+            刷新
+          </Button>
+          <Button
+            variant="outline"
+            size="sm"
+            disabled={!query.data?.groups.length || copy.isPending}
+            onClick={() => copy.mutate()}
+          >
+            <Copy />
+            {copy.isSuccess ? "已复制" : "复制全部"}
+          </Button>
+        </div>
+      </div>
+      <ScrollAreaPane className="min-h-0 flex-1" viewportClassName="p-6 overscroll-contain">
+        {query.error ? (
+          <p role="alert" className="text-destructive mb-4 text-sm">
+            读取失败：{query.error.message}，请点击刷新重试。
+          </p>
+        ) : null}
+        {copy.error ? (
+          <p role="alert" className="text-destructive mb-4 text-sm">
+            复制失败：{copy.error.message}
+          </p>
+        ) : null}
+        {query.data ? <AgentContextContents context={query.data} /> : null}
+      </ScrollAreaPane>
+    </>
+  );
+}
+
+export function AgentContextDialog({
+  roomId,
+  actor,
+  open = Boolean(actor),
+  onClose,
+}: {
+  roomId: string;
+  actor: { id: string; name: string } | null;
+  open?: boolean;
+  onClose: () => void;
+}) {
+  const dialogOpen = open && Boolean(actor);
+  const [activeActor, clearActiveActor] = useRetainedDialogValue(actor, dialogOpen);
+  const session = useDialogSession(dialogOpen);
+
+  return (
     <Dialog
-      open
-      onOpenChange={(open) => {
-        if (!open) onClose();
+      open={dialogOpen}
+      onOpenChange={(next) => {
+        if (!next) onClose();
+      }}
+      onOpenChangeComplete={(next) => {
+        if (!next) clearActiveActor();
       }}
     >
       <DialogContent className="flex h-[85dvh] flex-col gap-0 overflow-hidden p-0 sm:max-w-4xl">
-        <div className="space-y-2 border-b p-6 pr-14">
-          <DialogTitle>{actor.name} · 当前上下文</DialogTitle>
-          <DialogDescription>
-            按上下文注入顺序分组，展示已记录的有效内容；最终发送形式与 token 消耗由 Pi
-            和模型接口决定。
-          </DialogDescription>
-          <p className="text-muted-foreground text-xs">
-            待处理消息尚未计入。生成中可刷新查看已记录内容。
-          </p>
-        </div>
-        <div className="flex flex-wrap items-center justify-between gap-2 border-b px-6 py-3">
-          <p className="text-muted-foreground text-xs" role="status">
-            {query.isFetching
-              ? "正在读取上下文…"
-              : query.data
-                ? `读取于 ${new Date(query.data.readAt).toLocaleTimeString("zh-CN")}`
-                : "尚未读取"}
-          </p>
-          <div className="flex gap-2">
-            <Button
-              variant="outline"
-              size="sm"
-              disabled={query.isFetching}
-              onClick={() => {
-                copy.reset();
-                void query.refetch();
-              }}
-            >
-              <RefreshCw className={query.isFetching ? "animate-spin" : ""} />
-              刷新
-            </Button>
-            <Button
-              variant="outline"
-              size="sm"
-              disabled={!query.data?.groups.length || copy.isPending}
-              onClick={() => copy.mutate()}
-            >
-              <Copy />
-              {copy.isSuccess ? "已复制" : "复制全部"}
-            </Button>
-          </div>
-        </div>
-        <ScrollAreaPane className="min-h-0 flex-1" viewportClassName="p-6 overscroll-contain">
-          {query.error ? (
-            <p role="alert" className="text-destructive mb-4 text-sm">
-              读取失败：{query.error.message}，请点击刷新重试。
-            </p>
-          ) : null}
-          {copy.error ? (
-            <p role="alert" className="text-destructive mb-4 text-sm">
-              复制失败：{copy.error.message}
-            </p>
-          ) : null}
-          {query.data ? <AgentContextContents context={query.data} /> : null}
-        </ScrollAreaPane>
+        {activeActor ? (
+          <AgentContextBody
+            key={`${activeActor.id}:${session}`}
+            roomId={roomId}
+            actor={activeActor}
+          />
+        ) : null}
       </DialogContent>
     </Dialog>
   );

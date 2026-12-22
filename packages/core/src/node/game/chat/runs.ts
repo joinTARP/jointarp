@@ -71,19 +71,23 @@ export class ChatRuns {
     };
   }
 
-  reactToAction(state: RoomState, source: ChatMessage, ids: string[]) {
-    this.context.mentions.defer(state, async (alive) => {
-      await this.continueCompanions(
-        state,
-        source,
-        {
-          remainingIds: ids,
-          beforeHost: { source },
-        },
-        new AbortController().signal,
-        alive,
-      );
-    });
+  reactToAction(state: RoomState, source: ChatMessage, ids: string[], kick = true) {
+    this.context.mentions.defer(
+      state,
+      async (alive) => {
+        await this.continueCompanions(
+          state,
+          source,
+          {
+            remainingIds: ids,
+            beforeHost: { source },
+          },
+          new AbortController().signal,
+          alive,
+        );
+      },
+      kick,
+    );
   }
 
   start(

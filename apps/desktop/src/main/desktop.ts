@@ -1,6 +1,7 @@
 import { isAbsolute, join } from "node:path";
 
-import { ChatService, createHybridRuntime } from "@jointarp/core/node";
+import { createHybridRuntime } from "@jointarp/core/node/agent/hybrid-runtime";
+import { ChatService } from "@jointarp/core/node/game/chat-service";
 import { narrationGapMs } from "@jointarp/core/shared/narration";
 import { modulePreviewHash } from "@jointarp/module-cli/commands";
 import { parseModuleImportLink } from "@shared/module-import";
@@ -122,10 +123,11 @@ export async function startDesktop(modulePath?: string, importUrl?: string): Pro
   const acpPresets = acpProviderPresets({ agyCli, grokCli });
   const gameSettings = new LocalGameSettings(configLocation.directory, { agyCli, grokCli });
   const subscriptionAuth = new SubscriptionAuth(
-    () => gameSettings.modelRuntime(),
+    () => gameSettings.authRuntime(),
     async (url) => {
       if (!(await openHttpLink(url, Utils.openExternal))) throw new Error("无法打开登录页面");
     },
+    () => gameSettings.invalidateAuthCache(),
   );
   const tts = new TtsService(configLocation.directory);
   const sessionsRoot = join(configLocation.directory, "sessions");

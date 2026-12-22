@@ -23,7 +23,7 @@ import { speechPlayer, useSpeech } from "../tts/use-speech";
 import { CharacterCardDialog } from "./CharacterCardDialog";
 import { chatTimeline } from "./chat-timeline";
 import { ChatComposer } from "./ChatComposer";
-import { MessageEntry } from "./ChatMessageEntry";
+import { MessageEntry, waitForChatMarkdown } from "./ChatMessageEntry";
 import { ChatMessageList, type ChatMessageListHandle } from "./ChatMessageList";
 import { DiceCard } from "./DiceCard";
 import { errorMessage, type GameClient } from "./game-client";
@@ -183,7 +183,7 @@ function RoomChat({
   }, [roles, party.data]);
   const npcViews = useRoomNpcDocuments(roomId, messages, session.documents, speechPlayerNames);
   const resolveNpcPortrait = useMemo(() => createNpcPortraitResolver(npcViews), [npcViews]);
-  const timeline = useMemo(() => chatTimeline(messages, showReasoning), [messages, showReasoning]);
+  const timeline = useMemo(() => chatTimeline(messages), [messages]);
   const onBottomChange = useCallback(
     (atBottom: boolean) => {
       bottom.current = atBottom;
@@ -223,12 +223,8 @@ function RoomChat({
     for (const id of roleMap.keys()) ids.add(id);
     return ids;
   }, [mentionTargets.data, player?.id, roleMap]);
-  const [dockHeight, setDockHeight] = useState(0);
-  const dockRef = useCallback((node: HTMLDivElement | null) => {
-    if (!node) return;
-    const observer = new ResizeObserver(() => setDockHeight(node.offsetHeight));
-    observer.observe(node);
-    return () => observer.disconnect();
+  const onBottomInsetChange = useCallback((height: number) => {
+    messageList.current?.setBottomInset(height);
   }, []);
 
   const announcedView = useRef(false);
@@ -267,19 +263,31 @@ function RoomChat({
       message.kind === "scripted" || (message.kind === "card" && message.card.type !== "ready"),
   );
   const showLobby = !storyStarted && (readyCard !== undefined || (prelude && !ready));
+  const [markdownReady, setMarkdownReady] = useState(false);
+  useEffect(() => {
+    let active = true;
+    void waitForChatMarkdown().then(() => {
+      if (active) setMarkdownReady(true);
+    });
+    return () => {
+      active = false;
+    };
+  }, []);
+  const needMarkdown = !showLobby && messages.length > 0;
+  const contentReady = viewReady && (!needMarkdown || markdownReady);
   useComposerFocus(
     composer.mentionField,
-    active && viewReady && !showLobby,
+    active && contentReady && !showLobby,
     composer.toggleChatOnly,
   );
   useEffect(() => {
     onGateChangeRef.current?.(showLobby);
-    if (viewReady && !announcedView.current) {
+    if (contentReady && !announcedView.current) {
       announcedView.current = true;
       onViewReadyRef.current?.(showLobby);
     }
     return () => onGateChangeRef.current?.(false);
-  }, [showLobby, viewReady]);
+  }, [showLobby, contentReady]);
 
   return (
     <PlayerRolesContext.Provider value={roleMap}>
@@ -320,7 +328,7 @@ function RoomChat({
             <ReadyLobby module={module} message={readyCard} roomId={roomId} playerId={player?.id} />
           </>
         ) : (
-          <div className="motion-safe:animate-in motion-safe:fade-in relative flex min-h-0 min-w-0 flex-1 flex-col motion-safe:duration-500">
+          <div className="relative flex min-h-0 min-w-0 flex-1 flex-col">
             <ChatMessageList
               ref={messageList}
               entries={timeline}
@@ -329,7 +337,6 @@ function RoomChat({
               onLoadOlder={() => void loadOlder()}
               onBottomChange={onBottomChange}
               unread={unread}
-              bottomInset={dockHeight}
               emptyState={
                 !messages.length ? (
                   <div className="flex min-h-72 flex-col items-center justify-center py-16 text-center">
@@ -387,8 +394,7 @@ function RoomChat({
               profile={profile}
               speech={speech}
               mentions={mentions}
-              dockRef={dockRef}
-              showReasoning={showReasoning}
+              onBottomInsetChange={onBottomInsetChange}
               relay={
                 relayActive
                   ? {

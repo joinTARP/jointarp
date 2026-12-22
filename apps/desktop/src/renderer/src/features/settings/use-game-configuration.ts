@@ -75,8 +75,10 @@ export function useGameConfiguration({ settings, onSave }: GameConfigurationProp
   async function chooseAfterFlush(patch: GameDefaultsPatch) {
     if (await flush()) await choose(patch);
   }
-  useRegisterSave(async () => {
-    if (flight.current) await flight.current;
+  useRegisterSave(() => {
+    if (flight.current) {
+      return flight.current.then(() => (failed.current ? choose(failed.current) : true));
+    }
     return failed.current ? choose(failed.current) : true;
   });
   return {

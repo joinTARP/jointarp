@@ -1,15 +1,17 @@
+import { createHash } from "node:crypto";
+import { readFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
 
 import type { AuthContext, Model, Provider } from "@earendil-works/pi-ai";
-import { builtinProviders } from "@earendil-works/pi-ai/providers/all";
 import { discoverAcpModels, type AcpDiscoveredModel } from "@jointarp/core/node/agent/acp-client";
-import { ModelRuntime, InMemoryModelsStore } from "@jointarp/core/node/agent/models";
+import type { ModelRuntime } from "@jointarp/core/node/agent/models";
 import { createIdentityId } from "@jointarp/core/node/identity";
 import { structuredFile, StructuredFileError } from "@jointarp/core/node/storage/structured-file";
 import {
   playerSchema,
   customAiApis,
   type AiSettings,
+  type Player,
   type ThinkingLevel,
   type AvailableAiModel,
 } from "@jointarp/core/shared/game";
@@ -27,6 +29,7 @@ import {
   type StoredGameSettings,
 } from "../config/app-settings";
 import { createSerialQueue } from "../serial-queue";
+import { ensureBunOAuthFlows } from "./subscription-auth";
 
 export const ACP_PROVIDER_ID = "antigravity";
 export const GROK_PROVIDER_ID = "grok-build";
@@ -79,6 +82,55 @@ interface LocalGameSettingsOptions {
   grokCli?: string;
 }
 const ACP_API = "tarp-acp";
+const ACP_DISCOVERY_TIMEOUT_MS = 15_000;
+
+/** 文件内容指纹：string 为 sha256，null 表示文件不存在，undefined 表示无法读取需穿透缓存。 */
+type FileFingerprint = string | null | undefined;
+
+interface ModelStateCache {
+  readonly modelsFingerprint: string | null;
+  readonly authFingerprint: string | null;
+  readonly acpVersion: number;
+  readonly definitions: z.infer<typeof modelsSchema>;
+  readonly runtime: ModelRuntime;
+}
+
+interface PublicSettingsCache {
+  readonly configFingerprint: string | null;
+  readonly modelsFingerprint: string | null;
+  readonly authFingerprint: string | null;
+  readonly acpVersion: number;
+  readonly value: AiSettings;
+}
+
+interface AvailableModelsCache {
+  readonly modelsFingerprint: string | null;
+  readonly authFingerprint: string | null;
+  readonly acpVersion: number;
+  readonly models: AvailableAiModel[];
+}
+
+interface PlayerCache {
+  readonly configFingerprint: string | null;
+  readonly player: Player;
+}
+
+async function fileFingerprint(filePath: string): Promise<FileFingerprint> {
+  try {
+    const content = await readFile(filePath);
+    return createHash("sha256").update(content).digest("hex");
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return null;
+    return undefined;
+  }
+}
+
+function cloneAiSettings(value: AiSettings): AiSettings {
+  return {
+    providers: value.providers.map((provider) => ({ ...provider })),
+    defaultModel: value.defaultModel ? { ...value.defaultModel } : null,
+  };
+}
 
 function createAcpProvider(
   providerId: string,
@@ -170,16 +222,54 @@ export class LocalGameSettings {
   private readonly configPath: string;
   private readonly modelsPath: string;
   private readonly authPath: string;
-  private readonly builtins = builtinProviders();
+  private builtinsPromise?: Promise<readonly Provider[]>;
+  private providerOptionsCache?: readonly { id: string; name: string }[];
   private runtimePromise?: Promise<ModelRuntime>;
   private readonly serial = createSerialQueue();
+  private readonly playerSerial = createSerialQueue();
   private readonly acpPresets: AcpProviderPreset[];
+  private readonly acpPresetIds: Set<string>;
   private readonly acpFastModels = new Map<string, Set<string>>();
+  private readonly acpAbortController = new AbortController();
+  private acpDiscoveryPromise?: Promise<void>;
+  private acpDiscovered = false;
+  private acpDiscoveryVersion = 0;
+  private modelStateCache?: ModelStateCache;
+  private modelRefreshInFlight?: Promise<ModelSettings>;
+  private publicSettingsCache?: PublicSettingsCache;
+  private availableModelsCache?: AvailableModelsCache;
+  private availableModelsInFlight?: Promise<AvailableAiModel[]>;
+  private playerCache?: PlayerCache;
   constructor(root: string, options: LocalGameSettingsOptions = {}) {
     this.configPath = join(root, appSettingsFileName);
     this.modelsPath = join(root, "models.json");
     this.authPath = join(root, "auth.json");
     this.acpPresets = acpProviderPresets(options);
+    this.acpPresetIds = new Set(this.acpPresets.map((preset) => preset.id));
+  }
+  private loadBuiltins(): Promise<readonly Provider[]> {
+    this.builtinsPromise ??= import("@earendil-works/pi-ai/providers/all")
+      .then(({ builtinProviders }) => builtinProviders())
+      .catch((error) => {
+        this.builtinsPromise = undefined;
+        throw error;
+      });
+    return this.builtinsPromise;
+  }
+  private async loadProviderOptions(): Promise<readonly { id: string; name: string }[]> {
+    if (!this.providerOptionsCache) {
+      const builtins = await this.loadBuiltins();
+      this.providerOptionsCache = [
+        ...builtins
+          .filter(
+            (provider) =>
+              provider.id !== "openai-codex" && provider.auth.apiKey && provider.getModels().length,
+          )
+          .map((provider) => ({ id: provider.id, name: provider.name })),
+        ...this.acpPresets.map(({ id, name }) => ({ id, name })),
+      ];
+    }
+    return this.providerOptionsCache;
   }
   private modelsFile() {
     return structuredFile(this.modelsPath, {
@@ -198,42 +288,36 @@ export class LocalGameSettings {
       throw error;
     }
   }
-  private runtime(): Promise<ModelRuntime> {
+  private invalidateModelCaches(): void {
+    this.modelStateCache = undefined;
+    this.publicSettingsCache = undefined;
+    this.availableModelsCache = undefined;
+  }
+  invalidateAuthCache(): void {
+    this.invalidateModelCaches();
+  }
+  private baseRuntime(): Promise<ModelRuntime> {
     if (!this.runtimePromise) {
-      this.runtimePromise = ModelRuntime.create({
-        authPath: this.authPath,
-        modelsPath: this.modelsPath,
-        modelsStore: new InMemoryModelsStore(),
-        allowModelNetwork: false,
-        refreshOnCreate: false,
-      })
-        .then(async (runtime) => {
-          for (const provider of this.builtins)
+      this.runtimePromise = Promise.all([
+        import("@jointarp/core/node/agent/models"),
+        this.loadBuiltins(),
+        ensureBunOAuthFlows(),
+      ])
+        .then(async ([{ ModelRuntime, InMemoryModelsStore }, builtins]) => {
+          const runtime = await ModelRuntime.create({
+            authPath: this.authPath,
+            modelsPath: this.modelsPath,
+            modelsStore: new InMemoryModelsStore(),
+            allowModelNetwork: false,
+            refreshOnCreate: false,
+          });
+          for (const provider of builtins)
             if (provider.auth.apiKey) runtime.registerNativeProvider(desktopProvider(provider));
           for (const agent of this.acpPresets) {
-            try {
-              const discovered = await discoverAcpModels({
-                command: agent.command,
-                args: agent.args,
-                cwd: dirname(this.configPath),
-              });
-              this.acpFastModels.set(
-                agent.id,
-                new Set(discovered.filter((item) => item.supportsFast).map((item) => item.id)),
-              );
-              runtime.registerNativeProvider(
-                createAcpProvider(
-                  agent.id,
-                  agent.name,
-                  discovered.length ? discovered : [{ id: "default", name: agent.name }],
-                ),
-              );
-            } catch {
-              this.acpFastModels.set(agent.id, new Set());
-              runtime.registerNativeProvider(
-                createAcpProvider(agent.id, agent.name, [{ id: "default", name: agent.name }]),
-              );
-            }
+            this.acpFastModels.set(agent.id, new Set());
+            runtime.registerNativeProvider(
+              createAcpProvider(agent.id, agent.name, [{ id: "default", name: agent.name }]),
+            );
           }
           return runtime;
         })
@@ -244,6 +328,65 @@ export class LocalGameSettings {
     }
     return this.runtimePromise;
   }
+  /** 供订阅认证读写凭据使用，无需等待 ACP 模型发现或全量刷新模型目录。 */
+  authRuntime(): Promise<ModelRuntime> {
+    return this.baseRuntime();
+  }
+  private startAcpDiscovery(): Promise<void> {
+    if (!this.acpPresets.length || this.acpDiscovered) return Promise.resolve();
+    if (!this.acpDiscoveryPromise) {
+      const discovery = (async () => {
+        const discoveredByAgent = await Promise.all(
+          this.acpPresets.map(async (agent) => {
+            const signal = AbortSignal.any([
+              this.acpAbortController.signal,
+              AbortSignal.timeout(ACP_DISCOVERY_TIMEOUT_MS),
+            ]);
+            try {
+              const discovered = await discoverAcpModels(
+                {
+                  command: agent.command,
+                  args: agent.args,
+                  cwd: dirname(this.configPath),
+                },
+                { signal },
+              );
+              return { agent, discovered };
+            } catch {
+              return { agent, discovered: [] as readonly AcpDiscoveredModel[] };
+            }
+          }),
+        );
+        if (this.acpAbortController.signal.aborted) return;
+        await this.serial(async () => {
+          if (this.acpAbortController.signal.aborted) return;
+          const runtime = await this.baseRuntime();
+          for (const { agent, discovered } of discoveredByAgent) {
+            this.acpFastModels.set(
+              agent.id,
+              new Set(discovered.filter((item) => item.supportsFast).map((item) => item.id)),
+            );
+            runtime.registerNativeProvider(
+              createAcpProvider(
+                agent.id,
+                agent.name,
+                discovered.length ? discovered : [{ id: "default", name: agent.name }],
+              ),
+            );
+          }
+          await this.refreshRuntime(runtime);
+          this.acpDiscovered = true;
+          this.acpDiscoveryVersion++;
+          this.invalidateModelCaches();
+        });
+      })().catch((error) => {
+        if (this.acpDiscoveryPromise === discovery) this.acpDiscoveryPromise = undefined;
+        throw error;
+      });
+      this.acpDiscoveryPromise = discovery;
+    }
+    return this.acpDiscoveryPromise;
+  }
   private async refreshRuntime(runtime: ModelRuntime): Promise<void> {
     await runtime.refresh({ allowNetwork: false });
     const error = runtime.getError();
@@ -251,13 +394,93 @@ export class LocalGameSettings {
     if (error && !error.startsWith("Availability refresh:"))
       throw new AppConfigError(this.modelsPath, "模型定义或服务商配置无效。");
   }
-  /** 每次业务读取重新加载磁盘；同一次操作复用这份配置与运行时。 */
+  private async syncModelStateCache(models: ModelSettings, acpVersion: number): Promise<void> {
+    const [modelsFingerprint, authFingerprint] = await Promise.all([
+      fileFingerprint(this.modelsPath),
+      fileFingerprint(this.authPath),
+    ]);
+    if (
+      modelsFingerprint !== undefined &&
+      authFingerprint !== undefined &&
+      acpVersion === this.acpDiscoveryVersion
+    ) {
+      this.modelStateCache = {
+        modelsFingerprint,
+        authFingerprint,
+        acpVersion,
+        definitions: models.definitions,
+        runtime: models.runtime,
+      };
+    } else {
+      this.modelStateCache = undefined;
+    }
+  }
+  /** 基于 models.json 与 auth.json 内容指纹做进程内缓存；变更时自动失效并重新加载。 */
   private async loadModels(): Promise<ModelSettings> {
-    // 应用的配置只接收标准 JSON；pi 负责完整的模型定义与协议校验。
-    const definitions = await this.modelsOperation(() => this.modelsFile().read());
-    const runtime = await this.runtime();
-    await this.refreshRuntime(runtime);
-    return { runtime, definitions };
+    for (;;) {
+      const [modelsFingerprint, authFingerprint] = await Promise.all([
+        fileFingerprint(this.modelsPath),
+        fileFingerprint(this.authPath),
+      ]);
+      const cached = this.modelStateCache;
+      if (
+        cached &&
+        modelsFingerprint !== undefined &&
+        authFingerprint !== undefined &&
+        cached.modelsFingerprint === modelsFingerprint &&
+        cached.authFingerprint === authFingerprint &&
+        cached.acpVersion === this.acpDiscoveryVersion
+      ) {
+        return { runtime: cached.runtime, definitions: cached.definitions };
+      }
+      if (this.modelRefreshInFlight) {
+        await this.modelRefreshInFlight.catch(() => undefined);
+        continue;
+      }
+      const refresh = (async (): Promise<ModelSettings> => {
+        const acpVersion = this.acpDiscoveryVersion;
+        // 应用的配置只接收标准 JSON；pi 负责完整的模型定义与协议校验。
+        const definitions =
+          cached &&
+          modelsFingerprint !== undefined &&
+          cached.modelsFingerprint === modelsFingerprint
+            ? cached.definitions
+            : await this.modelsOperation(() => this.modelsFile().read());
+        const runtime = await this.baseRuntime();
+        await this.refreshRuntime(runtime);
+        const [afterModels, afterAuth] = await Promise.all([
+          fileFingerprint(this.modelsPath),
+          fileFingerprint(this.authPath),
+        ]);
+        if (
+          afterModels !== undefined &&
+          afterAuth !== undefined &&
+          afterModels === modelsFingerprint &&
+          afterAuth === authFingerprint &&
+          acpVersion === this.acpDiscoveryVersion
+        ) {
+          this.modelStateCache = {
+            modelsFingerprint: afterModels,
+            authFingerprint: afterAuth,
+            acpVersion,
+            definitions,
+            runtime,
+          };
+        } else {
+          this.modelStateCache = undefined;
+        }
+        return { runtime, definitions };
+      })();
+      this.modelRefreshInFlight = refresh;
+      try {
+        return await refresh;
+      } catch (error) {
+        this.invalidateModelCaches();
+        throw error;
+      } finally {
+        if (this.modelRefreshInFlight === refresh) this.modelRefreshInFlight = undefined;
+      }
+    }
   }
   async modelRuntime(): Promise<ModelRuntime> {
     return (await this.loadModels()).runtime;
@@ -278,22 +501,29 @@ export class LocalGameSettings {
   defaults() {
     return readGameDefaults(this.configPath);
   }
-  updateDefaults(patch: GameDefaultsPatch) {
+  async updateDefaults(patch: GameDefaultsPatch) {
+    this.publicSettingsCache = undefined;
     return updateGameDefaults(this.configPath, patch);
   }
   private async publicSettings(models?: ModelSettings): Promise<AiSettings> {
+    const acpVersion = this.acpDiscoveryVersion;
+    const [beforeConfig, beforeModels, beforeAuth] = await Promise.all([
+      fileFingerprint(this.configPath),
+      fileFingerprint(this.modelsPath),
+      fileFingerprint(this.authPath),
+    ]);
     const [settings, { definitions, runtime }] = await Promise.all([
       this.load(),
       models ?? this.loadModels(),
     ]);
-    const stored = await runtime.listCredentials();
-    const builtinIds = new Set(this.builtins.map((provider) => provider.id));
+    const [stored, builtins] = await Promise.all([runtime.listCredentials(), this.loadBuiltins()]);
+    const builtinIds = new Set(builtins.map((provider) => provider.id));
     const providers = runtime
       .getProviders()
       .filter(
         (provider) =>
           provider.id !== "openai-codex" &&
-          (this.acpPresets.some((preset) => preset.id === provider.id) ||
+          (this.acpPresetIds.has(provider.id) ||
             definitions.providers[provider.id] ||
             stored.some((value) => value.providerId === provider.id) ||
             runtime.hasConfiguredAuth(provider.id)),
@@ -301,14 +531,13 @@ export class LocalGameSettings {
       .map((provider) => {
         const definition = definitions.providers[provider.id];
         const custom = Boolean(definition?.models && !builtinIds.has(provider.id));
+        const managed = this.acpPresetIds.has(provider.id);
         return {
           id: provider.id,
           name: provider.name,
           custom,
-          hasKey:
-            this.acpPresets.some((preset) => preset.id === provider.id) ||
-            runtime.hasConfiguredAuth(provider.id),
-          ...(this.acpPresets.some((preset) => preset.id === provider.id) ? { managed: true } : {}),
+          hasKey: managed || runtime.hasConfiguredAuth(provider.id),
+          ...(managed ? { managed: true } : {}),
           ...(custom
             ? {
                 baseUrl: definition?.baseUrl,
@@ -319,26 +548,67 @@ export class LocalGameSettings {
             : {}),
         };
       });
-    return { providers, defaultModel: settings.defaults.ai };
-  }
-  providers() {
-    return this.serial(async () => [
-      ...this.builtins
-        .filter(
-          (provider) =>
-            provider.id !== "openai-codex" && provider.auth.apiKey && provider.getModels().length,
-        )
-        .map((provider) => ({ id: provider.id, name: provider.name })),
-      ...this.acpPresets.map(({ id, name }) => ({ id, name })),
+    const result: AiSettings = { providers, defaultModel: settings.defaults.ai };
+    const [afterConfig, afterModels, afterAuth] = await Promise.all([
+      fileFingerprint(this.configPath),
+      fileFingerprint(this.modelsPath),
+      fileFingerprint(this.authPath),
     ]);
+    if (
+      afterConfig !== undefined &&
+      afterModels !== undefined &&
+      afterAuth !== undefined &&
+      afterConfig === beforeConfig &&
+      afterModels === beforeModels &&
+      afterAuth === beforeAuth &&
+      acpVersion === this.acpDiscoveryVersion
+    ) {
+      this.publicSettingsCache = {
+        configFingerprint: afterConfig,
+        modelsFingerprint: afterModels,
+        authFingerprint: afterAuth,
+        acpVersion,
+        value: cloneAiSettings(result),
+      };
+    } else {
+      this.publicSettingsCache = undefined;
+    }
+    return result;
   }
-  player() {
-    return this.serial(async () => ({ ...(await this.load()).player }));
+  async providers() {
+    const options = await this.loadProviderOptions();
+    return options.map((item) => ({ ...item }));
+  }
+  async player() {
+    const configFingerprint = await fileFingerprint(this.configPath);
+    if (
+      this.playerCache &&
+      configFingerprint !== undefined &&
+      this.playerCache.configFingerprint === configFingerprint
+    ) {
+      return { ...this.playerCache.player };
+    }
+    return this.playerSerial(async () => {
+      const currentFingerprint = await fileFingerprint(this.configPath);
+      if (
+        this.playerCache &&
+        currentFingerprint !== undefined &&
+        this.playerCache.configFingerprint === currentFingerprint
+      ) {
+        return { ...this.playerCache.player };
+      }
+      const player = { ...(await this.load()).player };
+      const updatedFingerprint = await fileFingerprint(this.configPath);
+      if (updatedFingerprint !== undefined)
+        this.playerCache = { configFingerprint: updatedFingerprint, player: { ...player } };
+      return player;
+    });
   }
   updatePlayer(nickname: string) {
-    return this.serial(async () => {
+    return this.playerSerial(async () => {
+      this.playerCache = undefined;
       await this.load();
-      return (
+      const player = (
         await updateStoredAppSettings(this.configPath, (current) => ({
           ...current,
           game: {
@@ -347,20 +617,100 @@ export class LocalGameSettings {
           },
         }))
       ).game!.player;
+      const updatedFingerprint = await fileFingerprint(this.configPath);
+      if (updatedFingerprint !== undefined)
+        this.playerCache = { configFingerprint: updatedFingerprint, player: { ...player } };
+      return { ...player };
     });
   }
   get() {
-    return this.serial(() => this.publicSettings());
+    // 进入模型配置时立即返回无需发现即可确定的服务商；ACP 模型发现放到后台并行预热。
+    if (this.acpPresets.length && !this.acpDiscovered)
+      void this.startAcpDiscovery().catch(() => undefined);
+    return this.serial(async () => {
+      const [configFingerprint, modelsFingerprint, authFingerprint] = await Promise.all([
+        fileFingerprint(this.configPath),
+        fileFingerprint(this.modelsPath),
+        fileFingerprint(this.authPath),
+      ]);
+      const cached = this.publicSettingsCache;
+      if (
+        cached &&
+        configFingerprint !== undefined &&
+        modelsFingerprint !== undefined &&
+        authFingerprint !== undefined &&
+        cached.configFingerprint === configFingerprint &&
+        cached.modelsFingerprint === modelsFingerprint &&
+        cached.authFingerprint === authFingerprint &&
+        cached.acpVersion === this.acpDiscoveryVersion
+      ) {
+        return cloneAiSettings(cached.value);
+      }
+      return this.publicSettings();
+    });
   }
   async availableModels(): Promise<AvailableAiModel[]> {
-    return this.listAvailableModels(await this.modelRuntime());
+    await this.startAcpDiscovery();
+    for (;;) {
+      const [modelsFingerprint, authFingerprint] = await Promise.all([
+        fileFingerprint(this.modelsPath),
+        fileFingerprint(this.authPath),
+      ]);
+      const cached = this.availableModelsCache;
+      if (
+        cached &&
+        modelsFingerprint !== undefined &&
+        authFingerprint !== undefined &&
+        cached.modelsFingerprint === modelsFingerprint &&
+        cached.authFingerprint === authFingerprint &&
+        cached.acpVersion === this.acpDiscoveryVersion
+      ) {
+        return cached.models.map((item) => ({ ...item }));
+      }
+      if (this.availableModelsInFlight) {
+        await this.availableModelsInFlight.catch(() => undefined);
+        continue;
+      }
+      const load = (async (): Promise<AvailableAiModel[]> => {
+        const acpVersion = this.acpDiscoveryVersion;
+        const { runtime } = await this.loadModels();
+        const listed = this.listAvailableModels(runtime);
+        const [afterModels, afterAuth] = await Promise.all([
+          fileFingerprint(this.modelsPath),
+          fileFingerprint(this.authPath),
+        ]);
+        if (
+          afterModels !== undefined &&
+          afterAuth !== undefined &&
+          afterModels === modelsFingerprint &&
+          afterAuth === authFingerprint &&
+          acpVersion === this.acpDiscoveryVersion
+        ) {
+          this.availableModelsCache = {
+            modelsFingerprint: afterModels,
+            authFingerprint: afterAuth,
+            acpVersion,
+            models: listed,
+          };
+        } else {
+          this.availableModelsCache = undefined;
+        }
+        return listed.map((item) => ({ ...item }));
+      })();
+      this.availableModelsInFlight = load;
+      try {
+        return await load;
+      } finally {
+        if (this.availableModelsInFlight === load) this.availableModelsInFlight = undefined;
+      }
+    }
   }
   private supportsFastModel(model: Model<any>): boolean {
     if (model.api === "openai-responses" || model.api === "openai-codex-responses") return true;
     return this.acpFastModels.get(model.provider)?.has(model.id) ?? false;
   }
-  private async listAvailableModels(runtime: ModelRuntime): Promise<AvailableAiModel[]> {
-    return (await runtime.getAvailable()).map((model) => ({
+  private listAvailableModels(runtime: ModelRuntime): AvailableAiModel[] {
+    return runtime.getAvailableSnapshot().map((model) => ({
       provider: model.provider,
       model: model.id,
       name: model.name,
@@ -370,11 +720,13 @@ export class LocalGameSettings {
   }
   setDefaultModel(provider: string, model: string, thinkingLevel?: ThinkingLevel, fast?: boolean) {
     return this.serial(async () => {
+      if (this.acpPresetIds.has(provider)) await this.startAcpDiscovery();
       const models = await this.loadModels();
-      const selected = (await this.listAvailableModels(models.runtime)).find(
+      const selected = this.listAvailableModels(models.runtime).find(
         (item) => item.provider === provider && item.model === model,
       );
       if (!selected) throw new ORPCError("PRECONDITION_FAILED", { message: "此模型当前不可用" });
+      this.publicSettingsCache = undefined;
       await this.load();
       await updateStoredAppSettings(this.configPath, (current) => ({
         ...current,
@@ -395,6 +747,7 @@ export class LocalGameSettings {
   }
   clearDefaultModel() {
     return this.serial(async () => {
+      this.publicSettingsCache = undefined;
       await this.clearDefault();
       return this.publicSettings();
     });
@@ -420,7 +773,8 @@ export class LocalGameSettings {
           throw new ORPCError("BAD_REQUEST", { message: `本机未检测到可用的 ${managed.name} CLI` });
         return this.publicSettings(models);
       }
-      const builtin = this.builtins.find((provider) => provider.id === parsed.provider);
+      const builtins = await this.loadBuiltins();
+      const builtin = builtins.find((provider) => provider.id === parsed.provider);
       if (parsed.custom ? Boolean(builtin) : !builtin?.auth.apiKey)
         throw new ORPCError("BAD_REQUEST", {
           message: parsed.custom
@@ -439,6 +793,10 @@ export class LocalGameSettings {
           throw new ORPCError("BAD_REQUEST", {
             message: "接口地址必须使用 HTTP(S)，不能包含账号或密码",
           });
+      }
+      const acpVersion = this.acpDiscoveryVersion;
+      this.invalidateModelCaches();
+      if (parsed.custom) {
         // 地址改变时先撤销旧密钥，避免配置更新失败后向新地址发送原密钥。
         if (!sameEndpoint) await runtime.logout(parsed.provider);
         models.definitions = await this.modelsOperation(() =>
@@ -476,14 +834,17 @@ export class LocalGameSettings {
           },
           notify: () => {},
         });
+      await this.syncModelStateCache(models, acpVersion);
       return this.publicSettings(models);
     });
   }
   disconnect(provider: string) {
     return this.serial(async () => {
-      if (this.acpPresets.some((preset) => preset.id === provider)) return this.publicSettings();
+      if (this.acpPresetIds.has(provider)) return this.publicSettings();
       const models = await this.loadModels();
       const { runtime } = models;
+      const acpVersion = this.acpDiscoveryVersion;
+      this.invalidateModelCaches();
       await runtime.logout(provider);
       if (models.definitions.providers[provider]) {
         models.definitions = await this.modelsOperation(() =>
@@ -495,13 +856,16 @@ export class LocalGameSettings {
         );
         await this.refreshRuntime(runtime);
       }
+      await this.syncModelStateCache(models, acpVersion);
       return this.publicSettings(models);
     });
   }
   async close(): Promise<void> {
-    await this.runtimePromise;
+    this.acpAbortController.abort();
+    await Promise.allSettled([this.runtimePromise, this.acpDiscoveryPromise]);
   }
   async credentialsFor(selection: AvailableAiModel) {
+    if (this.acpPresetIds.has(selection.provider)) await this.startAcpDiscovery();
     const runtime = await this.modelRuntime();
     if (
       !(await runtime.getAvailable(selection.provider)).some(

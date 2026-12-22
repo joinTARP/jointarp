@@ -9,6 +9,7 @@ import { PageToolbarHeader } from "../../components/StickyPageToolbar";
 import { desktopOrpc } from "../../desktop-rpc";
 import { DocumentImageScope } from "./document-image";
 import { DocumentLibraryScope } from "./document-library-context";
+import { preloadDocumentMarkdown } from "./document-markdown";
 import { DocumentReferences } from "./DocumentReferences";
 import { DocumentTypesPage } from "./DocumentTypesPage";
 import { LaunchOverviewPage } from "./LaunchOverviewPage";
@@ -42,6 +43,10 @@ export function ModulePage() {
         message: loaded.error instanceof Error ? loaded.error.message : "打开模组失败",
       }
     : (loaded.data ?? null);
+
+  useEffect(() => {
+    preloadDocumentMarkdown();
+  }, []);
 
   useEffect(() => {
     setSelectedDocumentPath(null);

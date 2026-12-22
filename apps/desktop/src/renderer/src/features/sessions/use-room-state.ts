@@ -154,7 +154,7 @@ export function useRoomLaunch(roomId: string) {
       queryFn: ({ signal }: { signal: AbortSignal }) => connection.loadDocument(entity, signal),
       placeholderData: keepPreviousData,
       staleTime: Infinity,
-      gcTime: 0,
+      gcTime: 5 * 60_000,
     })),
     combine: (results) => ({
       documents: results.map((query) => query.data),

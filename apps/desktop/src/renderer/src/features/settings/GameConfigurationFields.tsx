@@ -21,6 +21,7 @@ import {
   DialogDescription,
   DialogHeader,
   DialogTitle,
+  useRetainedDialogValue,
 } from "../../components/ui/dialog";
 import {
   Select,
@@ -645,7 +646,9 @@ export function ConfigurationFrame({
     setDialog,
     choose,
   } = configuration;
-  const modelSelection = dialog === "host" ? current.ai : current.companion.model;
+  const dialogOpen = dialog !== null;
+  const [activeDialog, clearActiveDialog] = useRetainedDialogValue(dialog, dialogOpen);
+  const modelSelection = activeDialog === "host" ? current.ai : current.companion.model;
   return (
     <div className={cards ? "space-y-7" : undefined}>
       {error ? (
@@ -673,14 +676,17 @@ export function ConfigurationFrame({
       ) : null}
       {children}
       <Dialog
-        open={dialog !== null}
+        open={dialogOpen}
         onOpenChange={(open) => {
           if (!open && !busy) setDialog(null);
+        }}
+        onOpenChangeComplete={(open) => {
+          if (!open) clearActiveDialog();
         }}
       >
         <DialogContent overlayClassName="z-[110]" className="z-[120] sm:max-w-xl">
           <DialogHeader>
-            <DialogTitle>{dialog === "host" ? "默认主持模型" : "队友默认模型"}</DialogTitle>
+            <DialogTitle>{activeDialog === "host" ? "默认主持模型" : "队友默认模型"}</DialogTitle>
             <DialogDescription>{modelDescription}</DialogDescription>
           </DialogHeader>
           <ModelPicker
@@ -689,6 +695,7 @@ export function ConfigurationFrame({
             busy={disabled}
             loading={models.isPending}
             onSelect={(model) => {
+              if (!dialog) return;
               void choose(dialog === "host" ? { ai: model } : { companion: { model } }).then(
                 (saved) => {
                   if (saved) setDialog(null);

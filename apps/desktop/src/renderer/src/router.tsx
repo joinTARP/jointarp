@@ -1,3 +1,4 @@
+import type { EnsureQueryDataOptions, QueryKey } from "@tanstack/react-query";
 import {
   createHashHistory,
   createRootRoute,
@@ -16,6 +17,21 @@ import { HomePage, ModuleLibraryPage } from "./features/modules/HomePage";
 import { HomeCatalogSkeleton } from "./features/modules/ModuleCardList";
 import { ModuleImportNotice } from "./features/modules/ModuleImportNotice";
 import { ModulePagePending } from "./features/modules/ModuleWorkspace";
+import { HistorySkeleton } from "./features/sessions/HistoryAdventureList";
+import { HistoryPage } from "./features/sessions/HistoryPage";
+
+/** 已有缓存时直接放行路由并在后台刷新，避免切页重新触发全页占位。 */
+function loadQueryWithCache<TQueryFnData, TError, TData, TQueryKey extends QueryKey>(
+  options: EnsureQueryDataOptions<TQueryFnData, TError, TData, TQueryKey>,
+  preload: boolean,
+) {
+  if (preload) return queryClient.ensureQueryData(options);
+  if (queryClient.getQueryData(options.queryKey) !== undefined) {
+    void queryClient.prefetchQuery({ ...options, staleTime: 0 });
+    return;
+  }
+  return queryClient.ensureQueryData({ ...options, staleTime: 0 });
+}
 
 interface RootSearch {
   readonly overlay?: "settings";
@@ -48,7 +64,7 @@ const appRoute = createRoute({
 const homeRoute = createRoute({
   getParentRoute: () => appRoute,
   path: "/",
-  loader: () => queryClient.fetchQuery(desktopOrpc.modules.list.queryOptions({ staleTime: 0 })),
+  loader: ({ preload }) => loadQueryWithCache(desktopOrpc.modules.list.queryOptions(), preload),
   pendingComponent: HomeCatalogSkeleton,
   component: HomePage,
 });
@@ -56,7 +72,7 @@ const homeRoute = createRoute({
 const moduleLibraryRoute = createRoute({
   getParentRoute: () => appRoute,
   path: "/modules",
-  loader: () => queryClient.fetchQuery(desktopOrpc.modules.list.queryOptions({ staleTime: 0 })),
+  loader: ({ preload }) => loadQueryWithCache(desktopOrpc.modules.list.queryOptions(), preload),
   pendingComponent: HomeCatalogSkeleton,
   component: ModuleLibraryPage,
 });
@@ -64,7 +80,9 @@ const moduleLibraryRoute = createRoute({
 const historyRoute = createRoute({
   getParentRoute: () => appRoute,
   path: "/history",
-  component: lazyRouteComponent(() => import("./features/sessions/HistoryPage"), "HistoryPage"),
+  loader: ({ preload }) => loadQueryWithCache(desktopOrpc.sessions.list.queryOptions(), preload),
+  pendingComponent: HistorySkeleton,
+  component: HistoryPage,
 });
 
 interface ModuleSearch {
@@ -102,9 +120,10 @@ const moduleRoute = createRoute({
     };
   },
   loaderDeps: ({ search }) => ({ path: search.path }),
-  loader: ({ deps }) =>
-    queryClient.fetchQuery(
-      desktopOrpc.modules.load.queryOptions({ input: { path: deps.path }, staleTime: 0 }),
+  loader: ({ deps, preload }) =>
+    loadQueryWithCache(
+      desktopOrpc.modules.load.queryOptions({ input: { path: deps.path } }),
+      preload,
     ),
   pendingComponent: ModulePagePending,
   component: lazyRouteComponent(() => import("./features/modules/ModulePage"), "ModulePage"),
@@ -158,8 +177,8 @@ export const router = createRouter({
   history: createHashHistory(),
   defaultPreload: "intent",
   defaultPreloadStaleTime: 0,
-  defaultPendingMs: 120,
-  defaultPendingMinMs: 220,
+  defaultPendingMs: 250,
+  defaultPendingMinMs: 150,
 });
 
 declare module "@tanstack/react-router" {

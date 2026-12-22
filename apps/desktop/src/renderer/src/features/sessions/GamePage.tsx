@@ -28,7 +28,9 @@ import { Tooltip } from "../../components/ui/tooltip";
 import { desktopOrpc, desktopRpc } from "../../desktop-rpc";
 import { useMapUi } from "../maps/map-ui";
 import { MapDialog, MapPanel } from "../maps/MapPanel";
+import { preloadDocumentMarkdown } from "../modules/document-markdown";
 import { DocumentReferences } from "../modules/DocumentReferences";
+import { preloadRoomCollectionLoader } from "../modules/ReferenceCollection";
 import { CharacterSummary } from "./CharacterSummary";
 import { ChatPanel, type ChatPanelHandle } from "./ChatPanel";
 import { GameParty } from "./GameParty";
@@ -80,8 +82,13 @@ export function GamePage() {
   const panelId = useId();
   const [chatStatusSlot, setChatStatusSlot] = useState<HTMLDivElement | null>(null);
   const [confirmLeave, setConfirmLeave] = useState(false);
+  const [showBootIndicator, setShowBootIndicator] = useState(false);
   const [slowBoot, setSlowBoot] = useState(false);
   const [cancelingBoot, setCancelingBoot] = useState(false);
+  useEffect(() => {
+    preloadDocumentMarkdown();
+    preloadRoomCollectionLoader();
+  }, []);
   useEffect(() => {
     const desktop = window.desktopEvents;
     desktop?.setGamePage(true);
@@ -141,6 +148,7 @@ export function GamePage() {
     setAtGate(false);
     setChatSettled(false);
     setEntranceSettled(false);
+    setShowBootIndicator(false);
     setSlowBoot(false);
     setCancelingBoot(false);
   }
@@ -150,11 +158,16 @@ export function GamePage() {
   }, []);
   useEffect(() => {
     if (!booting) {
+      setShowBootIndicator(false);
       setSlowBoot(false);
       return;
     }
-    const timer = setTimeout(() => setSlowBoot(true), 2500);
-    return () => clearTimeout(timer);
+    const indicatorTimer = setTimeout(() => setShowBootIndicator(true), 180);
+    const slowTimer = setTimeout(() => setSlowBoot(true), 2500);
+    return () => {
+      clearTimeout(indicatorTimer);
+      clearTimeout(slowTimer);
+    };
   }, [booting, roomId]);
   const cancelBoot = async () => {
     if (cancelingBoot) return;
@@ -200,9 +213,15 @@ export function GamePage() {
             <SidebarToggle
               collapsed={collapsed}
               onToggle={() => {
+                if (peekTimer.current) {
+                  clearTimeout(peekTimer.current);
+                  peekTimer.current = undefined;
+                }
                 setPeek(false);
                 setCollapsed((value) => !value);
               }}
+              onPointerEnter={collapsed && peek ? revealSidebar : undefined}
+              onPointerLeave={collapsed && peek ? hideSidebar : undefined}
               className={
                 coverStage && collapsed
                   ? "bg-background/70 text-foreground backdrop-blur-md"
@@ -284,7 +303,7 @@ export function GamePage() {
                   tooltip="模组设定 · 在新窗口打开"
                   disabled={!session.data}
                   onClick={() => void desktopRpc.windows.openModule({ roomId })}
-                  className="text-muted-foreground h-11 w-full rounded-xl"
+                  className="text-muted-foreground hover:bg-sidebar-accent/60 active:bg-sidebar-accent hover:text-sidebar-accent-foreground h-11 w-full rounded-xl"
                 >
                   <BookOpen className="size-5" />
                 </Button>
@@ -297,14 +316,14 @@ export function GamePage() {
                   aria-expanded={ready && activeTool === "notes"}
                   disabled={!ready || !active}
                   onClick={() => setActiveTool("notes")}
-                  className="text-muted-foreground aria-expanded:text-sidebar-accent-foreground h-11 w-full rounded-xl"
+                  className="text-muted-foreground hover:bg-sidebar-accent/60 active:bg-sidebar-accent hover:text-sidebar-accent-foreground aria-expanded:bg-sidebar-accent aria-expanded:text-sidebar-accent-foreground aria-expanded:hover:bg-sidebar-accent h-11 w-full rounded-xl"
                 >
                   <NotebookText className="size-5" />
                 </Button>
                 <Button
                   variant="ghost"
                   size="icon"
-                  className={`h-11 w-full rounded-xl ${settingsPage ? "bg-sidebar-accent text-sidebar-accent-foreground" : "text-muted-foreground"}`}
+                  className={`h-11 w-full rounded-xl ${settingsPage ? "bg-sidebar-accent text-sidebar-accent-foreground hover:bg-sidebar-accent active:bg-sidebar-accent" : "text-muted-foreground hover:bg-sidebar-accent/60 active:bg-sidebar-accent hover:text-sidebar-accent-foreground"}`}
                   aria-label="冒险设置"
                   tooltip={lan.data?.remote ? "冒险设置 · 仅房主可管理" : "冒险设置"}
                   aria-haspopup="dialog"
@@ -518,34 +537,36 @@ export function GamePage() {
           <Outlet />
           {booting ? (
             <div className="bg-background absolute inset-0 z-[80] grid place-items-center p-6">
-              <div className="flex flex-col items-center gap-3">
-                <LoadingIndicator label={bootLabel} />
-                {syncRatio !== null && syncPercent !== null ? (
-                  <div
-                    role="progressbar"
-                    aria-label="模组同步进度"
-                    aria-valuenow={syncPercent}
-                    aria-valuemin={0}
-                    aria-valuemax={100}
-                    className="bg-muted h-1.5 w-64 max-w-[calc(100vw-4rem)] overflow-hidden rounded-full"
-                  >
+              {showBootIndicator || syncProgress ? (
+                <div className="flex flex-col items-center gap-3">
+                  <LoadingIndicator label={bootLabel} />
+                  {syncRatio !== null && syncPercent !== null ? (
                     <div
-                      className="bg-primary h-full rounded-full transition-[width] duration-300 motion-reduce:transition-none"
-                      style={{ width: `${syncRatio * 100}%` }}
-                    />
-                  </div>
-                ) : null}
-                {showBootCancel ? (
-                  <Button
-                    variant="outline"
-                    size="sm"
-                    disabled={cancelingBoot}
-                    onClick={() => void cancelBoot()}
-                  >
-                    {cancelingBoot ? "正在返回…" : "取消并返回首页"}
-                  </Button>
-                ) : null}
-              </div>
+                      role="progressbar"
+                      aria-label="模组同步进度"
+                      aria-valuenow={syncPercent}
+                      aria-valuemin={0}
+                      aria-valuemax={100}
+                      className="bg-muted h-1.5 w-64 max-w-[calc(100vw-4rem)] overflow-hidden rounded-full"
+                    >
+                      <div
+                        className="bg-primary h-full rounded-full transition-[width] duration-300 motion-reduce:transition-none"
+                        style={{ width: `${syncRatio * 100}%` }}
+                      />
+                    </div>
+                  ) : null}
+                  {showBootCancel ? (
+                    <Button
+                      variant="outline"
+                      size="sm"
+                      disabled={cancelingBoot}
+                      onClick={() => void cancelBoot()}
+                    >
+                      {cancelingBoot ? "正在返回…" : "取消并返回首页"}
+                    </Button>
+                  ) : null}
+                </div>
+              ) : null}
             </div>
           ) : null}
         </main>

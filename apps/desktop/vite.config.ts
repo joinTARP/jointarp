@@ -15,6 +15,10 @@ export default defineConfig({
       ...electrobunViteAliases(resolve(import.meta.dirname, ".hutch/devkit")),
       { find: "@shared", replacement: resolve(import.meta.dirname, "src/shared") },
       { find: "@", replacement: resolve(import.meta.dirname, "src/renderer/src") },
+      {
+        find: "source-map",
+        replacement: resolve(import.meta.dirname, "scripts/empty-source-map.ts"),
+      },
     ],
   },
   plugins: [

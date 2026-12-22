@@ -7,6 +7,7 @@ import { useEffect, useMemo, useState, type ReactNode } from "react";
 
 import { PageToolbarHeader } from "../../components/StickyPageToolbar";
 import { Button } from "../../components/ui/button";
+import { preloadDocumentMarkdown } from "../modules/document-markdown";
 import { ModuleDocuments } from "../modules/ModuleDocuments";
 import {
   ModuleNavGroups,
@@ -35,6 +36,9 @@ export function RoomModule({
   const [searchQuery, setSearchQuery] = useState("");
   const [activeId, setActiveId] = useState<string | null>(null);
   const [selectedDocumentPath, setSelectedDocumentPath] = useState<string | null>(null);
+  useEffect(() => {
+    preloadDocumentMarkdown();
+  }, []);
   const documentItems = useMemo((): readonly ModuleNavItem[] => {
     const types: ModuleNavItem[] = session.documentTypes.map((documentType) => ({
       id: documentType.id,
@@ -136,7 +140,7 @@ export function RoomModule({
                 }}
               >
                 <ModuleNavIcon item={item} active={active} />
-                {item.label}
+                <span className="min-w-0 flex-1 truncate text-left">{item.label}</span>
               </Button>
             )}
           </ModuleNavGroups>

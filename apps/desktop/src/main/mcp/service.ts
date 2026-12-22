@@ -7,7 +7,7 @@ import { z } from "zod";
 
 import { createSerialQueue } from "../serial-queue";
 import type { PlaytestService } from "./playtest";
-import { startPlaytestMcp } from "./server";
+import type { startPlaytestMcp } from "./server";
 
 const settingsSchema = z.strictObject({
   enabled: z.boolean(),
@@ -97,6 +97,7 @@ export class McpService {
       const saved = this.settings!;
       const { port, token } = saved;
       playtest = this.options.createPlaytest();
+      const { startPlaytestMcp } = await import("./server");
       const server = await startPlaytestMcp({
         service: playtest,
         directory: this.options.directory,

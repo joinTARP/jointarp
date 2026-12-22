@@ -6,7 +6,6 @@ import {
 } from "@jointarp/module/public-document-field";
 import { Suspense } from "react";
 
-import { LoadingIndicator } from "../../components/ui/loading-indicator";
 import { DocumentMarkdown, documentMarkdownPlugins } from "./document-markdown";
 import { DocumentReference, documentMarkdownComponents } from "./DocumentReferences";
 import { FieldCalculationError } from "./FieldCalculationError";
@@ -148,9 +147,7 @@ export function DocumentValue({
         <Suspense
           fallback={
             value.length > 32 || value.includes("\n") ? (
-              <div className="flex min-h-24 items-center justify-center">
-                <LoadingIndicator label="正在加载内容…" />
-              </div>
+              <p className="whitespace-pre-wrap">{value}</p>
             ) : (
               <span className="whitespace-pre-wrap">{value}</span>
             )

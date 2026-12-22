@@ -3,7 +3,7 @@ import type { MapPoint } from "@jointarp/module/map";
 import { firstBlocked, footprintPixels, snapToGrid } from "@jointarp/module/map-geometry";
 import type Konva from "konva";
 import { LocateFixed, Maximize2, Minus, Plus } from "lucide-react";
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { Circle, Group, Image as KonvaImage, Layer, Line, Stage, Text } from "react-konva";
 
 import { Button } from "../../components/ui/button";
@@ -48,11 +48,16 @@ function portraitCrop(image: HTMLImageElement, size: number) {
 
 function useSize(element: HTMLDivElement | null) {
   const [size, setSize] = useState({ width: 0, height: 0 });
-  useEffect(() => {
+  useLayoutEffect(() => {
     if (!element) return;
+    const sync = (width: number, height: number) =>
+      setSize((current) =>
+        current.width === width && current.height === height ? current : { width, height },
+      );
+    sync(element.clientWidth, element.clientHeight);
     const observer = new ResizeObserver(([entry]) => {
       if (!entry) return;
-      setSize({ width: entry.contentRect.width, height: entry.contentRect.height });
+      sync(entry.contentRect.width, entry.contentRect.height);
     });
     observer.observe(element);
     return () => observer.disconnect();

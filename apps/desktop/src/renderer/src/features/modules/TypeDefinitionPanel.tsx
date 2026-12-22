@@ -6,7 +6,7 @@ import {
   type DocumentLayoutSection,
   type DocumentType,
 } from "@jointarp/module/document-type";
-import { imageAspectRatio } from "@jointarp/module/image-aspect";
+import { imageAspectRatio } from "@jointarp/module/image-aspect-ratio";
 import type { ModuleDocument } from "@shared/desktop-api";
 import { Link } from "@tanstack/react-router";
 import { cn } from "cn";

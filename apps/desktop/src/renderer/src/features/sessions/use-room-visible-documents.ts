@@ -1,8 +1,8 @@
 import type { ChatMessage } from "@jointarp/core/shared/game";
 import { documentIdentity } from "@jointarp/module/document-path";
 import type { ModuleDocument } from "@shared/desktop-api";
-import { useQueries } from "@tanstack/react-query";
-import { useMemo } from "react";
+import { keepPreviousData, useQueries } from "@tanstack/react-query";
+import { useMemo, useSyncExternalStore } from "react";
 
 import { desktopRpc } from "../../desktop-rpc";
 import { localRoomModuleLoader } from "./local-room-module";
@@ -10,7 +10,7 @@ import { npcPortraitDocuments } from "./npc-portrait-documents";
 import { roomConnection } from "./room-connection";
 import { useRoomReplica } from "./use-room-state";
 
-/** 仅加载调用方正在使用的资料，查询与详情面板共享，版本更新立即撤下旧图片。 */
+/** 仅加载调用方正在使用的资料，查询与详情面板共享，版本更新立即撤下受控可见性文档。 */
 export function useRoomDocumentViews(roomId: string, documents: readonly ModuleDocument[]) {
   const replica = useRoomReplica(roomId);
   const entities = useMemo(() => {
@@ -21,19 +21,37 @@ export function useRoomDocumentViews(roomId: string, documents: readonly ModuleD
     );
   }, [replica, documents]);
   const connection = roomConnection(desktopRpc.game, roomId, localRoomModuleLoader);
+  const resources = useSyncExternalStore(
+    connection.subscribe,
+    () => connection.getSnapshot().resources,
+  );
+  const guardedTypes = useMemo(() => {
+    if (!resources) return null;
+    return new Set(
+      resources.documentTypes
+        .filter((type) => type.displayWhen !== undefined)
+        .map((type) => type.id),
+    );
+  }, [resources]);
   return useQueries({
-    queries: entities.map((entity) => ({
-      queryKey: [
-        "room-document",
-        replica!.sections.viewerId,
-        roomId,
-        entity.document.path,
-        replica!.documentRevision,
-      ],
-      queryFn: ({ signal }: { signal: AbortSignal }) => connection.loadDocument(entity, signal),
-      staleTime: Infinity,
-      gcTime: 0,
-    })),
+    queries: entities.map((entity) => {
+      const guarded =
+        guardedTypes === null ||
+        (entity.document.docType ? guardedTypes.has(entity.document.docType) : false);
+      return {
+        queryKey: [
+          "room-document",
+          replica!.sections.viewerId,
+          roomId,
+          entity.document.path,
+          replica!.documentRevision,
+        ],
+        queryFn: ({ signal }: { signal: AbortSignal }) => connection.loadDocument(entity, signal),
+        placeholderData: guarded ? undefined : keepPreviousData,
+        staleTime: Infinity,
+        gcTime: 5 * 60_000,
+      };
+    }),
     combine: (queries) => ({
       documents: queries.flatMap((query) => (query.data ? [query.data] : [])),
       isPending: queries.some((query) => query.isPending),

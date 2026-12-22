@@ -1,26 +1,32 @@
 import { indexById, searchItems } from "@shared/query";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { useMemo, useState } from "react";
+import { Activity, useEffect, useMemo, useRef, useState } from "react";
 
 import { useTheme } from "../../components/ThemeProvider";
-import {
-  ScrollArea,
-  ScrollAreaContent,
-  ScrollAreaScrollbar,
-  ScrollAreaThumb,
-  ScrollAreaViewport,
-} from "../../components/ui/scroll-area";
+import { ScrollAreaPane } from "../../components/ui/scroll-area";
 import { useSettingsOverlay } from "../../components/useSettingsOverlay";
 import { desktopOrpc } from "../../desktop-rpc";
 import { AiSettingsPanel } from "./AiSettingsPanel";
 import { AppearanceSettingsPanel } from "./AppearanceSettingsPanel";
-import { useFlushSettings } from "./AutosaveScope";
+import { useFlushSettingsNow } from "./AutosaveScope";
 import { GameDefaultsSettingsPanel } from "./GameDefaultsSettingsPanel";
 import { GeneralSettingsPanel } from "./GeneralSettingsPanel";
 import { McpSettingsPanel } from "./McpSettingsPanel";
 import { settingsNavGroups, SettingsNavigation } from "./SettingsNavigation";
 import type { ThemeChoice } from "./ThemePreview";
 import { TtsSettingsPanel } from "./TtsSettingsPanel";
+
+type SettingsSectionId = "general" | "appearance" | "ai" | "game-defaults" | "tts" | "developer";
+
+const settingsSectionIds: readonly SettingsSectionId[] = [
+  "general",
+  "appearance",
+  "ai",
+  "game-defaults",
+  "tts",
+  "developer",
+];
+
 const themeOptions: readonly {
   readonly description: string;
   readonly id: ThemeChoice;
@@ -31,17 +37,58 @@ const themeOptions: readonly {
   { id: "dark", label: "深色", description: "适合长时间创作" },
 ];
 export default function SettingsPage() {
-  const flush = useFlushSettings();
+  const flushNow = useFlushSettingsNow();
   const { closeSettings } = useSettingsOverlay();
   const { setTheme, theme } = useTheme();
   const queryClient = useQueryClient();
   const [searchQuery, setSearchQuery] = useState("");
-  const [activeSection, setActiveSection] = useState("general");
+  const [activeSection, setActiveSection] = useState<SettingsSectionId>("general");
+  const [visited, setVisited] = useState(() => new Set<SettingsSectionId>(["general"]));
+  const changingSection = useRef(false);
   const [modulesPathError, setModulesPathError] = useState<string | null>(null);
   const modulesDirectory = useQuery(desktopOrpc.modules.getDirectory.queryOptions());
   const pickPath = useMutation(desktopOrpc.modules.pickPath.mutationOptions());
   const resetPath = useMutation(desktopOrpc.modules.resetPath.mutationOptions());
   const modulesPathBusy = pickPath.isPending || resetPath.isPending;
+
+  useEffect(() => {
+    void Promise.allSettled([
+      queryClient.prefetchQuery(desktopOrpc.player.get.queryOptions()),
+      queryClient.prefetchQuery(desktopOrpc.updates.get.queryOptions()),
+      queryClient.prefetchQuery(desktopOrpc.ai.get.queryOptions()),
+      queryClient.prefetchQuery(desktopOrpc.ai.providers.queryOptions()),
+      queryClient.prefetchQuery(desktopOrpc.ai.subscription.status.queryOptions()),
+      queryClient.prefetchQuery(desktopOrpc.gameDefaults.get.queryOptions()),
+      queryClient.prefetchQuery(desktopOrpc.tts.catalog.queryOptions()),
+      queryClient.prefetchQuery(desktopOrpc.tts.connections.queryOptions()),
+      queryClient.prefetchQuery(desktopOrpc.mcp.get.queryOptions()),
+    ]);
+  }, [queryClient]);
+
+  function activateSection(next: SettingsSectionId) {
+    setVisited((previous) => (previous.has(next) ? previous : new Set(previous).add(next)));
+    setActiveSection(next);
+  }
+
+  function selectSection(next: string) {
+    const target = next as SettingsSectionId;
+    if (target === activeSection || changingSection.current) return;
+    const saved = flushNow();
+    if (saved === true) {
+      activateSection(target);
+      return;
+    }
+    if (saved === false) return;
+    changingSection.current = true;
+    void saved
+      .then((ok) => {
+        if (ok) activateSection(target);
+      })
+      .finally(() => {
+        changingSection.current = false;
+      });
+  }
+
   const visibleGroups = useMemo(() => {
     if (!searchQuery.trim()) return settingsNavGroups;
     return settingsNavGroups
@@ -136,50 +183,47 @@ export default function SettingsPage() {
         activeSection={activeSection}
         onSearchChange={setSearchQuery}
         onBack={closeSettings}
-        onSelect={(section) => {
-          if (section === activeSection) return;
-          void flush().then((saved) => {
-            if (saved) setActiveSection(section);
-          });
-        }}
+        onSelect={selectSection}
       />
-      <div className="min-h-0 min-w-0 flex-1">
-        <ScrollArea className="h-full">
-          <ScrollAreaViewport>
-            <ScrollAreaContent>
-              <div className="pt-3 pb-16">
-                {activeSection === "general" ? (
-                  <GeneralSettingsPanel
-                    modulesPath={modulesDirectory.data?.path ?? null}
-                    busy={modulesPathBusy}
-                    isDefaultPath={isDefaultModulesPath}
-                    error={modulesPathError}
-                    onPick={() => void pickModulesPath()}
-                    onReset={() => void resetModulesPath()}
-                  />
-                ) : activeSection === "ai" ? (
-                  <AiSettingsPanel />
-                ) : activeSection === "tts" ? (
-                  <TtsSettingsPanel />
-                ) : activeSection === "game-defaults" ? (
-                  <GameDefaultsSettingsPanel />
-                ) : activeSection === "developer" ? (
-                  <McpSettingsPanel />
-                ) : (
-                  <AppearanceSettingsPanel
-                    theme={theme as ThemeChoice | undefined}
-                    currentThemeLabel={currentThemeLabel}
-                    themeOptions={themeOptions}
-                    onThemeChange={setTheme}
-                  />
-                )}
-              </div>
-            </ScrollAreaContent>
-          </ScrollAreaViewport>
-          <ScrollAreaScrollbar>
-            <ScrollAreaThumb />
-          </ScrollAreaScrollbar>
-        </ScrollArea>
+      <div className="flex min-h-0 min-w-0 flex-1 flex-col">
+        {settingsSectionIds.map((id) =>
+          visited.has(id) ? (
+            <Activity key={id} mode={activeSection === id ? "visible" : "hidden"}>
+              <ScrollAreaPane
+                className="min-h-0 flex-1"
+                contentClassName="w-full max-w-full min-w-0!"
+              >
+                <div className="pt-3 pb-16">
+                  {id === "general" ? (
+                    <GeneralSettingsPanel
+                      modulesPath={modulesDirectory.data?.path ?? null}
+                      busy={modulesPathBusy}
+                      isDefaultPath={isDefaultModulesPath}
+                      error={modulesPathError}
+                      onPick={() => void pickModulesPath()}
+                      onReset={() => void resetModulesPath()}
+                    />
+                  ) : id === "ai" ? (
+                    <AiSettingsPanel />
+                  ) : id === "tts" ? (
+                    <TtsSettingsPanel />
+                  ) : id === "game-defaults" ? (
+                    <GameDefaultsSettingsPanel />
+                  ) : id === "developer" ? (
+                    <McpSettingsPanel />
+                  ) : (
+                    <AppearanceSettingsPanel
+                      theme={theme as ThemeChoice | undefined}
+                      currentThemeLabel={currentThemeLabel}
+                      themeOptions={themeOptions}
+                      onThemeChange={setTheme}
+                    />
+                  )}
+                </div>
+              </ScrollAreaPane>
+            </Activity>
+          ) : null,
+        )}
       </div>
     </main>
   );

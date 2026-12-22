@@ -128,6 +128,7 @@ export class ChatService {
       inputs: this.inputs,
       diagnostics: this.diagnostics,
       launch: this.launch,
+      mentions: this.mentions,
     });
   }
 

@@ -3,6 +3,9 @@ import type { ElectrobunConfig } from "electrobun";
 import manifest from "./package.json";
 import { appId } from "./src/shared/brand";
 
+const minifyMain =
+  process.env.TARP_BUILD_CHANNEL === "stable" || process.env.TARP_MINIFY_MAIN === "1";
+
 export default {
   app: {
     name: "TARP",
@@ -17,7 +20,13 @@ export default {
     bun: {
       entrypoint: "src/main/index.ts",
       alias: { "@shared": "./src/shared" },
-      external: ["quickjs-emscripten", "node-datachannel"],
+      external: [
+        "quickjs-emscripten-core",
+        "@jitl/quickjs-wasmfile-release-sync",
+        "node-datachannel",
+      ],
+      minify: minifyMain,
+      sourcemap: process.env.TARP_BUILD_CHANNEL === "stable" ? false : undefined,
     },
     buildFolder: "out/desktop",
     artifactFolder: "release",

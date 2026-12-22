@@ -55,7 +55,7 @@ export function McpSettingsPanel() {
         title="开发者工具"
         description="让本机 Agent 连接 TARP，测试正在创作的模组。"
       />
-      <div className="mx-auto w-full max-w-4xl px-9">
+      <div className="mx-auto w-full max-w-4xl px-9 pt-8">
         <section aria-labelledby={`${inputId}-heading`}>
           <div className="flex items-center gap-2.5">
             <PlugZap className="text-muted-foreground size-4" aria-hidden="true" />

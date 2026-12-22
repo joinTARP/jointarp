@@ -2,7 +2,12 @@ import { constants, type Stats } from "node:fs";
 import { open, realpath } from "node:fs/promises";
 import { dirname, join, resolve } from "node:path";
 
-import { SessionManager } from "@earendil-works/pi-coding-agent";
+import type { SessionManager } from "@earendil-works/pi-coding-agent";
+
+async function openSessionManager(path: string, agentDirectory: string, room: string) {
+  const { SessionManager } = await import("@earendil-works/pi-coding-agent");
+  return SessionManager.open(path, agentDirectory, room);
+}
 
 function sameFileVersion(a: Stats, b: Stats) {
   return (
@@ -66,7 +71,7 @@ export class PiSessionCache {
       return cached.manager;
     }
     this.files.delete(path);
-    const manager = SessionManager.open(path, dirname(path), room);
+    const manager = await openSessionManager(path, dirname(path), room);
     // 首次空文件初始化可能改写头部，缓存 SDK 加载后的版本。
     version = await this.version(path);
     this.touch(path, { room, manager, version, active: false });
@@ -87,7 +92,7 @@ export class PiSessionCache {
     if (!manager) {
       // 只有运行入口初始化空文件；只读查询不能因 SDK.open 写入会话头。
       await this.version(path);
-      manager = SessionManager.open(path, agentDirectory, room);
+      manager = await openSessionManager(path, agentDirectory, room);
     }
     const entry = this.files.get(path);
     if (entry) entry.active = true;

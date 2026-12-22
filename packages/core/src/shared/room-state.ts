@@ -79,6 +79,7 @@ export const chatActivitySchema = z.object({
     .object({ messageId: z.string().uuid(), batchId: z.string().uuid() })
     .nullable()
     .optional(),
+  handoff: z.boolean().optional(),
   running: chatResponseActivitySchema.extend({ runId: z.string().uuid() }).nullable(),
   queued: chatResponseActivitySchema.nullable(),
 });

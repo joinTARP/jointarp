@@ -1,4 +1,5 @@
 import { UserRound } from "lucide-react";
+import { AnimatePresence, motion, useReducedMotion } from "motion/react";
 import {
   forwardRef,
   useEffect,
@@ -186,6 +187,7 @@ export const MentionField = forwardRef<
   const options = found ? filterMentions(mentions, found.query) : [];
   const open = Boolean(found && options.length && dismissed !== token && !isComposing);
   const current = options[Math.min(active, options.length - 1)];
+  const reducedMotion = Boolean(useReducedMotion());
   const [anchor, setAnchor] = useState({ left: 0, top: 0, above: true });
   const menu = useRef<HTMLUListElement>(null);
   function rememberSelection() {
@@ -258,6 +260,12 @@ export const MentionField = forwardRef<
     [mentions, value, onChange],
   );
   useEffect(() => setActive(0), [token]);
+  useEffect(() => {
+    if (!open || !current) return;
+    menu.current
+      ?.querySelector<HTMLElement>(`#chat-mention-${CSS.escape(current.id)}`)
+      ?.scrollIntoView({ block: "nearest" });
+  }, [open, current]);
   useLayoutEffect(() => {
     const root = area.current!;
     if (composing.current) return;
@@ -288,40 +296,51 @@ export const MentionField = forwardRef<
   }, [open, value, position, options.length]);
   return (
     <div className="relative">
-      {open ? (
-        <ul
-          ref={menu}
-          id="chat-mentions"
-          role="listbox"
-          aria-label="玩家与队友"
-          style={{
-            left: anchor.left,
-            top: anchor.top,
-            transform: anchor.above ? "translateY(calc(-100% - 8px))" : "translateY(4px)",
-          }}
-          className="border-border bg-popover absolute z-30 max-h-56 w-64 overflow-y-auto rounded-lg border p-1 shadow-lg"
-        >
-          {options.map((item, index) => (
-            <li key={item.id} role="presentation">
-              <button
-                type="button"
-                role="option"
-                id={`chat-mention-${item.id}`}
-                aria-selected={current?.id === item.id}
-                onMouseDown={(event) => event.preventDefault()}
-                onMouseEnter={() => setActive(index)}
-                onClick={() => insert(item, true)}
-                className={`flex w-full items-center gap-2 rounded-md px-2 py-1.5 text-left text-sm ${current?.id === item.id ? "bg-accent text-accent-foreground" : "hover:bg-muted"}`}
-              >
-                <span className="bg-muted flex size-6 shrink-0 items-center justify-center overflow-hidden rounded-full">
-                  <Portrait item={item} />
-                </span>
-                <span className="min-w-0 truncate">{item.name}</span>
-              </button>
-            </li>
-          ))}
-        </ul>
-      ) : null}
+      <AnimatePresence>
+        {open ? (
+          <motion.div
+            key="chat-mentions-anchor"
+            initial={reducedMotion ? false : { opacity: 0 }}
+            animate={{ opacity: 1 }}
+            exit={{ opacity: 0 }}
+            transition={{ duration: reducedMotion ? 0 : 0.15, ease: [0.22, 1, 0.36, 1] }}
+            style={{ left: anchor.left, top: anchor.top }}
+            className={`absolute z-30 ${anchor.above ? "-translate-y-[calc(100%+8px)]" : "translate-y-1"}`}
+          >
+            <motion.ul
+              ref={menu}
+              id="chat-mentions"
+              role="listbox"
+              aria-label="玩家与队友"
+              initial={reducedMotion ? false : { scale: 0.97, y: anchor.above ? 5 : -5 }}
+              animate={{ scale: 1, y: 0 }}
+              exit={reducedMotion ? {} : { scale: 0.97, y: anchor.above ? 4 : -4 }}
+              transition={{ duration: reducedMotion ? 0 : 0.15, ease: [0.22, 1, 0.36, 1] }}
+              className="border-border bg-popover max-h-56 w-64 overflow-y-auto rounded-lg border p-1 shadow-lg"
+            >
+              {options.map((item, index) => (
+                <li key={item.id} role="presentation">
+                  <button
+                    type="button"
+                    role="option"
+                    id={`chat-mention-${item.id}`}
+                    aria-selected={current?.id === item.id}
+                    onMouseDown={(event) => event.preventDefault()}
+                    onMouseEnter={() => setActive(index)}
+                    onClick={() => insert(item, true)}
+                    className={`flex w-full items-center gap-2 rounded-md px-2 py-1.5 text-left text-sm transition-colors duration-100 motion-reduce:transition-none ${current?.id === item.id ? "bg-accent text-accent-foreground" : "hover:bg-muted"}`}
+                  >
+                    <span className="bg-muted flex size-6 shrink-0 items-center justify-center overflow-hidden rounded-full">
+                      <Portrait item={item} />
+                    </span>
+                    <span className="min-w-0 truncate">{item.name}</span>
+                  </button>
+                </li>
+              ))}
+            </motion.ul>
+          </motion.div>
+        ) : null}
+      </AnimatePresence>
       <div
         ref={area}
         contentEditable

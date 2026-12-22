@@ -135,23 +135,20 @@ export function RoomNotes({ roomId, playerId }: { roomId: string; playerId: stri
     setError("");
   }
 
-  if (loadedNotesKey !== notesKey) {
+  if (loadedNotesKey !== notesKey && state === "error") {
     return (
       <div className="text-muted-foreground flex min-h-0 flex-1 items-center justify-center text-sm">
-        {state === "error" ? (
-          <div role="alert" className="text-center">
-            <p className="text-destructive mb-2">笔记读取失败：{error}</p>
-            <Button variant="outline" size="sm" onClick={() => setRetryToken((value) => value + 1)}>
-              重试
-            </Button>
-          </div>
-        ) : (
-          "正在读取笔记…"
-        )}
+        <div role="alert" className="text-center">
+          <p className="text-destructive mb-2">笔记读取失败：{error}</p>
+          <Button variant="outline" size="sm" onClick={() => setRetryToken((value) => value + 1)}>
+            重试
+          </Button>
+        </div>
       </div>
     );
   }
 
+  const loading = loadedNotesKey !== notesKey;
   return (
     <section
       aria-label="我的冒险笔记"
@@ -165,20 +162,23 @@ export function RoomNotes({ roomId, playerId }: { roomId: string; playerId: stri
             state === "error" ? "text-destructive text-xs" : "text-muted-foreground text-xs"
           }
         >
-          {state === "saving"
-            ? "正在保存…"
-            : state === "saved"
-              ? "已保存"
-              : state === "error"
-                ? "保存失败"
-                : "正在读取…"}
+          {loading
+            ? "正在读取…"
+            : state === "saving"
+              ? "正在保存…"
+              : state === "saved"
+                ? "已保存"
+                : state === "error"
+                  ? "保存失败"
+                  : "正在读取…"}
         </span>
       </div>
       <Textarea
         aria-label="我的冒险笔记内容"
         maxLength={200_000}
         className="field-sizing-fixed min-h-0 flex-1 resize-none leading-6"
-        placeholder="记录线索、人物和待办事项…"
+        placeholder={loading ? "正在读取笔记…" : "记录线索、人物和待办事项…"}
+        disabled={loading}
         value={content}
         onChange={(event) => changeContent(event.target.value)}
       />

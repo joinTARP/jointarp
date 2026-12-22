@@ -17,7 +17,7 @@ const { TooltipProvider } = await import("../../components/ui/tooltip");
 const { chatTimeline } = await import("./chat-timeline");
 const { MessageEntry } = await import("./ChatMessageEntry");
 const { DiceCard } = await import("./DiceCard");
-const { frameTextBuffer } = await import("./use-frame-text");
+const { frameTextBuffer, streamTextPacer } = await import("./use-frame-text");
 
 import type { GameClient } from "./game-client";
 
@@ -76,6 +76,29 @@ test("停止、正文修订和卸载取消旧尾部，恢复订阅仍能收完�
     buffer.push("新一轮替换正文继续追加");
     advanceTimersByTime(176);
     assert.equal(displayed, "新一轮替换正文继续追加");
+    assert.equal(getTimerCount(), 0);
+  } finally {
+    useRealTimers();
+  }
+});
+
+test("自适应流式步进按字素连续推进，整块越过 emoji、双链与提及链接并在流结束时自然收尾", () => {
+  useFakeTimers();
+  try {
+    const displayed: string[] = [];
+    const pacer = streamTextPacer((text) => displayed.push(text), frames);
+    const full = "火光**👩🏽‍🚀**照见[[地点/石廊]]与[@阿洛](#mention/c1)。";
+    pacer.push("火光**👩🏽‍🚀**照见[[地点/", true);
+    advanceTimersByTime(16 * 12);
+    assert.ok(displayed.length >= 3, "应分帧平滑推进而非整段一次弹出");
+    assert.ok(
+      displayed.every((chunk) => !chunk.endsWith("[[地点/") && !chunk.includes("[[地点/")),
+      "未闭合的资料双链在流式中不应露出半截标记",
+    );
+    pacer.push(full, false);
+    advanceTimersByTime(16 * 20);
+    assert.equal(displayed.at(-1), full);
+    assert.equal(pacer.pending(), false);
     assert.equal(getTimerCount(), 0);
   } finally {
     useRealTimers();
@@ -237,7 +260,7 @@ test("开场初始化显示普通主持消息，完成后隐藏；队友内部�
   );
 });
 
-test("推理开关显示队友运行中和未发言的历史回合，关闭后恢复隐藏", () => {
+test("AI 队友沉默和后台思考回合不在聊天时间线中显示，仅展示实际发言回合", () => {
   const thinking: ChatMessage = {
     ...player("thinking", 0),
     kind: "assistant",
@@ -249,22 +272,14 @@ test("推理开关显示队友运行中和未发言的历史回合，关闭后�
   const silent: ChatMessage = { ...thinking, id: "silent", status: "complete" };
   const spoken: ChatMessage = { ...silent, id: "spoken", internal: false };
   const messages = [thinking, silent, spoken];
+  const entries = chatTimeline(messages);
   assert.deepEqual(
-    chatTimeline(messages, false).map((entry) => entry.key),
+    entries.map((entry) => entry.key),
     ["spoken"],
   );
-  const shown = chatTimeline(messages, true);
   assert.deepEqual(
-    shown.map((entry) => entry.key),
-    ["thinking", "silent", "spoken"],
-  );
-  assert.deepEqual(
-    shown.map((entry) => entry.detailsMessage),
-    messages,
-  );
-  assert.deepEqual(
-    chatTimeline(messages, false).map((entry) => entry.key),
-    ["spoken"],
+    entries.map((entry) => entry.detailsMessage),
+    [spoken],
   );
 });
 
@@ -397,7 +412,21 @@ test("失败骰子不显示点数、倒计时或可操作按钮，完成结果�
     dice: { ...dice.dice, rolls: [18], total: 18 },
   });
   assert.ok(completed.includes("掷骰结果"));
-  assert.ok(completed.includes("18 = 18"));
+  assert.ok(completed.includes("1d20 = 18"));
+  const percentile = render({
+    ...dice,
+    status: "complete",
+    error: undefined,
+    dice: { ...dice.dice, expression: "1d100", rolls: [72], total: 72 },
+  });
+  assert.ok(percentile.includes("70 + 2 = 72"));
+  const percentile100 = render({
+    ...dice,
+    status: "complete",
+    error: undefined,
+    dice: { ...dice.dice, expression: "1d100", rolls: [100], total: 100 },
+  });
+  assert.ok(percentile100.includes("00 + 0 = 100"));
 });
 
 test("队友流式实时分段展开、提前展示行动蓝旗，并保持终态权威字段", () => {

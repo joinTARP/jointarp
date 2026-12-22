@@ -3,7 +3,7 @@ import { defaultHostSystemPrompt } from "@jointarp/core/shared/host-system-promp
 import { useRef, useState } from "react";
 
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "../../components/ui/tabs";
-import { useFlushSettings } from "./AutosaveScope";
+import { useFlushSettingsNow } from "./AutosaveScope";
 import {
   ConfigurationFrame,
   GeneralConfiguration,
@@ -26,26 +26,35 @@ const configurationTabs: { value: ConfigurationTab; label: string }[] = [
 
 export function GameDefaultsForm(props: GameConfigurationProps) {
   const configuration = useGameConfiguration(props, "configuration-voice-preview:defaults");
-  const flush = useFlushSettings();
+  const flushNow = useFlushSettingsNow();
   const [tab, setTab] = useState<ConfigurationTab>("general");
   const changingTab = useRef(false);
-  async function changeTab(next: ConfigurationTab) {
+  function changeTab(next: ConfigurationTab) {
     if (next === tab || changingTab.current) return;
-    changingTab.current = true;
-    try {
-      if (await flush()) {
-        configuration.stopPreview();
-        setTab(next);
-      }
-    } finally {
-      changingTab.current = false;
+    const saved = flushNow();
+    if (saved === true) {
+      configuration.stopPreview();
+      setTab(next);
+      return;
     }
+    if (saved === false) return;
+    changingTab.current = true;
+    void saved
+      .then((ok) => {
+        if (ok) {
+          configuration.stopPreview();
+          setTab(next);
+        }
+      })
+      .finally(() => {
+        changingTab.current = false;
+      });
   }
   return (
     <ConfigurationFrame configuration={configuration} modelDescription="只影响之后创建的冒险。">
       <Tabs
         value={tab}
-        onValueChange={(value) => void changeTab(value as ConfigurationTab)}
+        onValueChange={(value) => changeTab(value as ConfigurationTab)}
         className="gap-7"
       >
         <TabsList

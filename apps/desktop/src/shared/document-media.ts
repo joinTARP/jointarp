@@ -1,3 +1,4 @@
+const MAX_DOCUMENT_MEDIA_SCOPES = 64;
 const versions = new Map<string, string>();
 const listeners = new Set<() => void>();
 let mediaBase = "tarp://document/";
@@ -5,7 +6,13 @@ export function setDocumentMediaBase(base: string): void {
   mediaBase = base;
 }
 export function setDocumentMediaVersion(scope: string, version: string): void {
+  versions.delete(scope);
   versions.set(scope, version);
+  while (versions.size > MAX_DOCUMENT_MEDIA_SCOPES) {
+    const oldest = versions.keys().next().value;
+    if (oldest === undefined) break;
+    versions.delete(oldest);
+  }
   for (const listener of listeners) listener();
 }
 export function documentMediaVersion(scope: string | undefined): string | undefined {

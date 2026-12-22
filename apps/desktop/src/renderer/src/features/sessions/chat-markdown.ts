@@ -1,8 +1,56 @@
 interface MarkdownNode {
   type: string;
+  tagName?: string;
   value?: string;
+  properties?: Record<string, unknown>;
   children?: MarkdownNode[];
   position?: { start: { offset?: number }; end: { offset?: number } };
+}
+
+const skipRevealTags = new Set(["pre", "code", "svg", "math", "script", "style"]);
+const revealSegmenter =
+  typeof Intl !== "undefined" && "Segmenter" in Intl
+    ? new Intl.Segmenter(undefined, { granularity: "grapheme" })
+    : undefined;
+
+function splitRevealTokens(text: string): string[] {
+  return revealSegmenter
+    ? Array.from(revealSegmenter.segment(text), (part) => part.segment)
+    : Array.from(text);
+}
+
+/**
+ * 为流式正文中的每个新出字素/词提供恒定不改写的淡入包装：
+ * 后续帧追加新节点时已有节点属性不变，浏览器不会截断或重启正在进行的淡入动画。
+ */
+export function rehypeStreamReveal() {
+  return (tree: unknown) => {
+    function visit(node: MarkdownNode): void {
+      if (
+        !node.children ||
+        (node.type === "element" && node.tagName && skipRevealTags.has(node.tagName))
+      )
+        return;
+      node.children = node.children.flatMap((child) => {
+        if (child.type !== "text" || !child.value) {
+          visit(child);
+          return [child];
+        }
+        if (!child.value.trim()) return [child];
+        return splitRevealTokens(child.value).map((token) =>
+          /^\s+$/u.test(token)
+            ? { type: "text", value: token }
+            : {
+                type: "element",
+                tagName: "span",
+                properties: { "data-stream-char": "" },
+                children: [{ type: "text", value: token }],
+              },
+        );
+      });
+    }
+    visit(tree as MarkdownNode);
+  };
 }
 
 /** 仅修复仍被标准解析器当作普通文本的中文双星号加粗。 */

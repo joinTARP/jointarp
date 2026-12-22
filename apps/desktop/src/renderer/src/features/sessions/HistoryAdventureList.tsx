@@ -159,7 +159,7 @@ export function HistorySkeleton() {
   return (
     <div className="space-y-2" aria-label="正在读取历史冒险">
       {Array.from({ length: 3 }, (_, index) => (
-        <div key={index} className="bg-muted/50 h-[76px] animate-pulse rounded-xl" />
+        <div key={index} className="bg-muted/50 h-[76px] rounded-xl" />
       ))}
     </div>
   );

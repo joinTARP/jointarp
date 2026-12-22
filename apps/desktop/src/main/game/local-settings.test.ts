@@ -4,7 +4,11 @@ import { chmod, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
+import { openaiCodexProvider } from "@earendil-works/pi-ai/providers/openai-codex";
+import { waitFor } from "@jointarp/module/testing/async";
+
 import { LocalGameSettings } from "./local-settings";
+import { SubscriptionAuth } from "./subscription-auth";
 
 it("检测到 agy 时注册托管 Antigravity，且不创建凭据文件", async () => {
   const root = await mkdtemp(join(tmpdir(), "tarp-agy-settings-"));
@@ -289,4 +293,186 @@ it("桌面连接忽略外部认证环境，保存密钥后可用，断开与重�
     "reconnected-key",
   );
   assert.equal(process.env.MINIMAX_API_KEY, "external-minimax-key");
+});
+
+it("慢 ACP 模型发现不阻塞设置首屏，同进程重复读取走缓存且仅发现一次", async () => {
+  const root = await mkdtemp(join(tmpdir(), "tarp-acp-cache-"));
+  onTestFinished(() => rm(root, { recursive: true, force: true }));
+  const agyLog = join(root, "agy-runs.log");
+  const grokLog = join(root, "grok-runs.log");
+  const writeSlowMockCli = async (
+    cliPath: string,
+    logPath: string,
+    modelId: string,
+    modelName: string,
+    delayMs: number,
+  ) => {
+    await writeFile(
+      cliPath,
+      `#!${process.execPath}
+const fs = require("node:fs");
+const readline = require("node:readline");
+fs.appendFileSync(${JSON.stringify(logPath)}, "run\\n");
+const rl = readline.createInterface({ input: process.stdin });
+rl.on("line", (line) => {
+  if (!line.trim()) return;
+  const msg = JSON.parse(line);
+  if (msg.method === "initialize") {
+    setTimeout(() => {
+      process.stdout.write(JSON.stringify({
+        jsonrpc: "2.0",
+        id: msg.id,
+        result: {
+          protocolVersion: 1,
+          _meta: {
+            modelState: {
+              availableModels: [{ modelId: ${JSON.stringify(modelId)}, name: ${JSON.stringify(modelName)} }]
+            }
+          }
+        }
+      }) + "\\n");
+    }, ${delayMs});
+  }
+});
+`,
+    );
+    await chmod(cliPath, 0o755);
+  };
+  const agyCli = join(root, "agy");
+  const grokCli = join(root, "grok");
+  await Promise.all([
+    writeSlowMockCli(agyCli, agyLog, "agy-pro", "Agy Pro", 450),
+    writeSlowMockCli(grokCli, grokLog, "grok-pro", "Grok Pro", 450),
+  ]);
+  const settings = new LocalGameSettings(root, { agyCli, grokCli });
+  onTestFinished(() => settings.close());
+
+  const startedAt = performance.now();
+  const [aiSettings, providerList, player, credentials] = await Promise.all([
+    settings.get(),
+    settings.providers(),
+    settings.player(),
+    settings.authRuntime().then((runtime) => runtime.listCredentials()),
+  ]);
+  const firstScreenMs = performance.now() - startedAt;
+  assert.ok(firstScreenMs < 350, `设置首屏不应等待 ACP 发现，实际耗时 ${firstScreenMs}ms`);
+  assert.equal(aiSettings.providers.find((item) => item.id === "antigravity")?.managed, true);
+  assert.equal(aiSettings.providers.find((item) => item.id === "grok-build")?.managed, true);
+  assert.ok(providerList.some((item) => item.id === "antigravity"));
+  assert.ok(providerList.some((item) => item.id === "grok-build"));
+  assert.equal(player.nickname, "玩家");
+  assert.deepEqual(credentials, []);
+
+  // 同进程重复读取与枚举：并行等待首次发现完成，随后多次调用全部命中缓存，不重复启动 CLI。
+  const firstModels = await settings.availableModels();
+  assert.ok(
+    firstModels.some((item) => item.provider === "antigravity" && item.model === "agy-pro"),
+  );
+  assert.ok(
+    firstModels.some((item) => item.provider === "grok-build" && item.model === "grok-pro"),
+  );
+  const secondModels = await settings.availableModels();
+  const repeatedSettings = await settings.get();
+  assert.deepEqual(secondModels, firstModels);
+  assert.equal(repeatedSettings.providers.length, aiSettings.providers.length);
+  const agyRuns = (await readFile(agyLog, "utf8")).trim().split("\n");
+  const grokRuns = (await readFile(grokLog, "utf8")).trim().split("\n");
+  assert.equal(agyRuns.length, 1);
+  assert.equal(grokRuns.length, 1);
+});
+
+it("缓存命中后，连接、改密钥、断开、改 models.json 与订阅登出均立即失效并读到最新状态", async () => {
+  const root = await mkdtemp(join(tmpdir(), "tarp-cache-invalidate-"));
+  onTestFinished(() => rm(root, { recursive: true, force: true }));
+  const settings = new LocalGameSettings(root);
+  onTestFinished(() => settings.close());
+
+  // 预热进程内缓存
+  assert.deepEqual((await settings.get()).providers, []);
+  assert.deepEqual(await settings.availableModels(), []);
+  assert.deepEqual((await settings.get()).providers, []);
+  assert.deepEqual(await settings.availableModels(), []);
+
+  // 连接内置服务商后缓存立即失效
+  await settings.connect({ provider: "openai", custom: false, apiKey: "key-v1" });
+  assert.equal((await settings.get()).providers.find((item) => item.id === "openai")?.hasKey, true);
+  const openaiModel = (await settings.availableModels()).find((item) => item.provider === "openai");
+  assert.ok(openaiModel);
+
+  // 更新密钥后立即读到新密钥
+  await settings.connect({ provider: "openai", custom: false, apiKey: "key-v2" });
+  assert.equal((await (await settings.modelRuntime()).getAuth("openai"))?.auth.apiKey, "key-v2");
+
+  // 断开后绝不残留“已连接”缓存
+  await settings.disconnect("openai");
+  assert.equal(
+    (await settings.get()).providers.some((item) => item.id === "openai"),
+    false,
+  );
+  assert.equal(
+    (await settings.availableModels()).some((item) => item.provider === "openai"),
+    false,
+  );
+  await assert.rejects(settings.credentialsFor(openaiModel));
+
+  // 手工修改 models.json 后缓存立即失效
+  const modelsPath = join(root, "models.json");
+  await writeFile(
+    modelsPath,
+    JSON.stringify({
+      providers: {
+        "manual-service": {
+          api: "openai-completions",
+          baseUrl: "https://manual.example/v1",
+          models: [{ id: "manual-model", contextWindow: 32000 }],
+        },
+      },
+    }),
+  );
+  const afterManualEdit = await settings.get();
+  const manualProvider = afterManualEdit.providers.find((item) => item.id === "manual-service");
+  assert.equal(manualProvider?.baseUrl, "https://manual.example/v1");
+  assert.equal(manualProvider?.hasKey, false);
+  assert.equal(
+    (await settings.modelRuntime()).getModel("manual-service", "manual-model")?.contextWindow,
+    32000,
+  );
+
+  // 订阅认证使用 authRuntime + invalidateAuthCache，登录与退出均立即更新可用模型缓存
+  const authRuntime = await settings.authRuntime();
+  authRuntime.registerNativeProvider({
+    ...openaiCodexProvider(),
+    auth: {
+      oauth: {
+        name: "test",
+        isSubscription: true,
+        login: async () => ({
+          type: "oauth",
+          access: "sub-access",
+          refresh: "sub-refresh",
+          expires: Date.now() + 3_600_000,
+        }),
+        refresh: async (value) => value,
+        toAuth: async (value) => ({ apiKey: value.access }),
+      },
+    },
+  });
+  const auth = new SubscriptionAuth(
+    () => settings.authRuntime(),
+    async () => {},
+    () => settings.invalidateAuthCache(),
+  );
+  await auth.start("browser");
+  await waitFor(async () => assert.equal((await auth.status()).connected, true));
+  const codexModel = (await settings.availableModels()).find(
+    (item) => item.provider === "openai-codex",
+  );
+  assert.ok(codexModel);
+  await auth.logout();
+  assert.equal((await auth.status()).connected, false);
+  assert.equal(
+    (await settings.availableModels()).some((item) => item.provider === "openai-codex"),
+    false,
+  );
+  await assert.rejects(settings.credentialsFor(codexModel));
 });

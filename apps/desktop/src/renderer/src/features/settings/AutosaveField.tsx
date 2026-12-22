@@ -46,8 +46,10 @@ export function AutosaveField({
   );
   const latest = useRef({ text, value, onSave, validate });
   latest.current = { text, value, onSave, validate };
-  async function commit(): Promise<boolean> {
-    if (inFlight.current) await inFlight.current;
+  function commit(): boolean | Promise<boolean> {
+    if (inFlight.current) {
+      return inFlight.current.then(() => commit());
+    }
     const current = latest.current;
     if (current.text === current.value) return true;
     const invalid = current.validate?.(current.text);

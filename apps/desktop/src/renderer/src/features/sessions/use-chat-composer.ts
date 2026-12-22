@@ -95,7 +95,31 @@ export function useChatComposer({
   const pendingInput = chatActivity?.pendingInput;
   const activeMessage = chatActivity?.running;
   const queuedMessage = chatActivity?.queued;
+  const handoff = Boolean(chatActivity?.handoff);
   const busy = Boolean(activeMessage);
+  const autoPendingEligible =
+    submissionMode === "auto" &&
+    pendingIds.size > 0 &&
+    !pendingInput &&
+    !busy &&
+    !handoff &&
+    !sending &&
+    !continuing;
+  const [autoPendingVisible, setAutoPendingVisible] = useState(false);
+  useEffect(() => {
+    if (!autoPendingEligible) {
+      setAutoPendingVisible(false);
+      return;
+    }
+    const timer = window.setTimeout(() => setAutoPendingVisible(true), 250);
+    return () => window.clearTimeout(timer);
+  }, [autoPendingEligible]);
+  // 自动提交模式下，行动发送后等待队友或队友结束转交主持期间会短暂持有 pendingAgent；
+  // 仅当真正空闲滞留（如手动停止或凭据失败）时才展示待提交条，避免横幅闪现引发列表跳动。
+  const showPendingBanner =
+    pendingIds.size > 0 &&
+    !pendingInput &&
+    (submissionMode === "manual" || (autoPendingEligible && autoPendingVisible));
   const canSteer =
     steering.enabled && busy && !activeMessage?.companionId && !activeMessage?.chatOnly;
   const steeringMode = canSteer && !effectiveChatOnly && !retryingDraft && !plan;
@@ -495,6 +519,7 @@ export function useChatComposer({
     actOnRun,
     submissionMode,
     pendingIds,
+    showPendingBanner,
     continueDisabled:
       !isHost ||
       !ready ||
@@ -503,6 +528,7 @@ export function useChatComposer({
       sending ||
       modeChanging ||
       busy ||
+      handoff ||
       !player ||
       !hostReady ||
       Boolean(pendingInput),

@@ -11,20 +11,30 @@ const sectionTitles: Record<AppSection, string> = {
   modules: "模组库",
 };
 
+function sectionFromPath(path: string | undefined): AppSection | null {
+  if (path === "/") return "home";
+  if (path === "/history") return "history";
+  if (path === "/modules") return "modules";
+  return null;
+}
+
 /** 主导航共用持久布局，菜单切换只更新正文并保留侧栏状态。 */
 export function AppShell() {
   const section = useRouterState({
-    select: (state): AppSection => {
-      const path = state.matches.at(-1)?.fullPath;
-      return path === "/history" ? "history" : path === "/modules" ? "modules" : "home";
-    },
+    select: (state): AppSection => sectionFromPath(state.matches.at(-1)?.fullPath) ?? "home",
+  });
+  const sidebarSection = useRouterState({
+    select: (state): AppSection =>
+      sectionFromPath(state.location.pathname) ??
+      sectionFromPath(state.matches.at(-1)?.fullPath) ??
+      "home",
   });
   const [collapsed, setCollapsed] = useState(false);
 
   return (
     <main className="bg-background text-foreground relative flex h-full min-h-0 w-full overflow-hidden">
       <SidebarToggle collapsed={collapsed} onToggle={() => setCollapsed((current) => !current)} />
-      {!collapsed ? <AppSidebar activeSection={section} /> : null}
+      {!collapsed ? <AppSidebar activeSection={sidebarSection} /> : null}
       <div className="min-h-0 min-w-0 flex-1" role="region" aria-labelledby="page-title">
         <ScrollAreaPane
           key={section}
