@@ -349,14 +349,11 @@ function SessionStatusContent({
   };
   return (
     <div className="space-y-6">
-      {contextActor ? (
-        <AgentContextDialog
-          key={contextActor.id}
-          roomId={roomId}
-          actor={contextActor}
-          onClose={() => setContextActor(null)}
-        />
-      ) : null}
+      <AgentContextDialog
+        roomId={roomId}
+        actor={contextActor}
+        onClose={() => setContextActor(null)}
+      />
       <Tabs defaultValue="host" className="gap-6">
         <TabsList aria-label="统计视图" className="w-full sm:w-fit">
           <TabsTrigger value="host" className="px-4">

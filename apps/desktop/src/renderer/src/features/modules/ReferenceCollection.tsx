@@ -18,7 +18,26 @@ import { ComputedReferenceItems, ReferenceItemDocument } from "./ReferenceItemDo
 import { ReferenceSheet } from "./ReferenceSheet";
 import { computedCollectionRows, roomCollectionCandidates } from "./room-collection-rows";
 
-const RoomCollectionLoader = lazy(() => import("../sessions/room-collection-loader"));
+let roomCollectionLoaderModule:
+  | Promise<typeof import("../sessions/room-collection-loader")>
+  | undefined;
+
+function loadRoomCollectionLoader() {
+  roomCollectionLoaderModule ??= import("../sessions/room-collection-loader").catch(
+    (error: unknown) => {
+      roomCollectionLoaderModule = undefined;
+      throw error;
+    },
+  );
+  return roomCollectionLoaderModule;
+}
+
+/** 进入房间时提前加载集合投影器，避免打开角色卡或背包时触发 Suspense 闪烁。 */
+export function preloadRoomCollectionLoader() {
+  void loadRoomCollectionLoader().catch(() => {});
+}
+
+const RoomCollectionLoader = lazy(loadRoomCollectionLoader);
 
 /** 搜索、筛选和视图切换仅存在于组件内，不修改文档或存档。 */
 export function ReferenceCollection({

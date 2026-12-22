@@ -1,10 +1,18 @@
 import { customAiApis, type AiProviderSettings, type AiSettings } from "@jointarp/core/shared/game";
+import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { Check, ChevronRight, Eye, EyeOff, Plus } from "lucide-react";
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useState } from "react";
 
 import { PageToolbarHeader } from "../../components/StickyPageToolbar";
 import { Button } from "../../components/ui/button";
-import { Dialog, DialogContent, DialogDescription, DialogTitle } from "../../components/ui/dialog";
+import {
+  Dialog,
+  DialogContent,
+  DialogDescription,
+  DialogTitle,
+  useDialogSession,
+  useRetainedDialogValue,
+} from "../../components/ui/dialog";
 import { Field, FieldDescription, FieldError, FieldLabel, Form } from "../../components/ui/form";
 import { Input } from "../../components/ui/input";
 import { ScrollAreaPane } from "../../components/ui/scroll-area";
@@ -15,7 +23,7 @@ import {
   SelectTrigger,
   SelectValue,
 } from "../../components/ui/select";
-import { desktopRpc } from "../../desktop-rpc";
+import { desktopOrpc, desktopRpc } from "../../desktop-rpc";
 import { errorMessage } from "../sessions/game-client";
 import { SearchField } from "./ModelPicker";
 import { SubscriptionLogin } from "./SubscriptionLogin";
@@ -34,56 +42,45 @@ export function AiSettingsPanel({
   onSaved?: (settings: AiSettings) => void;
   embedded?: boolean;
 }) {
-  const [settings, setSettings] = useState<AiSettings | null>(null);
-  const [providers, setProviders] = useState<Option[]>([]);
-  const [connected, setConnected] = useState(false);
+  const queryClient = useQueryClient();
+  const settingsQuery = useQuery(desktopOrpc.ai.get.queryOptions());
+  const providersQuery = useQuery(desktopOrpc.ai.providers.queryOptions());
+  const subscriptionQuery = useQuery(desktopOrpc.ai.subscription.status.queryOptions());
   const [dialog, setDialog] = useState<SettingsDialog | null>(null);
   const [busy, setBusy] = useState(false);
-  const [loading, setLoading] = useState(true);
-  const [error, setError] = useState("");
+  const [actionError, setActionError] = useState("");
   const [notice, setNotice] = useState("");
-  const [reload, setReload] = useState(0);
 
-  useEffect(() => {
-    let active = true;
-    setLoading(true);
-    setError("");
+  const settings = settingsQuery.data ?? null;
+  const providers = providersQuery.data ?? [];
+  const connected = subscriptionQuery.data?.connected ?? false;
+  const queryError = settingsQuery.error ?? providersQuery.error ?? subscriptionQuery.error;
+  const error = actionError || (queryError ? errorMessage(queryError) : "");
+
+  const refreshQueries = useCallback(() => {
     void Promise.all([
-      desktopRpc.ai.get(),
-      desktopRpc.ai.providers(),
-      desktopRpc.ai.subscription.status(),
-    ])
-      .then(([value, options, subscription]) => {
-        if (!active) return;
-        setSettings(value);
-        setProviders(options);
-        setConnected(subscription.connected);
-      })
-      .catch((reason) => {
-        if (active) setError(errorMessage(reason));
-      })
-      .finally(() => {
-        if (active) setLoading(false);
-      });
-    return () => {
-      active = false;
-    };
-  }, [reload]);
+      queryClient.invalidateQueries({ queryKey: desktopOrpc.ai.get.key() }),
+      queryClient.invalidateQueries({ queryKey: desktopOrpc.ai.providers.key() }),
+      queryClient.invalidateQueries({ queryKey: desktopOrpc.ai.subscription.status.key() }),
+      queryClient.invalidateQueries({ queryKey: desktopOrpc.ai.availableModels.key() }),
+    ]);
+  }, [queryClient]);
 
   const authenticated = useCallback(() => {
     setDialog(null);
-    setReload((value) => value + 1);
+    refreshQueries();
     setNotice("服务商已连接。可设置新冒险的默认模型。");
-  }, []);
+  }, [refreshQueries]);
 
-  function closeDialog() {
+  function closeDialog(forceRefresh = false) {
     if (busy) return;
+    const shouldRefresh = forceRefresh || dialog?.type === "subscription";
     setDialog(null);
-    setError("");
-    setReload((value) => value + 1);
+    setActionError("");
+    if (shouldRefresh) refreshQueries();
   }
   function openDialog(next: SettingsDialog) {
-    setError("");
+    setActionError("");
     setNotice("");
     setDialog(next);
   }
@@ -91,30 +88,34 @@ export function AiSettingsPanel({
   async function disconnect(service: AiProviderSettings) {
     if (busy) return;
     setBusy(true);
-    setError("");
+    setActionError("");
     try {
       const value = await desktopRpc.ai.disconnect({ provider: service.id });
-      setSettings(value);
+      queryClient.setQueryData(desktopOrpc.ai.get.queryOptions().queryKey, value);
       setDialog(null);
-      setReload((value) => value + 1);
+      refreshQueries();
       setNotice("已断开服务商连接。");
       onSaved?.(value);
     } catch (reason) {
-      setError(errorMessage(reason));
+      setActionError(errorMessage(reason));
     } finally {
       setBusy(false);
     }
   }
 
+  const dialogOpen = dialog !== null;
+  const [activeDialog, clearActiveDialog] = useRetainedDialogValue(dialog, dialogOpen);
+  const [activeDialogError, clearActiveDialogError] = useRetainedDialogValue(error, dialogOpen);
+  const dialogSession = useDialogSession(dialogOpen);
   const apiServices = settings?.providers ?? [];
   const title =
-    dialog?.type === "providers"
+    activeDialog?.type === "providers"
       ? "连接服务商"
-      : dialog?.type === "subscription"
+      : activeDialog?.type === "subscription"
         ? "ChatGPT 订阅"
-        : dialog?.type === "disconnect"
+        : activeDialog?.type === "disconnect"
           ? "断开连接"
-          : dialog?.service
+          : activeDialog?.service
             ? "管理服务商"
             : "连接服务商";
 
@@ -134,8 +135,8 @@ export function AiSettingsPanel({
           description="管理服务商连接与可选模型。新冒险的默认模型在冒险默认设置中选择。"
         />
       )}
-      <div className="mx-auto max-w-4xl space-y-8 px-9 pt-8 pb-8">
-        {loading && !settings ? (
+      <div className="mx-auto w-full max-w-4xl space-y-8 px-9 pt-8 pb-8">
+        {settingsQuery.isPending && !settings ? (
           <p role="status" className="text-muted-foreground text-sm">
             正在读取 AI 设置…
           </p>
@@ -147,7 +148,7 @@ export function AiSettingsPanel({
                 <h3 className="text-sm font-semibold">服务商</h3>
                 <Button
                   variant="outline"
-                  disabled={busy || loading}
+                  disabled={busy || providersQuery.isPending}
                   onClick={() => openDialog({ type: "providers" })}
                 >
                   <Plus aria-hidden="true" />
@@ -158,7 +159,12 @@ export function AiSettingsPanel({
                 每个服务连接一次，即可供不同冒险选择使用。
               </p>
               {!connected && apiServices.length === 0 ? (
-                <p className="text-muted-foreground text-sm">尚未连接服务商。</p>
+                <p
+                  role={subscriptionQuery.isPending ? "status" : undefined}
+                  className="text-muted-foreground text-sm"
+                >
+                  {subscriptionQuery.isPending ? "正在检查订阅状态…" : "尚未连接服务商。"}
+                </p>
               ) : (
                 <div className="border-border divide-border divide-y rounded-xl border">
                   {connected ? (
@@ -233,16 +239,28 @@ export function AiSettingsPanel({
         {error && !dialog ? (
           <div role="alert" className="text-destructive text-sm">
             {error}
-            <Button variant="ghost" onClick={() => setReload((value) => value + 1)}>
+            <Button
+              variant="ghost"
+              onClick={() => {
+                setActionError("");
+                refreshQueries();
+              }}
+            >
               重试
             </Button>
           </div>
         ) : null}
       </div>
       <Dialog
-        open={dialog !== null}
+        open={dialogOpen}
         onOpenChange={(open) => {
           if (!open) closeDialog();
+        }}
+        onOpenChangeComplete={(open) => {
+          if (!open) {
+            clearActiveDialog();
+            clearActiveDialogError();
+          }
         }}
       >
         <DialogContent
@@ -254,15 +272,16 @@ export function AiSettingsPanel({
             <div className="mb-5 space-y-2">
               <DialogTitle className="text-lg font-semibold">{title}</DialogTitle>
               <DialogDescription>
-                {dialog?.type === "providers"
+                {activeDialog?.type === "providers"
                   ? "选择服务商，再登录账号或填写 API Key。"
-                  : dialog?.type === "disconnect"
+                  : activeDialog?.type === "disconnect"
                     ? "断开后，此连接的模型将从可选列表中移除。"
                     : "连接信息保存在这台设备上。"}
               </DialogDescription>
             </div>
-            {dialog?.type === "providers" ? (
+            {activeDialog?.type === "providers" ? (
               <ProviderChooser
+                key={dialogSession}
                 providers={providers}
                 services={apiServices}
                 connected={connected}
@@ -279,51 +298,66 @@ export function AiSettingsPanel({
                 onCustom={() => openDialog({ type: "api", custom: true })}
               />
             ) : null}
-            {dialog?.type === "subscription" ? (
-              <SubscriptionLogin onConnected={setConnected} onAuthenticated={authenticated} />
+            {activeDialog?.type === "subscription" ? (
+              <SubscriptionLogin
+                key={dialogSession}
+                onConnected={(nextConnected) => {
+                  const key = desktopOrpc.ai.subscription.status.queryOptions().queryKey;
+                  const previous = queryClient.getQueryData(key);
+                  queryClient.setQueryData(key, (current) =>
+                    current ? { ...current, connected: nextConnected } : current,
+                  );
+                  if (previous && previous.connected !== nextConnected) {
+                    void queryClient.invalidateQueries({
+                      queryKey: desktopOrpc.ai.availableModels.key(),
+                    });
+                  }
+                }}
+                onAuthenticated={authenticated}
+              />
             ) : null}
-            {dialog?.type === "api" ? (
+            {activeDialog?.type === "api" ? (
               <ProviderForm
-                key={dialog.service?.id ?? dialog.provider?.id ?? "custom"}
-                provider={dialog.provider}
-                service={dialog.service}
-                custom={dialog.custom ?? false}
+                key={`${activeDialog.service?.id ?? activeDialog.provider?.id ?? "custom"}:${dialogSession}`}
+                provider={activeDialog.provider}
+                service={activeDialog.service}
+                custom={activeDialog.custom ?? false}
                 onBusyChange={setBusy}
                 onSaved={(value) => {
-                  setSettings(value);
+                  queryClient.setQueryData(desktopOrpc.ai.get.queryOptions().queryKey, value);
                   authenticated();
                   onSaved?.(value);
                 }}
-                onCancel={closeDialog}
+                onCancel={() => closeDialog()}
               />
             ) : null}
-            {dialog?.type === "disconnect" ? (
+            {activeDialog?.type === "disconnect" ? (
               <div className="space-y-4">
                 <p className="text-sm break-all">
-                  断开“{dialog.service.name}”？ 使用此连接的冒险需要重新选择可用模型。
+                  断开“{activeDialog.service.name}”？ 使用此连接的冒险需要重新选择可用模型。
                 </p>
                 <div className="flex justify-end gap-2">
-                  <Button variant="outline" disabled={busy} onClick={closeDialog}>
+                  <Button variant="outline" disabled={busy} onClick={() => closeDialog()}>
                     取消
                   </Button>
                   <Button
                     variant="destructive"
                     disabled={busy}
-                    onClick={() => dialog.type === "disconnect" && void disconnect(dialog.service)}
+                    onClick={() => dialog?.type === "disconnect" && void disconnect(dialog.service)}
                   >
                     {busy ? "正在断开…" : "断开连接"}
                   </Button>
                 </div>
               </div>
             ) : null}
-            {error ? (
+            {activeDialogError ? (
               <p role="alert" className="text-destructive mt-3 text-sm">
-                {error}
+                {activeDialogError}
               </p>
             ) : null}
-            {dialog && dialog.type !== "api" && dialog.type !== "disconnect" ? (
+            {activeDialog && activeDialog.type !== "api" && activeDialog.type !== "disconnect" ? (
               <div className="border-border mt-5 flex justify-end border-t pt-4">
-                <Button variant="outline" disabled={busy} onClick={closeDialog}>
+                <Button variant="outline" disabled={busy} onClick={() => closeDialog()}>
                   关闭
                 </Button>
               </div>

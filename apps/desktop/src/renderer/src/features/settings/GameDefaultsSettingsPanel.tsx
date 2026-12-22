@@ -21,7 +21,7 @@ export function GameDefaultsSettingsPanel() {
         description="用于新建冒险，不影响已有冒险。"
         actions={settings.data ? <ConfigurationSaveStatus /> : undefined}
       />
-      <div className="mx-auto max-w-4xl px-9 pt-8">
+      <div className="mx-auto w-full max-w-4xl px-9 pt-8">
         {settings.data ? (
           <GameDefaultsForm
             settings={settings.data}

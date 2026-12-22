@@ -13,6 +13,7 @@ import { parseMentionRefs } from "@jointarp/core/shared/mentions";
 import { parseNarrative, type NarrativeSegment } from "@jointarp/core/shared/narrative";
 import { documentIdentity } from "@jointarp/module/document-path";
 import { Flag, RotateCw } from "lucide-react";
+import { AnimatePresence, motion, useReducedMotion } from "motion/react";
 import {
   createContext,
   createElement,
@@ -47,9 +48,30 @@ import { useFrameText } from "./use-frame-text";
 
 import styles from "./ChatPanel.module.css";
 
-// 进入聊天模块即预加载，在等待首字期间准备好渲染器。
-const markdownModule = import("./ChatMarkdown");
-const Markdown = lazy(() => markdownModule.then((module) => ({ default: module.ChatMarkdown })));
+// 进入聊天模块即预加载，在等待首屏与首字期间准备好渲染器。
+let markdownModule: Promise<typeof import("./ChatMarkdown")> | undefined;
+
+function loadChatMarkdown() {
+  markdownModule ??= import("./ChatMarkdown").catch((error: unknown) => {
+    markdownModule = undefined;
+    throw error;
+  });
+  return markdownModule;
+}
+
+void loadChatMarkdown().catch(() => {});
+
+/** 首屏撤下进入遮罩前等待聊天 Markdown 渲染器就绪，避免历史消息先出纯文本再重排跳动。 */
+export function waitForChatMarkdown(): Promise<void> {
+  return loadChatMarkdown().then(
+    () => undefined,
+    () => undefined,
+  );
+}
+
+const Markdown = lazy(() =>
+  loadChatMarkdown().then((module) => ({ default: module.ChatMarkdown })),
+);
 const MentionNavigation = createContext<((id: string) => void) | null>(null);
 
 function NarrativeLink(props: ComponentProps<"a"> & ExtraProps) {
@@ -97,15 +119,16 @@ const CompanionLines = memo(function CompanionLines({
   const parts = parseCompanionPerformance(text);
   if (!parts.some((part) => part.kind === "action"))
     return <NarrativeText text={text} streaming={streaming} />;
-  return parts.map((part, index) =>
-    part.kind === "action" ? (
+  return parts.map((part, index) => {
+    const active = streaming && index === parts.length - 1;
+    return part.kind === "action" ? (
       <div key={index} className="text-muted-foreground">
-        <NarrativeText text={part.text} streaming={streaming} />
+        <NarrativeText text={part.text} streaming={active} />
       </div>
     ) : (
-      <NarrativeText key={index} text={part.text} streaming={streaming} />
-    ),
-  );
+      <NarrativeText key={index} text={part.text} streaming={active} />
+    );
+  });
 });
 
 const NarrativeText = memo(function NarrativeText({
@@ -119,7 +142,13 @@ const NarrativeText = memo(function NarrativeText({
   const markdown = text.replace(/(\[((?:\\.|[^\]\\])*)\]\(#mention\/[^)\s]*)$/u, "$1)");
   const fallback = markdown.replace(/\[((?:\\.|[^\]\\])*)\]\(#mention\/[^)]*\)/gu, "$1");
   return (
-    <Suspense fallback={<p className="whitespace-pre-wrap">{fallback}</p>}>
+    <Suspense
+      fallback={
+        <div className="space-y-3">
+          <p className="whitespace-pre-wrap">{fallback}</p>
+        </div>
+      }
+    >
       <Markdown components={narrativeMarkdownComponents} streaming={streaming}>
         {markdown}
       </Markdown>
@@ -149,7 +178,10 @@ const hostWaitingLines = [
   "剧情拐了个弯，主持人正在追它…",
 ] as const;
 
+const waitingLineEase = [0.22, 1, 0.36, 1] as const;
+
 function WaitingLine({ host }: { host: boolean }) {
+  const reducedMotion = Boolean(useReducedMotion());
   const [lineIndex, setLineIndex] = useState(() =>
     Math.floor(Math.random() * hostWaitingLines.length),
   );
@@ -176,13 +208,19 @@ function WaitingLine({ host }: { host: boolean }) {
         aria-hidden="true"
         className={`${styles.thinkingDot} size-2 shrink-0 rounded-full bg-current`}
       />
-      <span
-        key={host ? lineIndex : "companion"}
-        aria-hidden="true"
-        className={`${styles.thinkingLabel} text-muted-foreground text-sm`}
-      >
-        {host ? hostWaitingLines[lineIndex] : "正在思考…"}
-      </span>
+      <AnimatePresence mode="wait" initial={false}>
+        <motion.span
+          key={host ? lineIndex : "companion"}
+          aria-hidden="true"
+          initial={reducedMotion ? false : { opacity: 0, y: 4 }}
+          animate={{ opacity: 1, y: 0 }}
+          exit={reducedMotion ? { opacity: 0 } : { opacity: 0, y: -4 }}
+          transition={{ duration: reducedMotion ? 0 : 0.22, ease: waitingLineEase }}
+          className="text-muted-foreground inline-block text-sm"
+        >
+          {host ? hostWaitingLines[lineIndex] : "正在思考…"}
+        </motion.span>
+      </AnimatePresence>
     </div>
   );
 }
@@ -414,7 +452,7 @@ const MessageSegment = memo(function MessageSegment({
   return (
     <MentionNavigation.Provider value={openMention}>
       <article
-        className={`group/message relative grid grid-cols-[36px_minmax(0,1fr)] gap-x-3 px-4 py-1 sm:grid-cols-[40px_minmax(0,1fr)] sm:gap-x-4 sm:px-6 ${grouped ? "" : "mt-4"} ${message.pendingAgent ? styles.pendingMessage : ""}`}
+        className={`group/message ${styles.messageArticle} relative grid grid-cols-[36px_minmax(0,1fr)] gap-x-3 px-4 py-1 sm:grid-cols-[40px_minmax(0,1fr)] sm:gap-x-4 sm:px-6 ${grouped ? "" : "mt-4"} ${message.pendingAgent ? styles.pendingMessage : ""}`}
         aria-label={`${name}，${time}`}
         data-speaker-id={npc ? undefined : message.senderId}
       >
@@ -448,7 +486,7 @@ const MessageSegment = memo(function MessageSegment({
         {grouped ? (
           <time
             dateTime={message.createdAt}
-            className="text-muted-foreground pt-1.5 text-center text-[10px] tabular-nums opacity-0 group-focus-within/message:opacity-100 group-hover/message:opacity-100"
+            className="text-muted-foreground pt-1.5 text-center text-[10px] tabular-nums opacity-0 transition-opacity duration-150 ease-out group-focus-within/message:opacity-100 group-hover/message:opacity-100 motion-reduce:transition-none"
           >
             {time}
           </time>
@@ -497,7 +535,9 @@ const MessageSegment = memo(function MessageSegment({
                 </span>
               ) : null}
               {message.pendingAgent ? (
-                <span className="rounded-md border border-amber-500/40 bg-amber-500/10 px-1.5 py-0.5 text-[10px] leading-3 font-medium text-amber-700 dark:text-amber-300">
+                <span
+                  className={`${styles.badgeEnter} rounded-md border border-amber-500/40 bg-amber-500/10 px-1.5 py-0.5 text-[10px] leading-3 font-medium text-amber-700 dark:text-amber-300`}
+                >
                   待提交给主持人
                 </span>
               ) : null}
@@ -531,7 +571,7 @@ const MessageSegment = memo(function MessageSegment({
                 </Button>
               ) : null}
               <time
-                className="text-muted-foreground ml-1 text-[11px] opacity-0 group-focus-within/message:opacity-100 group-hover/message:opacity-100"
+                className="text-muted-foreground ml-1 text-[11px] opacity-0 transition-opacity duration-150 ease-out group-focus-within/message:opacity-100 group-hover/message:opacity-100 motion-reduce:transition-none"
                 dateTime={message.createdAt}
               >
                 {time}

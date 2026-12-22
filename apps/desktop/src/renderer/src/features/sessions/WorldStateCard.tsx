@@ -26,11 +26,11 @@ export function WorldStateCardContent({
       onToggle={(event) => setOpen(event.currentTarget.open)}
       className="group/world border-border/40 mb-3 border-t pt-4"
     >
-      <summary className="text-muted-foreground mb-3 flex cursor-pointer list-none items-center justify-between text-[11px] font-medium [&::-webkit-details-marker]:hidden">
+      <summary className="text-muted-foreground mb-3 flex list-none items-center justify-between text-[11px] font-medium [&::-webkit-details-marker]:hidden">
         {document.title}
         <ChevronDown
           aria-hidden
-          className="size-3.5 transition-transform group-not-open/world:-rotate-90"
+          className="size-3.5 transition-transform group-not-open/world:-rotate-90 motion-reduce:transition-none"
         />
       </summary>
       <DocumentSheet sheet={buildDocumentSheet(document, documentType)} compact />
@@ -54,9 +54,16 @@ export function WorldStateCard({ session }: { session: GameSession }) {
             key={document.id ?? document.path}
             document={document}
             pendingFallback={
-              <p role="status" className="text-muted-foreground mb-5 text-sm">
-                正在读取世界状态…
-              </p>
+              type.displayWhen !== undefined ? null : (
+                <div
+                  role="status"
+                  aria-label="正在读取世界状态"
+                  className="border-border/40 mb-3 border-t pt-4"
+                >
+                  <p className="text-muted-foreground mb-3 text-[11px] font-medium">{type.name}</p>
+                  <div className="bg-muted/40 min-h-14 rounded-lg" aria-hidden="true" />
+                </div>
+              )
             }
             errorFallback={(_error, retry) => (
               <div role="alert" className="border-border/60 mb-5 border-b pb-5 text-sm">

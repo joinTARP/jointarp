@@ -156,14 +156,18 @@ export class ChatMentionQueue {
   register(state: RoomState, jobs: readonly Job[]) {
     this.queue(state).jobs.push(...jobs);
   }
-  defer(state: RoomState, run: (alive: () => boolean) => Promise<void>) {
+  defer(state: RoomState, run: (alive: () => boolean) => Promise<void>, kick = true) {
     this.queue(state).jobs.push({
       priority: "automatic",
       run: async (alive) => {
         if (alive()) await run(alive);
       },
     });
-    this.kick(state);
+    if (kick) this.kick(state);
+  }
+  hasPending(state: RoomState) {
+    const queue = this.queue(state);
+    return Boolean(queue.working || queue.jobs.length);
   }
   owns(state: RoomState, id: string) {
     const queue = this.queue(state);
@@ -181,11 +185,13 @@ export class ChatMentionQueue {
   }
   cancel(state: RoomState) {
     const queue = this.queue(state);
+    const hadPending = Boolean(queue.jobs.length || queue.working);
     queue.epoch++;
     for (const job of [...queue.jobs, ...(queue.working ? [queue.working] : [])])
       if (job.message && this.context.store.message(state, job.message.id).status === "queued")
         this.finishQueued(state, job.message);
     queue.jobs = [];
+    if (hadPending) state.events.emit("change");
   }
   async settled(state: RoomState) {
     await this.queue(state).draining;
@@ -221,6 +227,7 @@ export class ChatMentionQueue {
         const alive = () => epoch === queue.epoch && !state.closed && !this.context.isClosing();
         // 凭据与身份准备期间保护唯一运行槽；新的点名聊天仍可正常入队。
         const finish = this.context.activity.beginHandoff(state);
+        state.events.emit("change");
         try {
           await job.run(alive);
         } catch {
@@ -234,6 +241,7 @@ export class ChatMentionQueue {
         } finally {
           finish();
           queue.working = undefined;
+          if (!this.context.activity.running(state)) state.events.emit("change");
         }
       }
     })().finally(() => {

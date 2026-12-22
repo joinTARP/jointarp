@@ -63,7 +63,7 @@ export function TemplateComponentView({
       />
     );
   return (
-    <Suspense fallback={<p>正在加载正文…</p>}>
+    <Suspense fallback={<p className="whitespace-pre-wrap">{String(cell.value)}</p>}>
       <DocumentMarkdown
         skipHtml
         components={documentMarkdownComponents}

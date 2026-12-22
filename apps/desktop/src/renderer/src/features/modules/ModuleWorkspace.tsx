@@ -68,12 +68,25 @@ export function ModuleWorkspace({
 export function ModulePagePending() {
   return (
     <ModuleWorkspace pending>
-      <div className="mx-auto w-full max-w-4xl px-9 pt-8">
-        <div className="bg-muted/60 h-7 w-24 rounded-md" aria-hidden="true" />
-        <div className="bg-muted/40 mt-3 h-4 w-48 rounded-md" aria-hidden="true" />
-        <div className="border-border bg-card mt-10 rounded-xl border p-5">
-          <div className="bg-muted/50 h-4 w-32 rounded-md" aria-hidden="true" />
-          <div className="bg-muted/30 mt-3 h-3 w-48 rounded-md" aria-hidden="true" />
+      <div className="mx-auto w-full max-w-5xl px-9 pt-12">
+        <div className="bg-muted/60 h-8 w-36 rounded-md" aria-hidden="true" />
+        <div className="bg-muted/40 mt-2.5 h-4 w-24 rounded-md" aria-hidden="true" />
+        <div
+          className="mt-10 grid grid-cols-1 gap-4 sm:grid-cols-2 xl:grid-cols-4"
+          aria-hidden="true"
+        >
+          {Array.from({ length: 4 }, (_, index) => (
+            <div
+              key={index}
+              className="border-border/60 bg-card flex min-h-36 flex-col justify-between rounded-xl border p-4"
+            >
+              <div className="bg-muted/60 h-4 w-2/3 rounded" />
+              <div className="space-y-2">
+                <div className="bg-muted/40 h-3 w-full rounded" />
+                <div className="bg-muted/40 h-3 w-4/5 rounded" />
+              </div>
+            </div>
+          ))}
         </div>
       </div>
     </ModuleWorkspace>

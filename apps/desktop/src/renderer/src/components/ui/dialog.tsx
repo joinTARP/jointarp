@@ -126,6 +126,28 @@ function DialogDescription({ className, ...props }: DialogPrimitive.Description.
   );
 }
 
+/** 关闭淡出期间保留最后一次打开时的数据，待 onOpenChangeComplete(false) 后再清空。 */
+function useRetainedDialogValue<T>(value: T | null | undefined, open: boolean) {
+  const normalized = value ?? undefined;
+  const [retained, setRetained] = React.useState<T | undefined>(() =>
+    open ? normalized : undefined,
+  );
+  if (open && !Object.is(retained, normalized)) {
+    setRetained(normalized);
+  }
+  const clear = React.useCallback(() => setRetained(undefined), []);
+  return [open ? normalized : retained, clear] as const;
+}
+
+/** 弹窗从关闭转为打开时递增计数，避免快速重开闪出旧状态，关闭淡出期间保持不变。 */
+function useDialogSession(open: boolean) {
+  const [state, setState] = React.useState({ open, session: 0 });
+  if (state.open !== open) {
+    setState({ open, session: open ? state.session + 1 : state.session });
+  }
+  return state.session;
+}
+
 export {
   Dialog,
   DialogClose,
@@ -136,4 +158,6 @@ export {
   DialogPortal,
   DialogTitle,
   DialogTrigger,
+  useDialogSession,
+  useRetainedDialogValue,
 };

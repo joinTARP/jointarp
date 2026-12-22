@@ -3301,3 +3301,49 @@ test("模组分队不阻止积极队友参与公开行动交流", async () => {
     await f.close();
   }
 });
+
+test("自动提交模式下队友行动结束后转交主持期间保持 handoff 标记", async () => {
+  let enterHostCredentials!: () => void;
+  let releaseHostCredentials!: () => void;
+  const hostCredentialsEntered = new Promise<void>((resolve) => {
+    enterHostCredentials = resolve;
+  });
+  const hostCredentialsGate = new Promise<void>((resolve) => {
+    releaseHostCredentials = resolve;
+  });
+  let companionFinished = false;
+  const f = await fixture(
+    async (args) => {
+      emit(args, args.companion ? "TURN\n我先推开门观察情况。" : "主持完成裁定。");
+      if (args.companion) companionFinished = true;
+    },
+    false,
+    true,
+    async (roomId, selection) => {
+      if (companionFinished && !selection) {
+        enterHostCredentials();
+        await hostCredentialsGate;
+      }
+      return credentials(roomId, selection);
+    },
+  );
+  try {
+    const { companion } = await f.enable();
+    await f.service.setSubmissionMode(f.roomId, "auto");
+    await f.send(`[@阿洛](#mention/${companion!.id}) 你先上`, true);
+    await hostCredentialsEntered;
+    const duringHandoff = (await f.service.roomProjection(f.roomId, player)).sections.chatActivity;
+    assert.equal(duringHandoff.running, null);
+    assert.equal(duringHandoff.handoff, true);
+    releaseHostCredentials();
+    await f.idle();
+    assert.deepEqual((await f.service.roomProjection(f.roomId, player)).sections.chatActivity, {
+      running: null,
+      queued: null,
+    });
+    assert.deepEqual((await f.history()).pendingMessageIds, []);
+  } finally {
+    releaseHostCredentials();
+    await f.close();
+  }
+});

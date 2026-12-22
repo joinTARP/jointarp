@@ -28,7 +28,7 @@ export function ReadAloudButton({
       type="button"
       size="icon"
       variant="ghost"
-      className="text-muted-foreground size-6 shrink-0 opacity-0 group-focus-within/message:opacity-100 group-hover/message:opacity-100 focus:opacity-100 aria-pressed:opacity-100"
+      className="text-muted-foreground size-6 shrink-0 opacity-0 transition-opacity duration-150 ease-out group-focus-within/message:opacity-100 group-hover/message:opacity-100 focus:opacity-100 aria-pressed:opacity-100 motion-reduce:transition-none"
       aria-pressed={active}
       aria-label={active ? "停止朗读" : "朗读此段"}
       tooltip={active ? "停止朗读" : "朗读此段"}

@@ -122,10 +122,11 @@ export async function startDesktop(modulePath?: string, importUrl?: string): Pro
   const acpPresets = acpProviderPresets({ agyCli, grokCli });
   const gameSettings = new LocalGameSettings(configLocation.directory, { agyCli, grokCli });
   const subscriptionAuth = new SubscriptionAuth(
-    () => gameSettings.modelRuntime(),
+    () => gameSettings.authRuntime(),
     async (url) => {
       if (!(await openHttpLink(url, Utils.openExternal))) throw new Error("无法打开登录页面");
     },
+    () => gameSettings.invalidateAuthCache(),
   );
   const tts = new TtsService(configLocation.directory);
   const sessionsRoot = join(configLocation.directory, "sessions");

@@ -23,6 +23,8 @@ import {
   DialogFooter,
   DialogHeader,
   DialogTitle,
+  useDialogSession,
+  useRetainedDialogValue,
 } from "../../components/ui/dialog";
 import { Input } from "../../components/ui/input";
 import { desktopOrpc, desktopRpc } from "../../desktop-rpc";
@@ -76,6 +78,7 @@ function OnlinePrivacyNotice() {
 
 export function LanJoin({ className }: { className?: string }) {
   const [open, setOpen] = useState(false);
+  const session = useDialogSession(open);
   return (
     <>
       <Button variant="outline" className={className} onClick={() => setOpen(true)}>
@@ -90,7 +93,7 @@ export function LanJoin({ className }: { className?: string }) {
               输入房主提供的六位房间码，或同一局域网内的房间地址。
             </DialogDescription>
           </DialogHeader>
-          {open ? <JoinForm /> : null}
+          <JoinForm key={session} />
         </DialogContent>
       </Dialog>
     </>
@@ -321,6 +324,9 @@ export function LanRoom({ roomId }: { roomId: string }) {
     },
     onError: () => client.invalidateQueries({ queryKey: query.queryKey }),
   });
+  if (status.isPending) {
+    return <div className="mx-1 mb-3 h-9 shrink-0" aria-hidden="true" />;
+  }
   if (status.data?.remote) {
     const disconnected = status.data.connection === "disconnected";
     if (!disconnected) {
@@ -775,6 +781,11 @@ export function RecentJoinedRooms() {
   const recent = useQuery(desktopOrpc.lan.recent.queryOptions());
   const [selected, setSelected] = useState<{ roomId: string; name: string; target: string }>();
   const [removing, setRemoving] = useState<{ roomId: string; name: string; target: string }>();
+  const selectedOpen = Boolean(selected);
+  const [activeSelected, clearSelected] = useRetainedDialogValue(selected, selectedOpen);
+  const selectedSession = useDialogSession(selectedOpen);
+  const removingOpen = Boolean(removing);
+  const [activeRemoving, clearRemoving] = useRetainedDialogValue(removing, removingOpen);
   const forget = useMutation({
     mutationFn: (roomId: string) => desktopRpc.lan.forgetRecent({ roomId }),
     onSuccess: async () => {
@@ -848,35 +859,48 @@ export function RecentJoinedRooms() {
         ))}
       </div>
       <Dialog
-        open={Boolean(selected)}
+        open={selectedOpen}
         onOpenChange={(open) => {
           if (!open) setSelected(undefined);
+        }}
+        onOpenChangeComplete={(open) => {
+          if (!open) clearSelected();
         }}
       >
         <DialogContent>
           <DialogHeader>
-            <DialogTitle>{selected?.name}</DialogTitle>
+            <DialogTitle>{activeSelected?.name}</DialogTitle>
             <DialogDescription>
               连接上次加入的房间，连接信息失效时可输入新的房间码或内网地址。
             </DialogDescription>
           </DialogHeader>
-          {selected ? (
-            <JoinForm key={selected.roomId} target={selected.target} roomId={selected.roomId} />
+          {activeSelected ? (
+            <JoinForm
+              key={`${activeSelected.roomId}:${selectedSession}`}
+              target={activeSelected.target}
+              roomId={activeSelected.roomId}
+            />
           ) : null}
         </DialogContent>
       </Dialog>
       <Dialog
-        open={Boolean(removing)}
+        open={removingOpen}
         onOpenChange={(open) => {
           if (!open && !forget.isPending) setRemoving(undefined);
+        }}
+        onOpenChangeComplete={(open) => {
+          if (!open) {
+            clearRemoving();
+            forget.reset();
+          }
         }}
       >
         <DialogContent showCloseButton={!forget.isPending}>
           <DialogHeader>
             <DialogTitle>移除这条房间记录？</DialogTitle>
             <DialogDescription>
-              {removing
-                ? `「${removing.name}」：移除后将同时清理本机缓存的模组文件，不影响房主存档；下次仍可凭房间码加入。`
+              {activeRemoving
+                ? `「${activeRemoving.name}」：移除后将同时清理本机缓存的模组文件，不影响房主存档；下次仍可凭房间码加入。`
                 : ""}
             </DialogDescription>
           </DialogHeader>
@@ -897,7 +921,7 @@ export function RecentJoinedRooms() {
             <Button
               type="button"
               variant="destructive"
-              disabled={!removing || forget.isPending}
+              disabled={!activeRemoving || forget.isPending}
               onClick={() => removing && forget.mutate(removing.roomId)}
             >
               {forget.isPending ? "正在移除…" : "确认移除"}
@@ -919,7 +943,8 @@ export function ReconnectRoom({
   size?: "default" | "sm" | "xs" | "lg";
 }) {
   const [open, setOpen] = useState(false);
-  const recent = useQuery({ ...desktopOrpc.lan.recent.queryOptions(), enabled: open });
+  const session = useDialogSession(open);
+  const recent = useQuery(desktopOrpc.lan.recent.queryOptions());
   const record = recent.data?.find((item) => item.roomId === roomId);
   return (
     <>
@@ -935,7 +960,12 @@ export function ReconnectRoom({
             </DialogDescription>
           </DialogHeader>
           {recent.isPending ? (
-            <p role="status">正在读取连接记录…</p>
+            <div
+              role="status"
+              className="text-muted-foreground flex min-h-[124px] items-center text-sm"
+            >
+              正在读取连接记录…
+            </div>
           ) : recent.error ? (
             <div role="alert" className="text-destructive flex items-center gap-2 text-sm">
               <span>{recent.error.message}</span>
@@ -943,9 +973,14 @@ export function ReconnectRoom({
                 重试
               </Button>
             </div>
-          ) : open ? (
-            <JoinForm target={record?.target} roomId={roomId} onConnected={() => setOpen(false)} />
-          ) : null}
+          ) : (
+            <JoinForm
+              key={session}
+              target={record?.target}
+              roomId={roomId}
+              onConnected={() => setOpen(false)}
+            />
+          )}
         </DialogContent>
       </Dialog>
     </>

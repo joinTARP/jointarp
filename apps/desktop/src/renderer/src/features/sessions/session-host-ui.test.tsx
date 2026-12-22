@@ -63,7 +63,10 @@ test("开局方案卡片对房主显示可点击按钮，对客机显示只读�
 });
 
 test("聊天输入区按房主与客机权限区分开场继续、手动继续和提交方式展示", () => {
-  const makeComposer = (isHost: boolean): ChatComposerController => ({
+  const makeComposer = (
+    isHost: boolean,
+    overrides: Partial<ChatComposerController> = {},
+  ): ChatComposerController => ({
     steering: { enabled: false, revision: 0, entries: [] },
     isHost,
     steeringMode: false,
@@ -105,17 +108,19 @@ test("聊天输入区按房主与客机权限区分开场继续、手动继续�
     actOnRun: async () => {},
     submissionMode: "manual",
     pendingIds: new Set(["m1", "m2"]),
+    showPendingBanner: true,
     continueDisabled: !isHost,
     submissionDisabled: !isHost,
     sendDisabled: true,
+    ...overrides,
   });
 
-  const renderComposer = (isHost: boolean) =>
+  const renderComposer = (isHost: boolean, overrides: Partial<ChatComposerController> = {}) =>
     renderToStaticMarkup(
       <TooltipProvider>
         <ChatComposer
           roomId="room-composer"
-          composer={makeComposer(isHost)}
+          composer={makeComposer(isHost, overrides)}
           error=""
           profile={
             {
@@ -135,7 +140,6 @@ test("聊天输入区按房主与客机权限区分开场继续、手动继续�
           }
           mentions={[]}
           dockRef={() => undefined}
-          showReasoning={false}
         />
       </TooltipProvider>,
     );
@@ -153,4 +157,11 @@ test("聊天输入区按房主与客机权限区分开场继续、手动继续�
   expect(guestHtml).not.toContain(">继续<");
   expect(guestHtml).not.toContain('data-slot="select-trigger"');
   expect(guestHtml).toContain('aria-label="提交方式：手动提交，由房主切换"');
+
+  const autoHandoffHtml = renderComposer(true, {
+    submissionMode: "auto",
+    pendingIds: new Set(["m1"]),
+    showPendingBanner: false,
+  });
+  expect(autoHandoffHtml).not.toContain("已标记 1 条消息");
 });

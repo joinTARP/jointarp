@@ -1,30 +1,25 @@
 import { cn } from "cn";
-import { memo, useEffect, useRef, useState } from "react";
+import { memo, useEffect, useRef } from "react";
 
 /** waiting：待掷浮动，shaking：摇晃，throwing：翻滚弹跳，settled：展示结果。 */
 export type DiceTrayPhase = "waiting" | "shaking" | "throwing" | "settled";
 
-const THROW_MS = 1_180;
+const THROW_MS = 1_020;
 const TAU = Math.PI * 2;
 type Vec3 = [number, number, number];
-type Face = number[];
-interface Mesh {
-  vertices: Vec3[];
-  faces: Face[];
+interface Face {
+  points: Vec3[];
+  center: Vec3;
+  right: Vec3;
+  up: Vec3;
+  normal: Vec3;
+  inset: number;
 }
 interface DieSpec {
   sides: number;
   digit?: "tens" | "units";
   value?: number;
 }
-interface DieState {
-  x: number;
-  y: number;
-  seed: number;
-  rotation: Vec3;
-  finalRotation: Vec3;
-}
-
 export const DiceTray = memo(function DiceTray({
   sides,
   count,
@@ -41,110 +36,98 @@ export const DiceTray = memo(function DiceTray({
   className?: string;
 }) {
   const canvasRef = useRef<HTMLCanvasElement>(null);
+  const held = useRef<HeldDie[]>([]);
   const callbackRef = useRef(onSettled);
   callbackRef.current = onSettled;
   const valueKey = values?.join(",") ?? "";
-  const reduced = useReducedMotionPreference();
 
   useEffect(() => {
     const canvas = canvasRef.current;
-    if (!canvas) return;
-    const context = canvas.getContext("2d");
-    if (!context) return;
+    const context = canvas?.getContext("2d");
+    if (!canvas || !context) return;
     const specs = createSpecs(sides, count, values);
-    const physical = specs.length;
-    const size = dieSize(physical);
-    const meshCache = new Map<number, Mesh>();
-    const states: DieState[] = specs.map((_, index) => ({
-      x: 0,
-      y: 0,
-      seed: index * 17.31 + sides * 3.7,
-      rotation: [0, 0, 0],
-      finalRotation: [noise(index, 7) * TAU, noise(index, 8) * TAU, noise(index, 9) * TAU],
-    }));
+    const dice = specs.map((spec, index) => dieFor(spec, index, phase));
+    const rolls =
+      phase === "throwing"
+        ? dice.map((die, i) => releaseFor(i, sides, die.faces[0]!, held.current[i]))
+        : [];
+    if (phase === "throwing") held.current = [];
+    const preference = window.matchMedia("(prefers-reduced-motion: reduce)");
     const started = performance.now();
     let frame = 0;
     let settledSent = false;
-    let width = 360;
-    let height = Math.max(92, size * 1.95);
-
-    const resize = () => {
-      const nextWidth = Math.max(160, canvas.clientWidth || 360);
-      const nextHeight = Math.max(92, canvas.clientHeight || size * 1.95);
-      const dpr = Math.min(window.devicePixelRatio || 1, 2);
-      if (
-        canvas.width !== Math.round(nextWidth * dpr) ||
-        canvas.height !== Math.round(nextHeight * dpr)
-      ) {
-        canvas.width = Math.round(nextWidth * dpr);
-        canvas.height = Math.round(nextHeight * dpr);
-        context.setTransform(dpr, 0, 0, dpr, 0, 0);
-      }
-      width = nextWidth;
-      height = nextHeight;
-    };
-    resize();
-    const observer = new ResizeObserver(resize);
-    observer.observe(canvas);
+    let dark = false;
+    let width = 0;
+    let height = 0;
+    let layout: ReturnType<typeof layoutDice> = [];
 
     const render = (now: number) => {
-      const elapsed = now - started;
-      const layout = layoutDice(width, height, physical, size);
+      const elapsed = Math.max(0, now - started);
+      const reduced = preference.matches;
       context.clearRect(0, 0, width, height);
-      context.fillStyle = "rgba(15, 23, 42, 0.045)";
-      context.fillRect(0, 0, width, height);
-      let allThrown = true;
-      specs.forEach((spec, index) => {
-        const state = states[index];
-        const place = layout[index];
-        if (!state || !place) return;
-        const delay = Math.min(index * 54, 360);
-        const local = reduced ? 1 : clamp((elapsed - delay) / THROW_MS, 0, 1);
-        if (phase === "throwing" && local < 1) allThrown = false;
-        const motion = motionState(phase, local, elapsed, state, place, reduced);
-        state.rotation = motion.rotation;
-        state.x = motion.x;
-        state.y = motion.y;
-        drawShadow(context, motion.x, place.ground, size, motion.height);
-        const mesh = meshCache.get(spec.sides) ?? meshFor(spec.sides);
-        meshCache.set(spec.sides, mesh);
-        drawDie(context, mesh, spec, state, motion.height, size, place.ground, phase, local);
+      let moving = false;
+      layout.forEach(({ x, y, radius, travel }, index) => {
+        const roll = !reduced && rolls[index];
+        const local = roll ? Math.min(elapsed / roll.duration, 1) : 1;
+        moving ||= local < 1;
+        const pose =
+          roll && local < 1
+            ? throwPose(roll, local, travel)
+            : idlePose(reduced ? "settled" : phase, elapsed, index, sides);
+        const die = dice[index]!;
+        if (phase === "waiting" || phase === "shaking")
+          held.current[index] = { pose, face: die.faces[0]! };
+        context.save();
+        context.translate(x + pose.dx * radius, y);
+        context.scale(radius, radius);
+        drawDie(context, die.faces, die.labels, specs[index]!, pose, dark);
+        context.restore();
       });
-      if (phase === "throwing" && allThrown && !settledSent) {
+      if (phase === "throwing" && !moving && !settledSent) {
         settledSent = true;
         callbackRef.current?.();
       }
-      frame = requestAnimationFrame(render);
+      if (
+        !reduced &&
+        (phase === "waiting" || phase === "shaking" || (phase === "throwing" && moving))
+      )
+        frame = requestAnimationFrame(render);
     };
-    frame = requestAnimationFrame(render);
+
+    const refresh = () => {
+      cancelAnimationFrame(frame);
+      width = canvas.clientWidth;
+      height = canvas.clientHeight;
+      dark = document.documentElement.classList.contains("dark");
+      const dpr = Math.min(window.devicePixelRatio || 1, 3);
+      canvas.width = Math.round(width * dpr);
+      canvas.height = Math.round(height * dpr);
+      context.setTransform(dpr, 0, 0, dpr, 0, 0);
+      layout = layoutDice(width, height, specs.length, sides === 100);
+      render(performance.now());
+    };
+    const resize = new ResizeObserver(refresh);
+    resize.observe(canvas);
+    const theme = new MutationObserver(refresh);
+    theme.observe(document.documentElement, { attributes: true, attributeFilter: ["class"] });
+    preference.addEventListener("change", refresh);
+    refresh();
     return () => {
       cancelAnimationFrame(frame);
-      observer.disconnect();
+      resize.disconnect();
+      theme.disconnect();
+      preference.removeEventListener("change", refresh);
     };
-  }, [count, phase, reduced, sides, valueKey]);
+  }, [count, phase, sides, valueKey]);
 
   return (
     <canvas
       ref={canvasRef}
-      className={cn("h-[7.25rem] min-w-0 flex-1 rounded-lg", className)}
+      className={cn("h-[7.25rem] min-w-0 flex-1", className)}
       aria-hidden="true"
     />
   );
 });
-
-function useReducedMotionPreference() {
-  const [reduced, setReduced] = useState(false);
-  useEffect(() => {
-    const query = window.matchMedia("(prefers-reduced-motion: reduce)");
-    const update = () => {
-      setReduced(query.matches);
-    };
-    update();
-    query.addEventListener("change", update);
-    return () => query.removeEventListener("change", update);
-  }, []);
-  return reduced;
-}
 
 function createSpecs(sides: number, count: number, values?: readonly number[]): DieSpec[] {
   if (sides !== 100)
@@ -154,362 +137,393 @@ function createSpecs(sides: number, count: number, values?: readonly number[]): 
     { sides: 10, digit: "units" as const, value: values?.[index] },
   ]).flat();
 }
-function dieSize(count: number) {
-  if (count === 1) return 64;
-  if (count <= 3) return 56;
-  if (count <= 6) return 46;
-  if (count <= 12) return 38;
-  return 32;
+
+export function dieFor({ sides, digit, value }: DieSpec, index: number, phase: DiceTrayPhase) {
+  const faces = meshFor(sides);
+  const preview = digit ? 42 : sides - ((index + (sides === 6 ? 1 : 0)) % sides);
+  const labels = faceLabelsFor(sides, preview, digit, phase, 0, 0, faces.length);
+  const result = faceLabelsFor(sides, value ?? preview, digit, phase, 0, 0, faces.length);
+  // 整颗骰子转向结果面，保留相邻面的数字和朝向。非标准面数沿用数字方块。
+  if (sides !== faces.length) return { faces, labels: result };
+  const target = faces[labels.indexOf(result[0]!)];
+  if (!target) return { faces, labels: result };
+  if (target === faces[0]) return { faces, labels };
+  const front = faces[0]!;
+  const align = (p: Vec3) =>
+    add(
+      add(scale(front.right, dot(p, target.right)), scale(front.up, dot(p, target.up))),
+      scale(front.normal, dot(p, target.normal)),
+    );
+  return { faces: alignFaces(faces, align), labels };
 }
-function layoutDice(width: number, height: number, count: number, size: number) {
-  const gap = Math.max(5, size * 0.2);
-  const columns = Math.max(1, Math.floor((width + gap) / (size + gap)));
+
+function layoutDice(width: number, height: number, count: number, paired: boolean) {
+  // 每格预留外接球、横向晃动、抛物线顶点和接触阴影的空间。
+  let columns = count;
+  let radius = 0;
+  for (let n = count; n > 0; n -= paired ? 2 : 1) {
+    const fit = Math.min(width / (2.4 * n), height / (2.9 * Math.ceil(count / n)));
+    if (fit > radius) {
+      columns = n;
+      radius = fit;
+    }
+  }
   const rows = Math.ceil(count / columns);
-  const rowHeight = Math.min(size * 1.45, (height - 8) / rows);
   return Array.from({ length: count }, (_, index) => {
-    const column = index % columns;
     const row = Math.floor(index / columns);
     const rowCount = Math.min(columns, count - row * columns);
-    const rowWidth = rowCount * size + (rowCount - 1) * gap;
     return {
-      x: (width - rowWidth) / 2 + column * (size + gap) + size / 2,
-      ground: 8 + row * rowHeight + rowHeight * 0.74,
+      x: width / 2 + ((index % columns) - (rowCount - 1) / 2) * radius * 2.4,
+      y: height / 2 + (row - (rows - 1) / 2) * radius * 2.9,
+      radius,
+      travel: radius ? Math.min(0.55, (width / radius - rowCount * 2.4) / 2 + 0.12) : 0,
     };
   });
 }
 
-function motionState(
-  phase: DiceTrayPhase,
-  local: number,
-  elapsed: number,
-  state: DieState,
-  place: { x: number; ground: number },
-  reduced: boolean,
-) {
-  if (phase === "settled" || reduced)
-    return { x: place.x, y: place.ground, height: 0, rotation: state.finalRotation };
-  if (phase === "waiting") {
-    const float = Math.sin(elapsed / 850 + state.seed) * 2;
-    return {
-      x: place.x + Math.sin(elapsed / 1100 + state.seed) * 1.5,
-      y: place.ground + float,
-      height: -float,
-      rotation: [
-        state.finalRotation[0] + float * 0.01,
-        state.finalRotation[1] + float * 0.02,
-        state.finalRotation[2],
-      ] as Vec3,
-    };
-  }
-  if (phase === "shaking") {
-    const wobble = elapsed / 1000 + state.seed;
-    const hop = Math.abs(Math.sin(wobble * 6)) * 5;
-    return {
-      x: place.x + Math.sin(wobble * 8) * 3,
-      y: place.ground - hop,
-      height: -hop,
-      rotation: [wobble * 1.7, wobble * 1.3, Math.sin(wobble * 2) * 0.18] as Vec3,
-    };
-  }
-  const eased = 1 - Math.pow(1 - local, 3);
-  const bounce =
-    local < 0.78 ? 0 : Math.sin(((local - 0.78) / 0.22) * Math.PI * 2) * (1 - local) * 9;
-  const lift = Math.sin(Math.min(local, 1) * Math.PI) * 42 + Math.max(0, bounce);
-  return {
-    x: place.x + (1 - eased) * (noise(state.seed, 4) - 0.5) * 42,
-    y: place.ground - lift,
-    height: -lift,
-    rotation: [
-      state.finalRotation[0] + (1 - eased) * TAU * 2.2,
-      state.finalRotation[1] + (1 - eased) * TAU * 2.8,
-      state.finalRotation[2] + (1 - eased) * TAU * 1.7,
-    ] as Vec3,
-  };
+function arc(t: number) {
+  return 4 * t * (1 - t);
 }
 
-function drawShadow(
-  context: CanvasRenderingContext2D,
-  x: number,
-  ground: number,
-  size: number,
-  height: number,
-) {
-  const spread = size * (0.52 + Math.min(0.35, Math.abs(height) / 90));
-  context.save();
-  context.globalAlpha = Math.max(0.12, 0.34 - Math.abs(height) / 180);
-  context.filter = "blur(3px)";
-  context.fillStyle = "#020617";
-  context.beginPath();
-  context.ellipse(x, ground + 3, spread, size * 0.13, 0, 0, TAU);
-  context.fill();
-  context.restore();
+interface Pose {
+  turn: (point: Vec3) => Vec3;
+  lift: number;
+  dx: number;
 }
-function drawDie(
-  context: CanvasRenderingContext2D,
-  mesh: Mesh,
-  spec: DieSpec,
-  state: DieState,
-  height: number,
-  size: number,
-  ground: number,
-  phase: DiceTrayPhase,
-  local: number,
-) {
-  const projected = mesh.vertices.map((vertex) =>
-    project(vertex, state.rotation, state.x, ground + height, size),
-  );
-  const visibleFaces = mesh.faces
-    .map((face, index) => ({
-      face,
-      index,
-      depth: average(face.map((point) => projected[point]!.z)),
-    }))
-    .sort((a, b) => a.depth - b.depth);
-  const front = visibleFaces.at(-1)?.index ?? 0;
-  const labels = faceLabelsFor(
-    spec.sides,
-    spec.value,
-    spec.digit,
-    phase,
-    local,
-    front,
-    mesh.faces.length,
-  );
-  for (const { face, index } of visibleFaces) {
-    const points = face
-      .map((vertex) => projected[vertex])
-      .filter((point): point is NonNullable<typeof point> => Boolean(point));
-    if (points.length < 3) continue;
-    const normal = faceNormal(face, mesh.vertices, state.rotation);
-    const light = clamp(0.46 + normal[1] * 0.18 + normal[2] * 0.56, 0.24, 1);
-    context.save();
-    context.beginPath();
-    context.moveTo(points[0]!.x, points[0]!.y);
-    for (const point of points.slice(1)) context.lineTo(point.x, point.y);
-    context.closePath();
-    context.fillStyle = `hsl(215 64% ${Math.round(29 + light * 29)}%)`;
-    context.strokeStyle = `rgba(226,232,240,${0.18 + light * 0.28})`;
-    context.lineWidth = Math.max(1, size * 0.035);
-    context.shadowColor = "rgba(2, 6, 23, 0.28)";
-    context.shadowBlur = size * 0.08;
-    context.fill();
-    context.stroke();
-    context.restore();
-    if (normal[2] < -0.05 && index !== front) continue;
-    const center = averagePoint(points);
-    const label = labels[index] ?? "?";
-    drawFaceLabel(
-      context,
-      label,
-      center.x,
-      center.y,
-      size,
-      spec.sides === 6 && index === front ? faceBounds(points) : undefined,
-    );
+
+function idlePose(phase: DiceTrayPhase, elapsed: number, index: number, sides: number): Pose {
+  const direction = index % 2 ? -1 : 1;
+  const time = elapsed / 1000 + index * 1.73;
+  let lift = 0,
+    dx = 0;
+  const rotation: Vec3 = [0, 0, 0];
+  if (phase === "waiting") {
+    const wave = Math.sin(time * 2);
+    lift = 0.14 + wave * 0.05;
+    const tilted = sides === 6 || sides === 10 || sides === 100;
+    rotation[0] = (tilted ? 0.01 : 0.13) + wave * 0.06;
+    rotation[1] = direction * ((tilted ? 0.08 : 0.18) + Math.cos(time * 2) * 0.07);
+    rotation[2] = direction * (tilted ? 0.045 : 0.08);
+  } else if (phase === "shaking") {
+    const wave = Math.sin(time * 19);
+    dx = wave * 0.115;
+    lift = 0.15 + wave * wave * 0.05;
+    rotation[0] = 0.32 * Math.cos(time * 19);
+    rotation[1] = direction * 0.5 * wave;
+    rotation[2] = wave * 0.18;
   }
+  if (sides === 100) {
+    rotation[1] += direction * 0.075;
+    rotation[2] += direction * 0.045;
+  }
+  return { turn: (p) => rotate(p, rotation), lift, dx };
 }
-function drawFaceLabel(
-  context: CanvasRenderingContext2D,
-  label: string,
-  x: number,
-  y: number,
-  size: number,
-  bounds?: { width: number; height: number },
-) {
-  context.save();
-  context.fillStyle = "rgba(241,245,249,0.96)";
-  context.shadowColor = "rgba(2,6,23,0.55)";
-  context.shadowBlur = 2;
-  if (bounds && /^[1-6]$/.test(label)) {
-    const pipSize = Math.max(1.5, Math.min(bounds.width, bounds.height) * 0.075);
-    for (const [dx, dy] of pips(Number(label))) {
-      context.beginPath();
-      context.arc(x + dx * bounds.width, y + dy * bounds.height, pipSize, 0, TAU);
-      context.fill();
+
+interface HeldDie {
+  pose: Pose;
+  face: Face;
+}
+
+function releaseFor(index: number, sides: number, preview: Face, held?: HeldDie) {
+  const previous = held?.pose;
+  const rest = idlePose("settled", 0, index, sides);
+  const seed = Math.random();
+  const direction = index % 2 ? -1 : 1;
+  let axis = normalize([0.58 + seed, direction * (1.2 - 0.72 * seed), 0.38 + 0.25 * seed]);
+  let angle = 1.2 + seed;
+  if (held && previous) {
+    const front = held.face;
+    // 用预览数字所在面的基向量还原出手姿态，避免切换阶段时骰子瞬间翻面。
+    const a = rest.turn(preview.right),
+      b = rest.turn(preview.up),
+      c = rest.turn(preview.normal);
+    const x = previous.turn(front.right),
+      y = previous.turn(front.up),
+      z = previous.turn(front.normal);
+    const skew = add(add(cross(a, x), cross(b, y)), cross(c, z));
+    angle = Math.acos(clamp((dot(a, x) + dot(b, y) + dot(c, z) - 1) / 2, -1, 1));
+    if (length(skew) > 0.00001) axis = normalize(skew);
+    else if (angle > Math.PI / 2) {
+      // 旋转半周时叉积抵消，取沿转轴投影最长的一对基向量。
+      axis = normalize([add(a, x), add(b, y), add(c, z)].sort((l, r) => length(r) - length(l))[0]!);
     }
-  } else {
-    context.font = `700 ${Math.max(10, size * 0.28)}px ui-sans-serif, system-ui, sans-serif`;
-    context.textAlign = "center";
-    context.textBaseline = "middle";
-    context.fillText(label, x, y);
   }
-  context.restore();
+  return { rest, previous, axis, angle, direction, duration: THROW_MS * (0.91 + 0.18 * seed) };
 }
+
+function throwPose(roll: ReturnType<typeof releaseFor>, t: number, travel: number): Pose {
+  const { previous, axis, direction, angle, rest } = roll;
+  // 回带、出手、三次触桌。反弹高度随腾空时间的平方衰减。
+  const pull = Math.min(t / 0.13, 1);
+  const flight = clamp((t - 0.13) / 0.38, 0, 1);
+  const bounce = clamp((t - 0.51) / 0.2, 0, 1);
+  const hop = clamp((t - 0.71) / 0.105, 0, 1);
+  const settle = clamp((t - 0.815) / 0.185, 0, 1);
+  const rock = hop * Math.cos(settle * TAU * 1.25) * (1 - settle) ** 2;
+  const lift =
+    (previous?.lift ?? 0.14) * (1 - pull) +
+    0.22 * (pull - flight) +
+    0.36 * arc(flight) +
+    0.1 * arc(bounce) +
+    0.028 * arc(hop);
+  const draw = pull * pull * (3 - 2 * pull);
+  const dx =
+    (previous?.dx ?? 0) * (1 - draw) +
+    travel * (-draw + 0.72 * flight + 0.24 * bounce + 0.04 * hop);
+  // 出手前匀加速，空中保持角速度，触桌时损失角动量并改变滚动方向。
+  const remaining = 1 - (0.065 * pull ** 2 + 0.38 * flight) / 0.445;
+  const spin =
+    (TAU + angle - 2.16) * remaining + 2.16 * (1 - bounce) + 0.62 * (bounce - hop) - 0.12 * rock;
+  const deflection: Vec3 = [0, 0, direction * 0.14 * (hop - bounce)];
+  const cos = Math.cos(spin),
+    sin = Math.sin(spin);
+  const turn = (point: Vec3) => {
+    const p = rest.turn(point);
+    const rotated = add(
+      add(scale(p, cos), scale(cross(axis, p), sin)),
+      scale(axis, dot(axis, p) * (1 - cos)),
+    );
+    return rotate(rotated, deflection);
+  };
+  return { turn, lift, dx };
+}
+
+function drawDie(
+  ctx: CanvasRenderingContext2D,
+  faces: Face[],
+  labels: string[],
+  { sides, digit }: DieSpec,
+  { turn, lift }: Pose,
+  dark: boolean,
+) {
+  const cube = sides === 6;
+  const kite = sides === 10;
+  const perspective = cube || kite ? 1 / 5.4 : 0;
+  const project = (p: Vec3) => scale(p, 1 / (1 - p[2] * perspective));
+  const visible = faces
+    .map((face, index) => {
+      const normal = turn(face.normal);
+      const center = turn(face.center);
+      const view = sub([0, 0, 1], scale(center, perspective));
+      return { face, index, normal, center, facing: dot(normal, normalize(view)) };
+    })
+    .filter(({ facing }) => facing > 0.0001)
+    .sort((a, b) => a.facing - b.facing);
+  const polygons = visible.map(({ face }) => face.points.map((point) => project(turn(point))));
+  const hull = silhouette(polygons.flat());
+  // 质心只沿投掷轨迹平移，旋转时变化的最低点只影响接触阴影。
+  ctx.translate(0, 0.08 - lift);
+  const bottom = Math.min(...hull.map((point) => point[1]));
+  const contact = clamp(1 - lift / 0.18, 0, 1);
+  ctx.save();
+  ctx.translate(0, lift + 0.92 * (1 - contact) - bottom * contact);
+  ctx.scale(0.86 + lift * 0.32, 0.145 + lift * 0.21);
+  const shadow = ctx.createRadialGradient(0, 0, 0, 0, 0, 1);
+  shadow.addColorStop(0, dark ? "rgba(0,0,0,.75)" : "rgba(0,0,0,.3)");
+  shadow.addColorStop(1, "rgba(0,0,0,0)");
+  ctx.globalAlpha = 1 / (1 + 5 * lift);
+  ctx.fillStyle = shadow;
+  ctx.fillRect(-1, -1, 2, 2);
+  ctx.restore();
+  // 只给投影的外轮廓倒圆角。共用棱和三面交点保留同一组坐标。
+  ctx.beginPath();
+  const last = hull.at(-1)!;
+  ctx.moveTo((last[0] + hull[0]![0]) / 2, -(last[1] + hull[0]![1]) / 2);
+  for (const [i, [x, y]] of hull.entries()) {
+    const prev = hull[(i + hull.length - 1) % hull.length]!;
+    const next = hull[(i + 1) % hull.length]!;
+    const round = cube ? 0.16 : 0.055;
+    ctx.lineTo(x + (prev[0] - x) * round, -y - (prev[1] - y) * round);
+    ctx.quadraticCurveTo(x, -y, x + (next[0] - x) * round, -y - (next[1] - y) * round);
+  }
+  ctx.closePath();
+  ctx.clip();
+  ctx.fillStyle = dark ? "#51555e" : "#373b42";
+  ctx.fill();
+  for (const [i, { face, index, normal, center, facing }] of visible.entries()) {
+    const points = polygons[i]!;
+    const [nx, ny, nz] = normal;
+    const light = -nx * 0.45 + ny * 0.7 + nz * 0.52;
+    const tone = (dark ? 29 : 20) + light * 16 + (digit === "tens" ? 3 : 0);
+    const material = ctx.createLinearGradient(-0.4, -0.9, 0.4, 0.9);
+    material.addColorStop(0, `hsl(220 7% ${tone + 13}%)`);
+    material.addColorStop(0.55, `hsl(220 6% ${tone}%)`);
+    material.addColorStop(1, `hsl(220 7% ${tone - 7}%)`);
+    ctx.beginPath();
+    for (const [x, y] of points) ctx.lineTo(x, -y);
+    ctx.closePath();
+    ctx.fillStyle = material;
+    ctx.fill();
+    ctx.save();
+    ctx.clip();
+    if (cube) {
+      for (const [j, [x, y]] of points.entries()) {
+        const [x2, y2] = points[(j + 1) % points.length]!;
+        const size = Math.hypot(x2 - x, y2 - y);
+        if (size < 0.0001) continue;
+        const dx = (y2 - y) / size,
+          dy = (x2 - x) / size;
+        const width = 0.025 + 0.055 * facing;
+        const bevel = ctx.createLinearGradient(x, -y, x + dx * width, -y + dy * width);
+        const strength = 0.17 + 0.075 * (dx + dy);
+        bevel.addColorStop(0, `rgba(255,255,255,${strength})`);
+        bevel.addColorStop(0.35, `rgba(255,255,255,${strength * 0.32})`);
+        bevel.addColorStop(1, "rgba(255,255,255,0)");
+        ctx.fillStyle = bevel;
+        ctx.fill();
+      }
+    } else {
+      const edge = ctx.createLinearGradient(-0.35, -0.8, 0.35, 0.8);
+      edge.addColorStop(0, "rgba(255,255,255,.4)");
+      edge.addColorStop(1, "rgba(255,255,255,.1)");
+      ctx.strokeStyle = edge;
+      ctx.lineWidth = 0.018;
+      ctx.stroke();
+    }
+    const threshold = cube ? 0.19 : kite ? 0.3 : 0.18;
+    const opaque = cube || faces.length === 4 ? 0.79 : 0.95;
+    const alpha = clamp((facing - threshold) / (opaque - threshold), 0, 1);
+    if (alpha > 0) {
+      const right = turn(face.right);
+      const up = turn(face.up);
+      // 在刻字或每个点的实际位置求透视投影的切线，远侧的点也随面收缩。
+      const place = (p: Vec3) => {
+        const [x, y] = project(p);
+        const tangent = (axis: Vec3) =>
+          scale(add(axis, scale([x, y, 0], axis[2] * perspective)), 1 / (1 - p[2] * perspective));
+        const r = tangent(right);
+        const u = tangent(up);
+        ctx.transform(r[0], -r[1], -u[0], u[1], x, -y);
+      };
+      ctx.globalAlpha = cube ? alpha ** 1.22 : kite ? alpha ** 2.3 : alpha ** 2;
+      const label = labels[index]!;
+      const dots = cube && pips[Number(label)];
+      if (dots) {
+        const radius = dots.length === 1 ? 0.14 : 0.106;
+        for (const [dx, dy] of dots) {
+          ctx.save();
+          place(add(center, add(scale(right, dx * 0.305), scale(up, -dy * 0.305))));
+          const enamel = ctx.createLinearGradient(0, -radius, 0, radius);
+          enamel.addColorStop(0, "#a1a5ad");
+          enamel.addColorStop(0.32, "#ebedf1");
+          enamel.addColorStop(1, "#ffffff");
+          ctx.fillStyle = enamel;
+          ctx.beginPath();
+          ctx.arc(0, 0, radius, 0, TAU);
+          ctx.fill();
+          ctx.restore();
+        }
+      } else {
+        place(center);
+        const size =
+          face.inset *
+          (label.length > 1 ? (kite ? 1.21 : 1.33) : kite ? 1.52 : 1.68) *
+          (0.75 + 0.25 * alpha);
+        if (points.length === 3) ctx.translate(0, face.inset * 0.07);
+        ctx.scale(size / 100, size / 100);
+        ctx.font = "700 100px system-ui, sans-serif";
+        ctx.textAlign = "center";
+        ctx.fillStyle = "#fafafa";
+        const metrics = ctx.measureText(label);
+        ctx.fillText(
+          label,
+          (metrics.actualBoundingBoxLeft - metrics.actualBoundingBoxRight) / 2,
+          (metrics.actualBoundingBoxAscent - metrics.actualBoundingBoxDescent) / 2,
+          132,
+        );
+      }
+    }
+    ctx.restore();
+  }
+}
+
+function silhouette(points: Vec3[]) {
+  points.sort((a, b) => a[0] - b[0] || a[1] - b[1]);
+  const chain = () => {
+    const result: Vec3[] = [];
+    for (const p of points) {
+      while (result.length >= 2) {
+        const a = result.at(-2)!;
+        const b = result.at(-1)!;
+        if ((b[0] - a[0]) * (p[1] - a[1]) > (b[1] - a[1]) * (p[0] - a[0])) break;
+        result.pop();
+      }
+      result.push(p);
+    }
+    result.pop();
+    return result;
+  };
+  const lower = chain();
+  points.reverse();
+  return lower.concat(chain());
+}
+
 export function faceLabelsFor(
   sides: number,
   value: number | undefined,
   digit: "tens" | "units" | undefined,
-  phase: DiceTrayPhase,
-  local: number,
+  _phase: DiceTrayPhase,
+  _local: number,
   frontIndex: number,
   faceCount: number,
 ) {
-  return Array.from({ length: faceCount }, (_, faceIndex) => {
-    const front = faceIndex === frontIndex;
-    const showResult = front && (phase === "settled" || (phase === "throwing" && local > 0.86));
-    const random = 1 + Math.floor(noise(faceIndex + local * 100, sides) * sides);
-    const fallback = value !== undefined && random === value ? (random % sides) + 1 : random;
-    return faceLabel(showResult && value !== undefined ? value : fallback, digit);
-  });
+  const result =
+    digit === "tens"
+      ? Math.floor(((value ?? 0) % 100) / 10)
+      : digit === "units"
+        ? (value ?? 0) % 10
+        : (value ?? sides) - 1;
+  // 对面按逆序存放，交换结果面时也交换对应的背面，保持对面点数之和不变。
+  const numbers = Array.from({ length: faceCount }, (_, i) => i % sides);
+  if (sides === faceCount && result >= 0 && result < sides) {
+    const opposite = (index: number) => sides - 1 - index;
+    [numbers[frontIndex], numbers[result]] = [result, frontIndex];
+    if (opposite(frontIndex) !== result) {
+      numbers[opposite(frontIndex)] = opposite(result);
+      numbers[opposite(result)] = opposite(frontIndex);
+    }
+  } else {
+    numbers[frontIndex] = result;
+  }
+  return numbers.map((number) =>
+    digit === "tens" ? `${number}0` : String(digit ? number : number + 1),
+  );
 }
 
-function faceLabel(value: number, digit?: "tens" | "units") {
-  if (digit === "tens") return `${Math.floor((value % 100) / 10)}0`;
-  if (digit === "units") return String(value % 10);
-  return String(value);
-}
-function faceBounds(points: { x: number; y: number }[]) {
-  const xs = points.map((point) => point.x);
-  const ys = points.map((point) => point.y);
-  return { width: Math.max(...xs) - Math.min(...xs), height: Math.max(...ys) - Math.min(...ys) };
-}
-function pips(value: number): [number, number][] {
-  const rows: Record<number, [number, number][]> = {
-    1: [[0, 0]],
-    2: [
-      [-0.22, -0.22],
-      [0.22, 0.22],
-    ],
-    3: [
-      [-0.22, -0.22],
-      [0, 0],
-      [0.22, 0.22],
-    ],
-    4: [
-      [-0.22, -0.22],
-      [0.22, -0.22],
-      [-0.22, 0.22],
-      [0.22, 0.22],
-    ],
-    5: [
-      [-0.22, -0.22],
-      [0.22, -0.22],
-      [0, 0],
-      [-0.22, 0.22],
-      [0.22, 0.22],
-    ],
-    6: [
-      [-0.22, -0.25],
-      [0.22, -0.25],
-      [-0.22, 0],
-      [0.22, 0],
-      [-0.22, 0.25],
-      [0.22, 0.25],
-    ],
-  };
-  return rows[value] ?? rows[1]!;
-}
+const pips: Record<number, [number, number][]> = {
+  1: [[0, 0]],
+  2: [
+    [-1, -1],
+    [1, 1],
+  ],
+  3: [
+    [-1, -1],
+    [0, 0],
+    [1, 1],
+  ],
+  4: [
+    [-1, -1],
+    [1, -1],
+    [-1, 1],
+    [1, 1],
+  ],
+  5: [
+    [-1, -1],
+    [1, -1],
+    [0, 0],
+    [-1, 1],
+    [1, 1],
+  ],
+  6: [
+    [-1, -1],
+    [1, -1],
+    [-1, 0],
+    [1, 0],
+    [-1, 1],
+    [1, 1],
+  ],
+};
 
-function meshFor(sides: number): Mesh {
-  if (sides === 6) return cubeMesh();
-  if (sides === 4)
-    return convexMesh([
-      [1, 1, 1],
-      [1, -1, -1],
-      [-1, 1, -1],
-      [-1, -1, 1],
-    ]);
-  if (sides === 8)
-    return convexMesh([
-      [1, 0, 0],
-      [-1, 0, 0],
-      [0, 1, 0],
-      [0, -1, 0],
-      [0, 0, 1],
-      [0, 0, -1],
-    ]);
-  if (sides === 10) return bipyramidMesh(5);
-  if (sides === 12) return bipyramidMesh(6);
-  if (sides === 20) {
-    const phi = (1 + Math.sqrt(5)) / 2;
-    return convexMesh([
-      [0, 1, phi],
-      [0, -1, phi],
-      [0, 1, -phi],
-      [0, -1, -phi],
-      [1, phi, 0],
-      [-1, phi, 0],
-      [1, -phi, 0],
-      [-1, -phi, 0],
-      [phi, 0, 1],
-      [phi, 0, -1],
-      [-phi, 0, 1],
-      [-phi, 0, -1],
-    ]);
-  }
-  return bipyramidMesh(6);
-}
-function cubeMesh(): Mesh {
-  return {
-    vertices: [
-      [-1, -1, -1],
-      [1, -1, -1],
-      [1, 1, -1],
-      [-1, 1, -1],
-      [-1, -1, 1],
-      [1, -1, 1],
-      [1, 1, 1],
-      [-1, 1, 1],
-    ],
-    faces: [
-      [0, 1, 2, 3],
-      [4, 7, 6, 5],
-      [0, 4, 5, 1],
-      [3, 2, 6, 7],
-      [1, 5, 6, 2],
-      [0, 3, 7, 4],
-    ],
-  };
-}
-function bipyramidMesh(ringCount: number): Mesh {
-  const vertices: Vec3[] = [
-    [0, 1.25, 0],
-    [0, -1.25, 0],
-  ];
-  for (let index = 0; index < ringCount; index += 1) {
-    const angle = (index / ringCount) * TAU;
-    vertices.push([Math.cos(angle), 0, Math.sin(angle)]);
-  }
-  const faces: Face[] = [];
-  for (let index = 0; index < ringCount; index += 1) {
-    const next = 2 + ((index + 1) % ringCount);
-    faces.push([0, 2 + index, next], [1, next, 2 + index]);
-  }
-  return { vertices, faces };
-}
-function convexMesh(vertices: Vec3[]): Mesh {
-  const faces: Face[] = [];
-  for (let a = 0; a < vertices.length - 2; a += 1)
-    for (let b = a + 1; b < vertices.length - 1; b += 1)
-      for (let c = b + 1; c < vertices.length; c += 1) {
-        const normal = cross(sub(vertices[b]!, vertices[a]!), sub(vertices[c]!, vertices[a]!));
-        if (length(normal) < 0.001) continue;
-        let positive = false;
-        let negative = false;
-        for (let index = 0; index < vertices.length; index += 1) {
-          if (index === a || index === b || index === c) continue;
-          const side = dot(normal, sub(vertices[index]!, vertices[a]!));
-          positive ||= side > 0.001;
-          negative ||= side < -0.001;
-        }
-        if (positive && negative) continue;
-        const center = scale(add(add(vertices[a]!, vertices[b]!), vertices[c]!), 1 / 3);
-        faces.push(dot(normal, center) < 0 ? [a, c, b] : [a, b, c]);
-      }
-  return { vertices, faces };
-}
-function project(vertex: Vec3, rotation: Vec3, x: number, y: number, size: number) {
-  const rotated = rotate(vertex, rotation);
-  const perspective = 5 / (5 - rotated[2] * 0.72);
-  const scale = size * 0.47 * perspective;
-  return { x: x + rotated[0] * scale, y: y - rotated[1] * scale, z: rotated[2] * perspective };
-}
-function faceNormal(face: Face, vertices: Vec3[], rotation: Vec3): Vec3 {
-  const a = rotate(vertices[face[0]!]!, rotation);
-  const b = rotate(vertices[face[1]!]!, rotation);
-  const c = rotate(vertices[face[2]!]!, rotation);
-  return normalize(cross(sub(b, a), sub(c, a)));
-}
 function rotate(vertex: Vec3, rotation: Vec3): Vec3 {
   let [x, y, z] = vertex;
   const [rx, ry, rz] = rotation;
@@ -523,18 +537,8 @@ function rotate(vertex: Vec3, rotation: Vec3): Vec3 {
     sinz = Math.sin(rz);
   return [x * cosz - y * sinz, x * sinz + y * cosz, z];
 }
-function noise(index: number, salt: number) {
-  const x = Math.sin(index * 12.9898 + salt * 78.233) * 43758.5453;
-  return x - Math.floor(x);
-}
 function clamp(value: number, min: number, max: number) {
   return Math.min(max, Math.max(min, value));
-}
-function average(values: number[]) {
-  return values.reduce((sum, value) => sum + value, 0) / values.length;
-}
-function averagePoint(points: { x: number; y: number }[]) {
-  return { x: average(points.map((point) => point.x)), y: average(points.map((point) => point.y)) };
 }
 function add(a: Vec3, b: Vec3): Vec3 {
   return [a[0] + b[0], a[1] + b[1], a[2] + b[2]];
@@ -557,4 +561,131 @@ function length(a: Vec3) {
 function normalize(a: Vec3): Vec3 {
   const value = length(a) || 1;
   return scale(a, 1 / value);
+}
+
+const meshes = new Map<number, Face[]>();
+
+function meshFor(sides: number): Face[] {
+  const shape = [4, 6, 8, 10, 12, 20].includes(sides) ? sides : 6;
+  const cached = meshes.get(shape);
+  if (cached) return cached;
+  const vertices = verticesFor(shape);
+  const radius = Math.max(...vertices.map(length));
+  const points = vertices.map((v) => scale(v, 1 / radius));
+  const faces: Face[] = [];
+  // 支撑平面上的所有共面顶点构成一个面，按法线去重后沿周向排列。
+  for (let a = 0; a < points.length - 2; a++)
+    for (let b = a + 1; b < points.length - 1; b++)
+      for (let c = b + 1; c < points.length; c++) {
+        const origin = points[a]!;
+        let normal = normalize(cross(sub(points[b]!, origin), sub(points[c]!, origin)));
+        if (dot(normal, origin) < 0) normal = scale(normal, -1);
+        const distance = dot(normal, origin);
+        if (
+          distance < 0.001 ||
+          points.some((p) => dot(normal, p) > distance + 0.001) ||
+          faces.some((f) => dot(normal, f.normal) > 0.9999)
+        )
+          continue;
+        const ring = points.filter((p) => Math.abs(dot(normal, p) - distance) < 0.001);
+        let center = scale(ring.reduce(add), 1 / ring.length);
+        let up = normalize(sub(origin, center));
+        let right = cross(up, normal);
+        const angle = (p: Vec3) => Math.atan2(dot(sub(p, center), right), dot(sub(p, center), up));
+        ring.sort((a, b) => angle(a) - angle(b));
+        if (shape === 10) {
+          // 沿长对角线平分风筝面，两个等面积三角形的重心取平均。
+          const waist = ring[(ring.indexOf(origin) + 2) % 4]!;
+          center = scale(add(ring.reduce(add), add(origin, waist)), 1 / 6);
+        }
+        if (shape === 6) {
+          right = normalize(sub(ring[1]!, ring[0]!));
+          up = cross(normal, right);
+        }
+        const inset = Math.min(
+          ...ring.map((p, i) => {
+            const edge = normalize(sub(ring[(i + 1) % ring.length]!, p));
+            return length(cross(edge, sub(center, p)));
+          }),
+        );
+        faces.push({ points: ring, normal, center, up, right, inset });
+      }
+  if (shape !== 4) {
+    for (let i = 0; i < faces.length / 2; i++) {
+      const opposite = faces.findIndex((face) => dot(face.normal, faces[i]!.normal) < -0.9999);
+      const end = faces.length - i - 1;
+      [faces[opposite], faces[end]] = [faces[end]!, faces[opposite]!];
+    }
+  }
+  // 把第一个面的局部坐标系作为落定姿态，所有刚体旋转都相对于它。
+  const front = faces[0]!;
+  // 落定时保留立方体的顶面、风筝面下方的两条斜棱和四面体的侧面。
+  const tilt: Vec3 =
+    shape === 6
+      ? [0.37, 0.42, 0.055]
+      : shape === 10
+        ? [-0.235, 0, 0]
+        : shape === 4
+          ? [0, -0.66, 0]
+          : [0, 0, 0];
+  const align = (p: Vec3): Vec3 =>
+    rotate([dot(p, front.right), dot(p, front.up), dot(p, front.normal)], tilt);
+  const aligned = alignFaces(faces, align);
+  meshes.set(shape, aligned);
+  return aligned;
+}
+
+function alignFaces(faces: Face[], align: (p: Vec3) => Vec3) {
+  return faces.map((face) => ({
+    points: face.points.map(align),
+    center: align(face.center),
+    normal: align(face.normal),
+    right: align(face.right),
+    up: align(face.up),
+    inset: face.inset,
+  }));
+}
+
+function verticesFor(sides: number): Vec3[] {
+  if (sides === 4)
+    return [
+      [1, 1, 1],
+      [1, -1, -1],
+      [-1, 1, -1],
+      [-1, -1, 1],
+    ];
+  if (sides === 8)
+    return [
+      [1, 0, 0],
+      [-1, 0, 0],
+      [0, 1, 0],
+      [0, -1, 0],
+      [0, 0, 1],
+      [0, 0, -1],
+    ];
+  if (sides === 10) {
+    // 交错双环的高度由风筝面四顶点共面确定。
+    const pole = 1.045;
+    const h = pole * Math.tan(Math.PI / 10) ** 2;
+    const vertices: Vec3[] = [
+      [0, pole, 0],
+      [0, -pole, 0],
+    ];
+    for (let i = 0; i < 10; i++) {
+      const angle = (i * TAU) / 10;
+      vertices.push([Math.cos(angle), i % 2 ? -h : h, Math.sin(angle)]);
+    }
+    return vertices;
+  }
+  const phi = (1 + Math.sqrt(5)) / 2;
+  const vertices: Vec3[] = [];
+  for (const x of [-1, 1])
+    for (const y of [-1, 1]) {
+      if (sides !== 20) vertices.push([x, y, 1], [x, y, -1]);
+      if (sides === 6) continue;
+      const a = sides === 12 ? x / phi : x;
+      const b = y * phi;
+      vertices.push([0, a, b], [a, b, 0], [b, 0, a]);
+    }
+  return vertices;
 }

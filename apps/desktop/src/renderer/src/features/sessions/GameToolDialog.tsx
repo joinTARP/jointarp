@@ -12,6 +12,7 @@ import {
 export function GameToolDialog({
   open,
   onOpenChange,
+  onOpenChangeComplete,
   title,
   description,
   headerActions,
@@ -22,6 +23,7 @@ export function GameToolDialog({
 }: {
   open: boolean;
   onOpenChange: (open: boolean) => void;
+  onOpenChangeComplete?: (open: boolean) => void;
   title: ReactNode;
   description: string;
   headerActions?: ReactNode;
@@ -34,7 +36,7 @@ export function GameToolDialog({
   if (open && !hasOpened) setHasOpened(true);
 
   return (
-    <Dialog open={open} onOpenChange={onOpenChange}>
+    <Dialog open={open} onOpenChange={onOpenChange} onOpenChangeComplete={onOpenChangeComplete}>
       <DialogContent
         finalFocus={finalFocus}
         keepMounted={preserveState && hasOpened}

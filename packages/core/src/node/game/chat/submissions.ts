@@ -392,11 +392,13 @@ export class ChatSubmissions {
       const prompt = hostRun ? this.context.queue.hostPrompt(state, turns, pending) : "";
       let assistant: ChatMessage | undefined;
       let jobs: ReturnType<ChatMentionQueue["prepare"]> = [];
+      let created = false;
       const message = this.context.store.transaction(
         state,
         () => {
           const existing = this.context.store.submissionResult(state, request);
           if (existing) return existing;
+          created = true;
           if (!only) this.context.inputs.assertResolved(state);
           if (!only) this.context.queue.replacePending(state, player.id);
           if (hostRun) this.context.queue.consumePending(state, pending);
@@ -442,10 +444,13 @@ export class ChatSubmissions {
           this.context.store.saveSubmission(state, request, message.id);
           return message;
         },
-        () => this.context.mentions.register(state, jobs),
+        (saved) => {
+          this.context.mentions.register(state, jobs);
+          if (created && companions.length)
+            this.context.runs.reactToAction(state, saved, companions, false);
+        },
       );
       if (assistant && auth) this.context.runs.start(state, assistant, prompt, auth, options);
-      if (companions.length) this.context.runs.reactToAction(state, message, companions);
       this.context.mentions.kick(state);
       return message;
     } finally {

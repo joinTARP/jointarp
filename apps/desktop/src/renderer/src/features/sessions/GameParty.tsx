@@ -14,6 +14,7 @@ import {
   DialogFooter,
   DialogHeader,
   DialogTitle,
+  useRetainedDialogValue,
 } from "../../components/ui/dialog";
 import { Tooltip } from "../../components/ui/tooltip";
 import { desktopRpc } from "../../desktop-rpc";
@@ -62,7 +63,7 @@ function PartyMember({
       name={label}
       onOpenCard={onClick}
       onMention={onMention}
-      className={`hover:bg-sidebar-accent focus-visible:outline-ring flex w-full max-w-full min-w-0 items-center gap-2.5 rounded-lg px-2 py-2 text-left transition-colors outline-none focus-visible:outline-1 focus-visible:outline-offset-2 ${offline ? "opacity-55 grayscale" : ""}`}
+      className={`hover:bg-sidebar-accent focus-visible:outline-ring flex w-full max-w-full min-w-0 items-center gap-2.5 rounded-lg px-2 py-2 text-left transition-colors outline-none focus-visible:outline-1 focus-visible:outline-offset-2 motion-reduce:transition-none ${offline ? "opacity-55 grayscale" : ""}`}
     >
       <span className="bg-muted text-muted-foreground flex size-9 shrink-0 items-center justify-center overflow-hidden rounded-full">
         {portrait.src ? (
@@ -106,6 +107,8 @@ export function GameParty({
 }) {
   const party = useRoomCompanions(roomId);
   const [removing, setRemoving] = useState<{ id: string; nickname: string } | null>(null);
+  const removingOpen = Boolean(removing);
+  const [activeRemoving, clearRemoving] = useRetainedDialogValue(removing, removingOpen);
   const action = useMutation({
     mutationFn: async ({ id, kind }: { id: string; kind: "relay" | "reclaim" | "remove" }) => {
       if (kind === "relay") await desktopRpc.sessions.companion.relay({ roomId, playerId: id });
@@ -142,7 +145,9 @@ export function GameParty({
   };
   const controls = (id: string, hasCharacter: boolean) => {
     const member = players.find((item) => item.id === id);
-    if (!member) return null;
+    if (!member) {
+      return party.isPending ? <div className="min-h-6 pb-2" aria-hidden="true" /> : null;
+    }
     return (
       <div className="flex min-h-6 flex-wrap items-center gap-2 px-2 pb-2 text-xs">
         <span className="text-muted-foreground inline-flex items-center gap-1.5">
@@ -304,14 +309,17 @@ export function GameParty({
         ) : null}
       </div>
       <Dialog
-        open={Boolean(removing)}
+        open={removingOpen}
         onOpenChange={(open) => {
           if (!open && !action.isPending) setRemoving(null);
+        }}
+        onOpenChangeComplete={(open) => {
+          if (!open) clearRemoving();
         }}
       >
         <DialogContent>
           <DialogHeader>
-            <DialogTitle>移除成员“{removing?.nickname}”？</DialogTitle>
+            <DialogTitle>移除成员“{activeRemoving?.nickname}”？</DialogTitle>
             <DialogDescription>
               该成员将离开小队并解除角色绑定，再次加入需要房主重新批准。
             </DialogDescription>

@@ -26,6 +26,7 @@ export class SubscriptionAuth {
   constructor(
     private models: () => Promise<SubscriptionRuntime>,
     private openExternal: (url: string) => Promise<unknown>,
+    private onAuthChanged?: () => void,
   ) {}
   async status() {
     return {
@@ -91,6 +92,7 @@ export class SubscriptionAuth {
           },
         });
         controller.signal.throwIfAborted();
+        this.onAuthChanged?.();
         this.state = { status: "success", id, message: "ChatGPT 账号已连接。" };
       } catch {
         this.state = {
@@ -127,6 +129,7 @@ export class SubscriptionAuth {
     return this.serial(async () => {
       await this.cancelLogin();
       await (await this.models()).logout(providerId);
+      this.onAuthChanged?.();
       return this.status();
     });
   }

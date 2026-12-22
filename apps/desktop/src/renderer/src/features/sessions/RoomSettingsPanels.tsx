@@ -12,6 +12,8 @@ import {
   DialogHeader,
   DialogTitle,
   DialogTrigger,
+  useDialogSession,
+  useRetainedDialogValue,
 } from "../../components/ui/dialog";
 import { ScrollAreaPane } from "../../components/ui/scroll-area";
 import { desktopOrpc, desktopRpc } from "../../desktop-rpc";
@@ -33,6 +35,7 @@ export function RoomHostSettings({ roomId }: RoomSettingsProps) {
   const modelOptions = desktopOrpc.sessions.ai.get.queryOptions({ input: { roomId } });
   const model = useQuery({ ...modelOptions, staleTime: 0 });
   const [modelOpen, setModelOpen] = useState(false);
+  const modelSession = useDialogSession(modelOpen);
   return (
     <>
       <SettingsSection title="主持模型">
@@ -75,16 +78,14 @@ export function RoomHostSettings({ roomId }: RoomSettingsProps) {
               </DialogDescription>
             </DialogHeader>
             <ScrollAreaPane className="min-h-0 flex-1">
-              {modelOpen ? (
-                <RoomModelSettings
-                  key={roomId}
-                  roomId={roomId}
-                  onSelected={(settings) => {
-                    client.setQueryData(modelOptions.queryKey, settings);
-                    setModelOpen(false);
-                  }}
-                />
-              ) : null}
+              <RoomModelSettings
+                key={`${roomId}:${modelSession}`}
+                roomId={roomId}
+                onSelected={(settings) => {
+                  client.setQueryData(modelOptions.queryKey, settings);
+                  setModelOpen(false);
+                }}
+              />
             </ScrollAreaPane>
           </DialogContent>
         </Dialog>
@@ -97,6 +98,7 @@ export function RoomHostSettings({ roomId }: RoomSettingsProps) {
 export function RoomChatSettings({ roomId }: RoomSettingsProps) {
   const metrics = useRoomReplica(roomId)?.sections.metrics;
   const [compactionOpen, setCompactionOpen] = useState(false);
+  const compactionSession = useDialogSession(compactionOpen);
   return (
     <>
       <RoomSteeringSettings roomId={roomId} />
@@ -122,16 +124,14 @@ export function RoomChatSettings({ roomId }: RoomSettingsProps) {
               <DialogDescription>保存后从下一次模型调用起生效。</DialogDescription>
             </DialogHeader>
             <ScrollAreaPane className="min-h-0 flex-1">
-              {compactionOpen ? (
-                <div className="pb-2">
-                  <CompactionSettings
-                    roomId={roomId}
-                    role="host"
-                    contextWindow={metrics?.host.current.contextWindow}
-                  />
-                  <CompactionSettings roomId={roomId} role="companion" />
-                </div>
-              ) : null}
+              <div key={compactionSession} className="pb-2">
+                <CompactionSettings
+                  roomId={roomId}
+                  role="host"
+                  contextWindow={metrics?.host.current.contextWindow}
+                />
+                <CompactionSettings roomId={roomId} role="companion" />
+              </div>
             </ScrollAreaPane>
           </DialogContent>
         </Dialog>
@@ -193,7 +193,7 @@ export function RoomDisplaySettings({ roomId }: RoomSettingsProps) {
                 id="reasoning-description"
                 className="text-muted-foreground mt-1 text-xs leading-5"
               >
-                在聊天中查看主持人和 AI 队友的模型推理与工具执行记录，包括队友未发言的回合。
+                在聊天中查看主持人和 AI 队友的模型推理与工具执行记录。
               </p>
             </div>
             <button
@@ -277,6 +277,8 @@ export function RoomAdventureManagement({ roomId }: RoomSettingsProps) {
   const sessionOptions = desktopOrpc.sessions.load.queryOptions({ input: { id: roomId } });
   const session = useRoomSession(roomId);
   const [action, setAction] = useState<"end" | "remove" | null>(null);
+  const dialogOpen = action !== null;
+  const [activeAction, clearActiveAction] = useRetainedDialogValue(action, dialogOpen);
   const manage = useMutation({
     mutationFn: async (kind: "end" | "remove") => {
       if (!(await flush())) throw new Error("请先修正并保存当前配置。");
@@ -335,18 +337,21 @@ export function RoomAdventureManagement({ roomId }: RoomSettingsProps) {
         </div>
       </SettingsSection>
       <Dialog
-        open={action !== null}
+        open={dialogOpen}
         onOpenChange={(open) => {
           if (!open && !manage.isPending) setAction(null);
+        }}
+        onOpenChangeComplete={(open) => {
+          if (!open) clearActiveAction();
         }}
       >
         <DialogContent showCloseButton={!manage.isPending}>
           <DialogHeader>
             <DialogTitle>
-              {action === "remove" ? "永久删除这段冒险？" : "结束这段冒险？"}
+              {activeAction === "remove" ? "永久删除这段冒险？" : "结束这段冒险？"}
             </DialogTitle>
             <DialogDescription>
-              {action === "remove"
+              {activeAction === "remove"
                 ? `“${session.data?.room.name ?? "当前冒险"}”的聊天、角色、笔记和模组快照都会从本机删除，此操作无法撤销。`
                 : "聊天、角色和笔记都会完整保留。结束后会进入历史冒险，也可以随时重新开启。"}
             </DialogDescription>
@@ -361,11 +366,11 @@ export function RoomAdventureManagement({ roomId }: RoomSettingsProps) {
               取消
             </Button>
             <Button
-              variant={action === "remove" ? "destructive" : "default"}
+              variant={activeAction === "remove" ? "destructive" : "default"}
               disabled={manage.isPending}
               onClick={() => action && manage.mutate(action)}
             >
-              {manage.isPending ? "正在处理…" : action === "remove" ? "永久删除" : "结束冒险"}
+              {manage.isPending ? "正在处理…" : activeAction === "remove" ? "永久删除" : "结束冒险"}
             </Button>
           </DialogFooter>
         </DialogContent>

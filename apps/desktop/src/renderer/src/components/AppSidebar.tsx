@@ -77,22 +77,16 @@ function SidebarNavItem({ active, icon: Icon, label, onClick }: SidebarNavItemPr
   return (
     <button
       className={cn(
-        "relative flex h-10 w-full items-center gap-3 rounded-lg px-3 text-sm transition-colors duration-200 focus-visible:outline-1 focus-visible:outline-ring focus-visible:outline-offset-2 outline-none motion-reduce:transition-none",
-        active
-          ? "text-sidebar-accent-foreground"
-          : "text-muted-foreground hover:bg-sidebar-accent/60 hover:text-sidebar-accent-foreground",
+        "hover:bg-sidebar-accent/60 active:bg-sidebar-accent/60 hover:text-sidebar-accent-foreground focus-visible:outline-ring relative flex h-10 w-full items-center gap-3 rounded-lg px-3 text-sm transition-colors duration-150 outline-none focus-visible:outline-1 focus-visible:outline-offset-2 motion-reduce:transition-none",
+        active ? "text-sidebar-accent-foreground" : "text-muted-foreground",
       )}
       type="button"
       aria-current={active ? "page" : undefined}
       onClick={onClick}
     >
       <NavigationHighlight active={active} />
-      <Icon
-        className="relative size-[18px] shrink-0"
-        strokeWidth={active ? 2.2 : 1.8}
-        aria-hidden="true"
-      />
-      <span className="relative flex-1 text-left">{label}</span>
+      <Icon className="relative size-[18px] shrink-0" strokeWidth={1.8} aria-hidden="true" />
+      <span className="relative min-w-0 flex-1 truncate text-left">{label}</span>
     </button>
   );
 }

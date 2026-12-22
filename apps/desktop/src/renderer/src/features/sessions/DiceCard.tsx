@@ -1,7 +1,7 @@
 import { parseDice } from "@jointarp/core/shared/dice";
 import type { ChatMessage, Player } from "@jointarp/core/shared/game";
 import { Dices } from "lucide-react";
-import { AnimatePresence, motion, useReducedMotion } from "motion/react";
+import { motion, useReducedMotion } from "motion/react";
 import { memo, useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 
 import { Button } from "../../components/ui/button";
@@ -95,33 +95,14 @@ export const DiceCard = memo(function DiceCard({
       </div>
       {dice.reason ? <p className="mt-2 text-sm font-medium">{dice.reason}</p> : null}
       {!failed ? (
-        <div className="flex min-h-24 items-center gap-3 pt-7 pb-4">
+        <div className="bg-muted/60 my-3 flex rounded-lg">
           <DiceTray
             sides={sides}
             count={count}
             values={dice.rolls}
             phase={phase}
             onSettled={onSettled}
-            className="min-w-0 flex-1"
           />
-          {modifier ? (
-            <span className="text-muted-foreground shrink-0 font-mono text-sm tabular-nums">
-              {modifier > 0 ? "+" : "−"} {Math.abs(modifier)}
-            </span>
-          ) : null}
-          <AnimatePresence initial={false}>
-            {phase === "settled" ? (
-              <motion.span
-                key="total"
-                initial={reduced ? false : { opacity: 0, scale: 0.6 }}
-                animate={{ opacity: 1, scale: 1 }}
-                transition={{ type: "spring", stiffness: 350, damping: 20 }}
-                className="shrink-0 text-2xl font-semibold tabular-nums"
-              >
-                = {dice.total}
-              </motion.span>
-            ) : null}
-          </AnimatePresence>
         </div>
       ) : null}
       <div className="flex items-center gap-4">
@@ -156,6 +137,16 @@ export const DiceCard = memo(function DiceCard({
             </p>
           ) : null}
         </div>
+        {phase === "settled" && !failed ? (
+          <motion.span
+            initial={reduced ? false : { opacity: 0, y: 3 }}
+            animate={{ opacity: 1, y: 0 }}
+            transition={{ duration: 0.18 }}
+            className="shrink-0 text-2xl font-semibold tabular-nums"
+          >
+            {dice.total}
+          </motion.span>
+        ) : null}
         {canRoll ? (
           <Button disabled={busy || rolled || remaining === 0} onClick={() => void roll()}>
             {busy || rolled ? "掷骰中…" : "掷骰"}

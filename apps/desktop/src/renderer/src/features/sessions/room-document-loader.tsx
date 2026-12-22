@@ -77,7 +77,8 @@ function EntityDocument({
       roomConnection(desktopRpc.game, roomId, localRoomModuleLoader).loadDocument(entity, signal),
     placeholderData: guarded ? undefined : keepPreviousData,
     staleTime: Infinity,
-    gcTime: 0,
+    // 键中已包含查看者与文档版本；保留短时缓存，重复开关弹窗或侧栏直接命中不重算。
+    gcTime: 5 * 60_000,
   });
   const error =
     details.error ?? (details.data && !details.data.valid ? new Error("资料计算失败") : undefined);

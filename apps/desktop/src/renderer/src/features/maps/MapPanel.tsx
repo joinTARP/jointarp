@@ -4,11 +4,27 @@ import { Footprints, Maximize2, Undo2, X } from "lucide-react";
 import { lazy, Suspense, useEffect, useMemo, useRef, useState } from "react";
 
 import { Button } from "../../components/ui/button";
+import { useRetainedDialogValue } from "../../components/ui/dialog";
 import { GameToolDialog } from "../sessions/GameToolDialog";
 import { distanceText, knownWalls, summarizePlan, useRoomMaps, type RoomMap } from "./map-model";
 import { mapUi, useMapUi, type PendingRoute } from "./map-ui";
 
-const MapCanvas = lazy(() => import("./MapCanvas"));
+let mapCanvasModule: Promise<typeof import("./MapCanvas")> | undefined;
+
+function loadMapCanvas() {
+  mapCanvasModule ??= import("./MapCanvas").catch((error: unknown) => {
+    mapCanvasModule = undefined;
+    throw error;
+  });
+  return mapCanvasModule;
+}
+
+/** 房间存在地图时提前加载画布依赖，避免小地图或大地图弹窗首次打开时闪烁。 */
+export function preloadMapCanvas() {
+  void loadMapCanvas().catch(() => {});
+}
+
+const MapCanvas = lazy(loadMapCanvas);
 
 function useSelectedMap(roomId: string) {
   const model = useRoomMaps(roomId);
@@ -17,6 +33,9 @@ function useSelectedMap(roomId: string) {
     model.maps.find((item) => item.resource.id === ui.mapId) ??
     model.maps.find((item) => item.resource.id === model.own?.map) ??
     model.maps[0];
+  useEffect(() => {
+    if (model.maps.length > 0) preloadMapCanvas();
+  }, [model.maps.length]);
   return { model, ui, selected };
 }
 
@@ -101,7 +120,10 @@ export function MapPanel({ roomId }: { roomId: string }) {
       >
         <Suspense
           fallback={
-            <span role="status" className="grid aspect-[4/3] w-full place-items-center">
+            <span
+              role="status"
+              className="grid aspect-[4/3] w-full place-items-center bg-[rgb(14,14,17)] text-xs text-white/60"
+            >
               正在加载地图…
             </span>
           }
@@ -145,6 +167,8 @@ export function MapDialog({ roomId }: { roomId: string }) {
   const summary = plan && planMap ? summarizePlan(planMap, plan) : undefined;
   const canPlan = Boolean(own && !own.token.relay && selected && own.map === selected.resource.id);
   const planning = ui.planning && canPlan;
+  const [retainedPlanning, clearPlanning] = useRetainedDialogValue(planning, ui.open);
+  const displayPlanning = retainedPlanning ?? false;
   if (!selected) return null;
   const unit = selected.resource.grid.unit;
 
@@ -168,6 +192,9 @@ export function MapDialog({ roomId }: { roomId: string }) {
       onOpenChange={(open) => {
         if (!open) mapUi.close(roomId);
       }}
+      onOpenChangeComplete={(open) => {
+        if (!open) clearPlanning();
+      }}
       finalFocus={() => {
         if (!returnToComposer.current) return;
         returnToComposer.current = false;
@@ -180,7 +207,7 @@ export function MapDialog({ roomId }: { roomId: string }) {
       wide
       headerActions={
         <div className="ml-auto flex flex-wrap items-center justify-end gap-2">
-          {planning ? (
+          {displayPlanning ? (
             <>
               <span role="status" className="text-muted-foreground text-xs">
                 {warning ||
@@ -242,14 +269,17 @@ export function MapDialog({ roomId }: { roomId: string }) {
         </div>
       }
     >
-      {planning ? (
+      {displayPlanning ? (
         <p className="text-muted-foreground border-border/60 border-b px-6 py-2 text-xs">
           路线随行动发送，由主持裁定；规划不会立即移动角色。
         </p>
       ) : null}
       <Suspense
         fallback={
-          <span role="status" className="grid min-h-0 flex-1 place-items-center">
+          <span
+            role="status"
+            className="grid min-h-0 flex-1 place-items-center bg-[rgb(14,14,17)] text-xs text-white/60"
+          >
             正在加载地图…
           </span>
         }
@@ -263,7 +293,7 @@ export function MapDialog({ roomId }: { roomId: string }) {
           ownToken={own?.token.id}
           routes={activeRoutes(selected, ui.routes)}
           plan={plan?.map === selected.resource.id ? plan : undefined}
-          planning={planning}
+          planning={displayPlanning}
           interactive
           onAddWaypoint={addWaypoint}
           className="min-h-0 flex-1"

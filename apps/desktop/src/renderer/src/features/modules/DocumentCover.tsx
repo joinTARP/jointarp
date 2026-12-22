@@ -1,10 +1,12 @@
 import { imageAspectRatio, type ImageAspect } from "@jointarp/module/image-aspect";
 import { cn } from "cn";
-import { useState } from "react";
+import { useEffect, useLayoutEffect, useRef, useState } from "react";
 
 import { ImagePreview } from "../../components/ImagePreview";
 import { LoadingIndicator } from "../../components/ui/loading-indicator";
 import { useDocumentImage } from "./document-image";
+
+const useIsomorphicLayoutEffect = typeof window !== "undefined" ? useLayoutEffect : useEffect;
 
 interface DocumentCoverProps {
   readonly src?: string;
@@ -26,11 +28,32 @@ export function DocumentCover({
   preview = false,
 }: DocumentCoverProps) {
   const src = useDocumentImage(path, image, scope);
+  const imgRef = useRef<HTMLImageElement>(null);
   const [result, setResult] = useState<{ src: string | undefined; status: "loaded" | "failed" }>();
+  const [showPending, setShowPending] = useState(false);
   const status = result?.src === src ? result?.status : undefined;
   const showImage = Boolean(src) && status !== "failed";
+
+  useIsomorphicLayoutEffect(() => {
+    const element = imgRef.current;
+    if (!src || !element) return;
+    if (element.complete && element.naturalWidth > 0) {
+      setResult((current) =>
+        current?.src === src && current.status === "loaded" ? current : { src, status: "loaded" },
+      );
+    }
+  }, [src]);
+
+  useEffect(() => {
+    setShowPending(false);
+    if (!showImage || status === "loaded") return;
+    const timer = window.setTimeout(() => setShowPending(true), 250);
+    return () => window.clearTimeout(timer);
+  }, [src, showImage, status]);
+
   const content = (
     <img
+      ref={imgRef}
       className="size-full object-contain"
       src={src}
       alt={title}
@@ -44,7 +67,7 @@ export function DocumentCover({
       className={cn("bg-muted relative overflow-hidden", className)}
       style={imageAspect ? { aspectRatio: imageAspectRatio(imageAspect) } : undefined}
     >
-      {showImage && status !== "loaded" ? (
+      {showImage && status !== "loaded" && showPending ? (
         <div className="pointer-events-none absolute inset-0 flex items-center justify-center">
           <LoadingIndicator label="正在加载图片…" />
         </div>

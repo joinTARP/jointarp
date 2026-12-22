@@ -12,6 +12,7 @@ import {
   DialogDescription,
   DialogHeader,
   DialogTitle,
+  useRetainedDialogValue,
 } from "../../components/ui/dialog";
 import { ScrollAreaPane } from "../../components/ui/scroll-area";
 import { desktopRpc as desktopClient } from "../../desktop-rpc";
@@ -85,14 +86,19 @@ export function LaunchFlow({
   onRefresh: () => void;
 }) {
   const p = state.progress,
-    start = state.config.gameStarts.find((s) => s.id === state.room.startId),
-    type = state.types.find((t) => t.id === p.typeId);
+    start = state.config.gameStarts.find((s) => s.id === state.room.startId);
   const [error, setError] = useState(""),
     [busy, setBusy] = useState(false),
     [characterPage, setCharacterPage] = useState(0),
     [pageDirection, setPageDirection] = useState(0),
     [createTypeDialogOpen, setCreateTypeDialogOpen] = useState(false),
     [creationDialogOpen, setCreationDialogOpen] = useState(p.stage === "creation");
+  const creationOpen = creationDialogOpen && (p.stage === "creation" || p.stage === "review");
+  const [activeCreationState, clearCreationState] = useRetainedDialogValue(state, creationOpen);
+  const dialogState = activeCreationState ?? state;
+  const dialogProgress = dialogState.progress;
+  const dialogType = dialogState.types.find((t) => t.id === dialogProgress.typeId);
+  const dialogSelected = dialogState.characters.find((c) => c.id === dialogProgress.characterId);
   const selectedCharacterId = p.stage === "review" && !p.typeId ? p.characterId : undefined;
   useEffect(() => {
     const creating = p.stage === "creation" || (p.stage === "review" && Boolean(p.typeId));
@@ -196,16 +202,16 @@ export function LaunchFlow({
     setCreateTypeDialogOpen(false);
     setCreationDialogOpen(true);
   }
-  const reviewCharacter = p.typeId
-    ? (state.draftView ?? state.workbench?.draft ?? p.draft)
-    : selected;
+  const reviewCharacter = dialogProgress.typeId
+    ? (dialogState.draftView ?? dialogState.workbench?.draft ?? dialogProgress.draft)
+    : dialogSelected;
   const review = (
     <div className="min-w-0">
       <CharacterPreview
         character={reviewCharacter ?? { name: "", description: "", values: {} }}
-        type={type ?? state.types.find((item) => item.id === selected?.typeId)}
-        types={state.types}
-        references={state.references}
+        type={dialogType ?? dialogState.types.find((item) => item.id === dialogSelected?.typeId)}
+        types={dialogState.types}
+        references={dialogState.references}
       />
       {error ? (
         <p role="alert" className="text-destructive text-sm">
@@ -425,10 +431,13 @@ export function LaunchFlow({
         </DialogContent>
       </Dialog>
       <Dialog
-        open={creationDialogOpen && (p.stage === "creation" || p.stage === "review")}
+        open={creationOpen}
         onOpenChange={(next) => {
           setCreationDialogOpen(next);
           if (!next) void leaveCreation();
+        }}
+        onOpenChangeComplete={(next) => {
+          if (!next) clearCreationState();
         }}
       >
         <DialogContent
@@ -441,21 +450,24 @@ export function LaunchFlow({
                 <UserRound className="size-4" aria-hidden="true" />
               </span>
               <DialogTitle className="text-base">
-                {p.stage === "review" ? "角色卡" : "创建角色"}
+                {dialogProgress.stage === "review" ? "角色卡" : "创建角色"}
               </DialogTitle>
             </div>
             <DialogDescription className="sr-only">
-              {p.stage === "review" ? "查看角色详情并确认选择" : "填写角色信息"}
+              {dialogProgress.stage === "review" ? "查看角色详情并确认选择" : "填写角色信息"}
             </DialogDescription>
             <DialogClose render={<Button variant="ghost" size="sm" />}>关闭</DialogClose>
           </DialogHeader>
-          <fieldset disabled={busy} className="min-h-0 min-w-0 flex-1 border-0 p-0">
+          <fieldset
+            disabled={busy || !creationOpen}
+            className="min-h-0 min-w-0 flex-1 border-0 p-0"
+          >
             <ScrollAreaPane className="h-full">
-              {p.stage === "review" ? (
+              {dialogProgress.stage === "review" ? (
                 review
-              ) : state.workbench ? (
+              ) : dialogState.workbench ? (
                 <div className="p-5 sm:p-7">
-                  <CreationWorkbench key={p.typeId} state={state} act={action} />
+                  <CreationWorkbench key={dialogProgress.typeId} state={dialogState} act={action} />
                 </div>
               ) : (
                 <p className="text-muted-foreground p-7 text-sm">
@@ -464,17 +476,20 @@ export function LaunchFlow({
               )}
             </ScrollAreaPane>
           </fieldset>
-          {p.stage === "review" ? (
+          {dialogProgress.stage === "review" ? (
             <div className="border-border bg-background flex shrink-0 items-center justify-between gap-4 border-t px-6 py-4">
               <Button
                 variant="ghost"
-                disabled={busy}
+                disabled={busy || !creationOpen}
                 onClick={() => void action({ action: "back" })}
               >
                 <ArrowLeft className="size-4" aria-hidden="true" />
-                {p.typeId ? "继续编辑" : "返回角色列表"}
+                {dialogProgress.typeId ? "继续编辑" : "返回角色列表"}
               </Button>
-              <Button disabled={busy} onClick={() => void action({ action: "confirm" })}>
+              <Button
+                disabled={busy || !creationOpen}
+                onClick={() => void action({ action: "confirm" })}
+              >
                 {busy ? "处理中…" : "确认选择"}
                 <ChevronRight className="size-4" aria-hidden="true" />
               </Button>

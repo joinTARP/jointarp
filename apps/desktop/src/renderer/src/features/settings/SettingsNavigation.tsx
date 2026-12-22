@@ -13,7 +13,6 @@ import {
   Volume2,
   type LucideIcon,
 } from "lucide-react";
-import { motion } from "motion/react";
 
 import { NavigationHighlight, NavigationMotion } from "../../components/NavigationMotion";
 import { Button } from "../../components/ui/button";
@@ -25,8 +24,6 @@ import {
   ScrollAreaThumb,
   ScrollAreaViewport,
 } from "../../components/ui/scroll-area";
-
-const NavigationViewport = motion.create(ScrollAreaViewport);
 
 export interface SettingsNavItem {
   readonly enabled: boolean;
@@ -99,55 +96,64 @@ export function SettingsNavigation({
         />
       </div>
       <nav className="mt-7 min-h-0 flex-1" aria-label="设置导航">
-        <NavigationMotion>
-          <ScrollArea className="h-full">
-            <NavigationViewport layoutScroll>
-              <ScrollAreaContent className="space-y-6">
-                {visibleGroups.map((group) => (
-                  <div key={group.label}>
-                    <p className="text-muted-foreground mb-2 px-2 text-xs font-medium">
-                      {group.label}
-                    </p>
-                    <div className="space-y-1">
-                      {group.items.map((item) => {
-                        const Icon = item.icon;
-                        const isActive = item.id === activeSection;
-                        return (
-                          <Button
-                            className={cn(
-                              "relative h-9 w-full justify-start gap-3 px-2.5 text-sm transition-colors duration-200 motion-reduce:transition-none",
-                              isActive
-                                ? "text-sidebar-accent-foreground hover:bg-transparent hover:text-sidebar-accent-foreground dark:hover:bg-transparent"
-                                : item.enabled
-                                  ? "text-muted-foreground hover:bg-sidebar-accent/60 hover:text-sidebar-accent-foreground"
-                                  : "cursor-default text-muted-foreground/45",
-                            )}
-                            key={item.id}
-                            variant="ghost"
-                            disabled={!item.enabled}
-                            aria-current={isActive ? "page" : undefined}
-                            onClick={() => onSelect(item.id)}
-                          >
-                            <NavigationHighlight active={isActive} />
-                            <Icon
-                              className="relative size-4"
-                              strokeWidth={isActive ? 2 : 1.8}
-                              aria-hidden="true"
-                            />
-                            <span className="relative">{item.label}</span>
-                          </Button>
-                        );
-                      })}
+        <ScrollArea className="h-full">
+          <ScrollAreaViewport>
+            <ScrollAreaContent className="w-full max-w-full min-w-0!">
+              <NavigationMotion className="space-y-6">
+                {visibleGroups.length === 0 ? (
+                  <p className="text-muted-foreground px-2.5 text-sm">没有匹配的设置</p>
+                ) : (
+                  visibleGroups.map((group) => (
+                    <div key={group.label}>
+                      <p className="text-muted-foreground mb-2 px-2 text-xs font-medium">
+                        {group.label}
+                      </p>
+                      <div className="space-y-1">
+                        {group.items.map((item) => {
+                          const Icon = item.icon;
+                          const isActive = item.id === activeSection;
+                          return (
+                            <Button
+                              className={cn(
+                                "relative h-9 w-full min-w-0 justify-start gap-3 px-2.5 text-sm transition-colors duration-150 motion-reduce:transition-none",
+                                item.enabled
+                                  ? cn(
+                                      "hover:bg-sidebar-accent/60 active:bg-sidebar-accent/60 hover:text-sidebar-accent-foreground",
+                                      isActive
+                                        ? "text-sidebar-accent-foreground"
+                                        : "text-muted-foreground",
+                                    )
+                                  : "text-muted-foreground/45 cursor-default",
+                              )}
+                              key={item.id}
+                              variant="ghost"
+                              disabled={!item.enabled}
+                              aria-current={isActive ? "page" : undefined}
+                              onClick={() => onSelect(item.id)}
+                            >
+                              <NavigationHighlight active={isActive} />
+                              <Icon
+                                className="relative size-4 shrink-0"
+                                strokeWidth={1.8}
+                                aria-hidden="true"
+                              />
+                              <span className="relative min-w-0 flex-1 truncate text-left">
+                                {item.label}
+                              </span>
+                            </Button>
+                          );
+                        })}
+                      </div>
                     </div>
-                  </div>
-                ))}
-              </ScrollAreaContent>
-            </NavigationViewport>
-            <ScrollAreaScrollbar>
-              <ScrollAreaThumb />
-            </ScrollAreaScrollbar>
-          </ScrollArea>
-        </NavigationMotion>
+                  ))
+                )}
+              </NavigationMotion>
+            </ScrollAreaContent>
+          </ScrollAreaViewport>
+          <ScrollAreaScrollbar>
+            <ScrollAreaThumb />
+          </ScrollAreaScrollbar>
+        </ScrollArea>
       </nav>
     </aside>
   );

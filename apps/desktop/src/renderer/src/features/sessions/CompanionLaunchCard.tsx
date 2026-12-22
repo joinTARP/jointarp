@@ -206,7 +206,10 @@ export function CompanionLaunchCard({
       ) : (
         <>
           {!loaded ? (
-            <p role="status" className="text-muted-foreground mt-5 text-sm">
+            <p
+              role="status"
+              className="text-muted-foreground mt-5 flex min-h-40 items-center text-sm"
+            >
               正在读取队友…
             </p>
           ) : candidates.length ? (

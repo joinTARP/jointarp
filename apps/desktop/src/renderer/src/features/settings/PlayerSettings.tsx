@@ -38,9 +38,11 @@ export function PlayerSettings() {
             </Button>
           </div>
         ) : (
-          <p role="status" className="text-muted-foreground text-sm">
-            正在读取玩家信息…
-          </p>
+          <div className="flex min-h-[60px] items-center">
+            <p role="status" className="text-muted-foreground text-sm">
+              正在读取玩家信息…
+            </p>
+          </div>
         )}
       </div>
     </section>

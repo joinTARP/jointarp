@@ -22,12 +22,14 @@ import { projectEntities, projectLaunch, projectRoomBaseline } from "../room-sta
 import { subscribeRoomState } from "../room-state-service";
 import type { ChatInputBatches } from "./input-batches";
 import type { ChatLaunch } from "./launch";
+import type { ChatMentionQueue } from "./mention-queue";
 import type { ChatRunDiagnostics } from "./run-diagnostics";
 import type { ChatContext, RoomState } from "./types";
 type SyncContext = Pick<ChatContext, "root" | "state" | "store" | "activity" | "isClosing"> & {
   diagnostics: ChatRunDiagnostics;
   inputs: ChatInputBatches;
   launch: Pick<ChatLaunch, "syncLaunch">;
+  mentions: Pick<ChatMentionQueue, "hasPending">;
 };
 
 /** 房间投影与订阅生命周期。 */
@@ -85,10 +87,13 @@ export class ChatSync {
     const run = this.context.activity.running(state);
     const queued = this.context.store.firstQueuedMessage(state);
     const pending = this.context.inputs.prepared(state)[0];
+    const handoff =
+      !run && (this.context.activity.isHandoff(state) || this.context.mentions.hasPending(state));
     return {
       ...(!run && pending
         ? { pendingInput: { messageId: pending.id, batchId: pending.inputBatch!.id } }
         : {}),
+      ...(handoff ? { handoff: true } : {}),
       running: run
         ? {
             ...describe(this.context.store.message(state, run.messageId)),

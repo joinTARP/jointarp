@@ -28,6 +28,9 @@ export class ChatActivity {
   isConfiguring(state: RoomState) {
     return Boolean(this.get(state).configuring || this.get(state).handoff);
   }
+  isHandoff(state: RoomState) {
+    return Boolean(this.get(state).handoff);
+  }
   startRun(state: RoomState, run: RunningChat) {
     this.get(state).running = run;
   }

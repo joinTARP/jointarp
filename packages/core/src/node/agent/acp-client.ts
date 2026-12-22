@@ -168,13 +168,16 @@ export class AcpClientConnection {
 
 export async function discoverAcpModels(
   agent: AcpAgentCommand,
+  options?: { readonly signal?: AbortSignal },
 ): Promise<readonly AcpDiscoveredModel[]> {
+  const signal = options?.signal;
+  signal?.throwIfAborted();
   const connection = new AcpClientConnection(agent);
   try {
-    const initialize = await connection.initialize();
+    const initialize = await connection.initialize(signal);
     const advertised = parseAcpModels((initialize as any)?._meta?.modelState?.availableModels);
     if (advertised.length) return advertised;
-    const session = await connection.newSession(agent.cwd, new AbortController().signal);
+    const session = await connection.newSession(agent.cwd, signal ?? new AbortController().signal);
     const explicit = parseAcpModels(session.models?.availableModels);
     if (explicit.length) return explicit;
     const modelOption = session.configOptions?.find(

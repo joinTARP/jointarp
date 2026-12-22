@@ -46,7 +46,7 @@ export function ModuleCardList({ catalog, loading, title }: ModuleCardListProps)
           {catalog.message}
         </p>
       ) : null}
-      {loading ? <HomeCatalogSkeleton /> : null}
+      {loading && !catalog ? <HomeCatalogSkeleton /> : null}
       {catalog?.status === "success" && !loading && !catalog.modules.length ? (
         <div className="border-border text-muted-foreground flex flex-col items-center gap-3 rounded-2xl border border-dashed py-16 text-sm">
           <BookOpen className="size-6" strokeWidth={1.6} />
@@ -151,8 +151,8 @@ export function HomeCatalogSkeleton() {
     <div className={gridClassName} aria-label="正在读取模组">
       {Array.from({ length: 3 }, (_, index) => (
         <div key={index}>
-          <div className="bg-muted/60 aspect-video animate-pulse rounded-xl" />
-          <div className="bg-muted/60 mt-3 h-4 w-2/3 animate-pulse rounded" />
+          <div className="bg-muted/60 aspect-video rounded-xl" />
+          <div className="bg-muted/60 mt-3 h-4 w-2/3 rounded" />
         </div>
       ))}
     </div>

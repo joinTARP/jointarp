@@ -1,10 +1,25 @@
 import type { Character } from "@jointarp/module/character";
 import type { ModuleDocument } from "@shared/desktop-api";
-import { createContext, lazy, Suspense, useContext, type ReactNode } from "react";
+import { createContext, lazy, Suspense, useContext, useEffect, type ReactNode } from "react";
 
 import { DocumentImageScope } from "../modules/document-image";
 
-const LiveRoomDocument = lazy(() => import("./room-document-loader"));
+let roomDocumentLoaderModule: Promise<typeof import("./room-document-loader")> | undefined;
+
+function loadRoomDocumentLoader() {
+  roomDocumentLoaderModule ??= import("./room-document-loader").catch((error: unknown) => {
+    roomDocumentLoaderModule = undefined;
+    throw error;
+  });
+  return roomDocumentLoaderModule;
+}
+
+/** 进入房间即预热文档计算挂载器，避免首次打开详情或角色卡撞上 Suspense 闪烁。 */
+export function preloadRoomDocumentLoader() {
+  void loadRoomDocumentLoader().catch(() => {});
+}
+
+const LiveRoomDocument = lazy(loadRoomDocumentLoader);
 
 export const RoomDocumentContext = createContext<string | undefined>(undefined);
 export function useRoomDocumentId(): string | undefined {
@@ -37,6 +52,9 @@ export function RoomDocumentScope({
   debug?: boolean;
   children: ReactNode;
 }) {
+  useEffect(() => {
+    if (!debug) preloadRoomDocumentLoader();
+  }, [debug]);
   return (
     <DocumentImageScope scope={`room:${roomId}`}>
       <RoomDocumentContext.Provider value={debug ? undefined : roomId}>

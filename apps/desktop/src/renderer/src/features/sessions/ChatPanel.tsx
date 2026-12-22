@@ -10,6 +10,7 @@ import {
   useCallback,
   useEffect,
   useImperativeHandle,
+  useLayoutEffect,
   useMemo,
   useRef,
   useState,
@@ -23,7 +24,7 @@ import { speechPlayer, useSpeech } from "../tts/use-speech";
 import { CharacterCardDialog } from "./CharacterCardDialog";
 import { chatTimeline } from "./chat-timeline";
 import { ChatComposer } from "./ChatComposer";
-import { MessageEntry } from "./ChatMessageEntry";
+import { MessageEntry, waitForChatMarkdown } from "./ChatMessageEntry";
 import { ChatMessageList, type ChatMessageListHandle } from "./ChatMessageList";
 import { DiceCard } from "./DiceCard";
 import { errorMessage, type GameClient } from "./game-client";
@@ -183,7 +184,7 @@ function RoomChat({
   }, [roles, party.data]);
   const npcViews = useRoomNpcDocuments(roomId, messages, session.documents, speechPlayerNames);
   const resolveNpcPortrait = useMemo(() => createNpcPortraitResolver(npcViews), [npcViews]);
-  const timeline = useMemo(() => chatTimeline(messages, showReasoning), [messages, showReasoning]);
+  const timeline = useMemo(() => chatTimeline(messages), [messages]);
   const onBottomChange = useCallback(
     (atBottom: boolean) => {
       bottom.current = atBottom;
@@ -223,13 +224,46 @@ function RoomChat({
     for (const id of roleMap.keys()) ids.add(id);
     return ids;
   }, [mentionTargets.data, player?.id, roleMap]);
-  const [dockHeight, setDockHeight] = useState(0);
-  const dockRef = useCallback((node: HTMLDivElement | null) => {
-    if (!node) return;
-    const observer = new ResizeObserver(() => setDockHeight(node.offsetHeight));
-    observer.observe(node);
-    return () => observer.disconnect();
+  const dockNode = useRef<HTMLDivElement | null>(null);
+  const trayNode = useRef<HTMLDivElement | null>(null);
+  // 底部常驻预留单行贴顶托盘高度（待提交条/队友思考提示），滑出与收回期间列表占位保持恒定零抖动。
+  const syncDockHeight = useCallback(() => {
+    const dockHeight = dockNode.current?.getBoundingClientRect().height ?? 0;
+    // trayNode 顶部有 pt-4 (16px) 给阴影留白；composerDock 自身含 12px 顶部渐隐区，扣除后对齐实际高度。
+    const trayHeight = Math.max(0, (trayNode.current?.getBoundingClientRect().height ?? 0) - 16);
+    const reserve = dockHeight > 0 ? Math.max(36, trayHeight - 12) : 0;
+    messageList.current?.setBottomInset(dockHeight + reserve);
   }, []);
+  const dockRef = useCallback(
+    (node: HTMLDivElement | null) => {
+      dockNode.current = node;
+      if (!node) return;
+      syncDockHeight();
+      const observer = new ResizeObserver(syncDockHeight);
+      observer.observe(node);
+      return () => {
+        observer.disconnect();
+        if (dockNode.current === node) dockNode.current = null;
+      };
+    },
+    [syncDockHeight],
+  );
+  const trayRef = useCallback(
+    (node: HTMLDivElement | null) => {
+      trayNode.current = node;
+      if (!node) return;
+      syncDockHeight();
+      const observer = new ResizeObserver(syncDockHeight);
+      observer.observe(node);
+      return () => {
+        observer.disconnect();
+        if (trayNode.current === node) trayNode.current = null;
+      };
+    },
+    [syncDockHeight],
+  );
+  // 直接同步底部占位节点，输入区托盘动画期间不触发 React 重渲染，与绘制同帧贴合。
+  useLayoutEffect(syncDockHeight);
 
   const announcedView = useRef(false);
   const onGateChangeRef = useRef(onGateChange);
@@ -267,19 +301,31 @@ function RoomChat({
       message.kind === "scripted" || (message.kind === "card" && message.card.type !== "ready"),
   );
   const showLobby = !storyStarted && (readyCard !== undefined || (prelude && !ready));
+  const [markdownReady, setMarkdownReady] = useState(false);
+  useEffect(() => {
+    let active = true;
+    void waitForChatMarkdown().then(() => {
+      if (active) setMarkdownReady(true);
+    });
+    return () => {
+      active = false;
+    };
+  }, []);
+  const needMarkdown = !showLobby && messages.length > 0;
+  const contentReady = viewReady && (!needMarkdown || markdownReady);
   useComposerFocus(
     composer.mentionField,
-    active && viewReady && !showLobby,
+    active && contentReady && !showLobby,
     composer.toggleChatOnly,
   );
   useEffect(() => {
     onGateChangeRef.current?.(showLobby);
-    if (viewReady && !announcedView.current) {
+    if (contentReady && !announcedView.current) {
       announcedView.current = true;
       onViewReadyRef.current?.(showLobby);
     }
     return () => onGateChangeRef.current?.(false);
-  }, [showLobby, viewReady]);
+  }, [showLobby, contentReady]);
 
   return (
     <PlayerRolesContext.Provider value={roleMap}>
@@ -320,7 +366,7 @@ function RoomChat({
             <ReadyLobby module={module} message={readyCard} roomId={roomId} playerId={player?.id} />
           </>
         ) : (
-          <div className="motion-safe:animate-in motion-safe:fade-in relative flex min-h-0 min-w-0 flex-1 flex-col motion-safe:duration-500">
+          <div className="relative flex min-h-0 min-w-0 flex-1 flex-col">
             <ChatMessageList
               ref={messageList}
               entries={timeline}
@@ -329,7 +375,6 @@ function RoomChat({
               onLoadOlder={() => void loadOlder()}
               onBottomChange={onBottomChange}
               unread={unread}
-              bottomInset={dockHeight}
               emptyState={
                 !messages.length ? (
                   <div className="flex min-h-72 flex-col items-center justify-center py-16 text-center">
@@ -388,7 +433,7 @@ function RoomChat({
               speech={speech}
               mentions={mentions}
               dockRef={dockRef}
-              showReasoning={showReasoning}
+              trayRef={trayRef}
               relay={
                 relayActive
                   ? {
