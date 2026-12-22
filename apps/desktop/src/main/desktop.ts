@@ -1,6 +1,7 @@
 import { isAbsolute, join } from "node:path";
 
-import { ChatService, createHybridRuntime } from "@jointarp/core/node";
+import { createHybridRuntime } from "@jointarp/core/node/agent/hybrid-runtime";
+import { ChatService } from "@jointarp/core/node/game/chat-service";
 import { narrationGapMs } from "@jointarp/core/shared/narration";
 import { modulePreviewHash } from "@jointarp/module-cli/commands";
 import { parseModuleImportLink } from "@shared/module-import";

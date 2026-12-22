@@ -8,10 +8,10 @@ import {
   restQuatFor,
   rotateVecByQuat,
   sampleDieFrame,
-  simulateThrow,
   trayBoundsFor,
   type DieSpec,
 } from "./dice-physics";
+import { simulateThrow } from "./dice-physics-sim";
 import { dieFor, faceLabelsFor } from "./DiceTray";
 
 test("d6 停稳时只在 front face 显示真实结果", () => {

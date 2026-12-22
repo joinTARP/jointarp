@@ -74,7 +74,8 @@ async function copyDependency(name: string, from: string) {
     filter: (source) => {
       const relative = source.slice(directory.length + 1).replaceAll("\\", "/");
       if (relative === "node_modules" || relative.startsWith("node_modules/")) return false;
-      return !/^(src|deps|test|tests|benchmark)(\/|$)/u.test(relative);
+      if (/^(src|deps|test|tests|benchmark)(\/|$)/u.test(relative)) return false;
+      return !/\.(?:map|d\.[cm]?ts)$/u.test(relative);
     },
   });
   if (name === "node-datachannel") {
@@ -104,14 +105,15 @@ async function copyDependency(name: string, from: string) {
     }
   }
 }
-await copyDependency("quickjs-emscripten", root);
+await copyDependency("quickjs-emscripten-core", root);
+await copyDependency("@jitl/quickjs-wasmfile-release-sync", root);
 await copyDependency("node-datachannel", root);
 const smoke = await Bun.build({
   entrypoints: [join(root, "scripts/runtime-smoke.ts")],
   outdir: join(root, "out/runtime"),
   naming: "smoke.js",
   target: "bun",
-  external: ["quickjs-emscripten", "node-datachannel"],
+  external: ["quickjs-emscripten-core", "@jitl/quickjs-wasmfile-release-sync", "node-datachannel"],
 });
 if (!smoke.success) throw new AggregateError(smoke.logs, "分发运行时验收程序构建失败");
 
@@ -159,6 +161,10 @@ if (mode === "dev") {
       "build",
       `--env=${mode === "dist" ? "stable" : "dev"}`,
     ],
-    { ...process.env, TARP_BUILD_CHANNEL: mode === "dist" ? "stable" : "dev" },
+    {
+      ...process.env,
+      TARP_BUILD_CHANNEL: mode === "dist" ? "stable" : "dev",
+      TARP_MINIFY_MAIN: "1",
+    },
   );
 }

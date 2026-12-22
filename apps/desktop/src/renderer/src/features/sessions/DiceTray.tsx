@@ -28,7 +28,6 @@ import {
   rotateVecByQuat,
   sampleDieFrame,
   scale,
-  simulateThrow,
   sub,
   supportHeightFor,
   trayBoundsFor,
@@ -59,6 +58,24 @@ interface Ripple {
   started: number;
   strength: number;
   kind: "floor" | "wall" | "die";
+}
+
+type DiceSimModule = typeof import("./dice-physics-sim");
+let loadedDiceSim: DiceSimModule | null = null;
+let loadingDiceSim: Promise<DiceSimModule> | null = null;
+
+function preloadDiceSim(): Promise<DiceSimModule> {
+  if (loadedDiceSim) return Promise.resolve(loadedDiceSim);
+  loadingDiceSim ??= import("./dice-physics-sim")
+    .then((mod) => {
+      loadedDiceSim = mod;
+      return mod;
+    })
+    .catch((error) => {
+      loadingDiceSim = null;
+      throw error;
+    });
+  return loadingDiceSim;
 }
 
 export const DiceTray = memo(function DiceTray({
@@ -116,8 +133,9 @@ export const DiceTray = memo(function DiceTray({
     const specs = createSpecs(sides, count, values);
     const meshes = specs.map((spec) => rawMeshFor(spec.sides));
     const preference = window.matchMedia("(prefers-reduced-motion: reduce)");
-    const started = performance.now();
+    let started = performance.now();
 
+    let disposed = false;
     let frame = 0;
     let settledSent = false;
     let dark = false;
@@ -125,11 +143,15 @@ export const DiceTray = memo(function DiceTray({
     let height = 0;
     let tray: TrayBounds = trayBoundsFor(320, 136, specs.length);
     let sim: ThrowSimulation | null = null;
+    let simLoading = false;
     let nextImpactIdx = 0;
     const ripples: Ripple[] = [];
     let shakeEnergy = 0;
     let shakeDirX = 0;
     let shakeDirY = 0;
+
+    // 仅当界面出现待掷/摇骰骰子时预热 cannon-es，避免未掷骰房间加载 79 KB 物理引擎。
+    if (phase === "waiting" || phase === "shaking") void preloadDiceSim();
 
     const getStaticSettled = (): SettledDieState[] => {
       if (
@@ -153,14 +175,34 @@ export const DiceTray = memo(function DiceTray({
     };
 
     const prepareThrow = () => {
-      const entrySide = resolveEntrySide();
-      sim = simulateThrow(specs, tray, {
-        entrySide,
-        releaseDelay: HAND_RELEASE_DELAY_SEC,
+      if (loadedDiceSim) {
+        const entrySide = resolveEntrySide();
+        sim = loadedDiceSim.simulateThrow(specs, tray, {
+          entrySide,
+          releaseDelay: HAND_RELEASE_DELAY_SEC,
+        });
+        nextImpactIdx = 0;
+        ripples.length = 0;
+        shakeEnergy = 0;
+        return;
+      }
+      if (simLoading) return;
+      simLoading = true;
+      void preloadDiceSim().then((mod) => {
+        simLoading = false;
+        if (disposed || sim) return;
+        const entrySide = resolveEntrySide();
+        sim = mod.simulateThrow(specs, tray, {
+          entrySide,
+          releaseDelay: HAND_RELEASE_DELAY_SEC,
+        });
+        started = performance.now();
+        nextImpactIdx = 0;
+        ripples.length = 0;
+        shakeEnergy = 0;
+        cancelAnimationFrame(frame);
+        frame = requestAnimationFrame(render);
       });
-      nextImpactIdx = 0;
-      ripples.length = 0;
-      shakeEnergy = 0;
     };
     const throwingStartPickup = pickupRef.current.progress;
     if (phase === "waiting") {
@@ -496,6 +538,7 @@ export const DiceTray = memo(function DiceTray({
     refresh();
 
     return () => {
+      disposed = true;
       wakeRef.current = null;
       cancelAnimationFrame(frame);
       container.style.transform = "";

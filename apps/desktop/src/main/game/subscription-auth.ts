@@ -1,12 +1,22 @@
 import { randomUUID } from "node:crypto";
 
-import { registerBunOAuthFlows } from "@earendil-works/pi-ai/bun-oauth";
 import type { ModelRuntime } from "@jointarp/core/node/agent/models";
 
 import { createSerialQueue } from "../serial-queue";
 
-// 桌面主进程会被 Bun 打包，pi 的变量路径动态导入无法随包发布。
-registerBunOAuthFlows();
+// 桌面主进程会被 Bun 打包，pi 的变量路径动态导入无法随包发布；按需惰性注册避免冷启动加载。
+let oauthFlowsPromise: Promise<void> | undefined;
+export function ensureBunOAuthFlows(): Promise<void> {
+  oauthFlowsPromise ??= import("@earendil-works/pi-ai/bun-oauth")
+    .then(({ registerBunOAuthFlows }) => {
+      registerBunOAuthFlows();
+    })
+    .catch((error) => {
+      oauthFlowsPromise = undefined;
+      throw error;
+    });
+  return oauthFlowsPromise;
+}
 
 const providerId = "openai-codex";
 
@@ -29,6 +39,7 @@ export class SubscriptionAuth {
     private onAuthChanged?: () => void,
   ) {}
   async status() {
+    await ensureBunOAuthFlows();
     return {
       ...this.state,
       connected: (await (await this.models()).listCredentials()).some(
@@ -41,6 +52,7 @@ export class SubscriptionAuth {
   }
   private async startLogin(method: "browser" | "device_code") {
     await this.cancelLogin();
+    await ensureBunOAuthFlows();
     const id = randomUUID();
     const controller = new AbortController();
     this.state = { status: "pending", id, message: "正在打开浏览器…" };
@@ -127,6 +139,7 @@ export class SubscriptionAuth {
   }
   logout() {
     return this.serial(async () => {
+      await ensureBunOAuthFlows();
       await this.cancelLogin();
       await (await this.models()).logout(providerId);
       this.onAuthChanged?.();

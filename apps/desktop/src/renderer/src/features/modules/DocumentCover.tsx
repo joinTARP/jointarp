@@ -1,4 +1,4 @@
-import { imageAspectRatio, type ImageAspect } from "@jointarp/module/image-aspect";
+import { imageAspectRatio, type ImageAspect } from "@jointarp/module/image-aspect-ratio";
 import { cn } from "cn";
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
 

@@ -1,7 +1,7 @@
 import { z } from "zod";
 
 import type { OnlineStage } from "../../shared/online-progress";
-import { NativePeer, type PeerSignal } from "./native-peer";
+import type { NativePeer, PeerSignal } from "./native-peer";
 
 const credentialSchema = z.object({
   code: z.string().regex(/^\d{6}$/),
@@ -419,7 +419,7 @@ export class Coordinator {
                 if (welcome.approved) {
                   if (!this.ice.length) await this.loadIce(!reconnect);
                   if (this.stopped || this.socket !== socket) return;
-                  this.makePeer("host");
+                  await this.makePeer("host", socket);
                 } else {
                   this.onProgress?.("waiting");
                 }
@@ -432,7 +432,7 @@ export class Coordinator {
             } else if (data.type === "approved" && !this.host) {
               if (!this.ice.length) await this.loadIce();
               if (this.stopped || this.socket !== socket) return;
-              this.makePeer("host");
+              await this.makePeer("host", socket);
             } else if (data.type === "signal") {
               const from = typeof data.from === "string" ? data.from : undefined;
               const peer = from ? this.peers.get(from) : undefined;
@@ -508,13 +508,17 @@ export class Coordinator {
         await this.http(`/v1/rooms/${this.code}/decision`, "POST", { peerId: id, approve: false });
       return;
     }
-    this.makePeer(id);
+    await this.makePeer(id, this.socket);
     // 这里只放行加密握手；游戏准入仍需房主在 P2P 内审批并验证身份。
     if (pending)
       await this.http(`/v1/rooms/${this.code}/decision`, "POST", { peerId: id, approve: true });
   }
-  private makePeer(id: string) {
+  private async makePeer(id: string, expectedSocket?: WebSocket) {
     if (this.peers.has(id)) return;
+    if (this.peers.size >= 16) throw new CoordinatorError("房间连接已满");
+    const { NativePeer } = await import("./native-peer");
+    if (this.stopped || (expectedSocket && this.socket !== expectedSocket) || this.peers.has(id))
+      return;
     if (this.peers.size >= 16) throw new CoordinatorError("房间连接已满");
     const peer = new NativePeer({
       initiator: !this.host,

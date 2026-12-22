@@ -3,6 +3,8 @@ import { cn } from "cn";
 import { ChevronLeft, ChevronRight, X } from "lucide-react";
 import {
   createContext,
+  lazy,
+  Suspense,
   useCallback,
   useContext,
   useEffect,
@@ -13,9 +15,8 @@ import {
   type ReactNode,
   type RefObject,
 } from "react";
-import { PhotoSlider } from "react-photo-view";
 
-import "react-photo-view/dist/react-photo-view.css";
+const ImagePreviewSlider = lazy(() => import("./ImagePreviewSlider"));
 
 interface PreviewImage {
   readonly key: string;
@@ -139,21 +140,17 @@ function ImagePreviewContent({
         >
           <Dialog.Title className="sr-only">{selected?.alt || "图片预览"}</Dialog.Title>
           {portalContainer ? (
-            <PhotoSlider
-              images={images}
-              index={index}
-              visible={open}
-              onIndexChange={changeIndex}
-              onClose={() => actionsRef.current?.close()}
-              afterClose={() => actionsRef.current?.unmount()}
-              portalContainer={portalContainer}
-              loop
-              maskOpacity={0.92}
-              bannerVisible={false}
-              className="z-0!"
-              photoWrapClassName="[clip-path:inset(3rem_0_0)]"
-              photoClassName="box-border object-contain! px-6 pt-20 pb-8 sm:px-12"
-            />
+            <Suspense fallback={null}>
+              <ImagePreviewSlider
+                images={images}
+                index={index}
+                visible={open}
+                onIndexChange={changeIndex}
+                onClose={() => actionsRef.current?.close()}
+                afterClose={() => actionsRef.current?.unmount()}
+                portalContainer={portalContainer}
+              />
+            </Suspense>
           ) : null}
           <div className="absolute inset-x-0 top-0 z-10 flex h-12 items-center justify-between gap-4 bg-black/90 px-4 text-sm text-white">
             <span className="min-w-0 truncate" aria-live="polite">

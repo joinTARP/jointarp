@@ -2,13 +2,16 @@ import { setDocumentMediaVersion } from "@shared/document-media";
 import type { QueryClient } from "@tanstack/react-query";
 
 import { desktopOrpc, desktopRpc } from "../../desktop-rpc";
-import { localRoomModuleLoader } from "./local-room-module";
-import { roomConnection } from "./room-connection";
 
 export function refreshSyncedRoom(client: QueryClient, roomId: string, version: string) {
   setDocumentMediaVersion(`room:${roomId}`, version);
   setDocumentMediaVersion(`room-module:${roomId}`, version);
-  roomConnection(desktopRpc.game, roomId, localRoomModuleLoader).reconnect(true, true);
+  // 延迟加载 room-connection，避免首屏入口静态引入 @colyseus/schema 与文档计算 Worker 桥接。
+  void Promise.all([import("./room-connection"), import("./local-room-module")]).then(
+    ([{ roomConnection }, { localRoomModuleLoader }]) => {
+      roomConnection(desktopRpc.game, roomId, localRoomModuleLoader).reconnect(true, true);
+    },
+  );
   void client.invalidateQueries(desktopOrpc.sessions.load.queryOptions({ input: { id: roomId } }));
   void client.invalidateQueries(desktopOrpc.sessions.list.queryOptions());
   void client.invalidateQueries({ queryKey: desktopOrpc.sessions.module.source.key() });

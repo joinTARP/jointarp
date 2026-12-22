@@ -1,7 +1,7 @@
 import { useQuery } from "@tanstack/react-query";
 
 import { desktopOrpc } from "../../desktop-rpc";
-import { LanJoin, RecentJoinedRooms } from "../sessions/LanRoom";
+import { LanJoin, RecentJoinedRooms } from "../sessions/LanJoin";
 import { RoomList } from "../sessions/RoomList";
 import { ModuleCardList } from "./ModuleCardList";
 

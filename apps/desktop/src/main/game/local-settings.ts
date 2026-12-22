@@ -3,9 +3,8 @@ import { readFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
 
 import type { AuthContext, Model, Provider } from "@earendil-works/pi-ai";
-import { builtinProviders } from "@earendil-works/pi-ai/providers/all";
 import { discoverAcpModels, type AcpDiscoveredModel } from "@jointarp/core/node/agent/acp-client";
-import { ModelRuntime, InMemoryModelsStore } from "@jointarp/core/node/agent/models";
+import type { ModelRuntime } from "@jointarp/core/node/agent/models";
 import { createIdentityId } from "@jointarp/core/node/identity";
 import { structuredFile, StructuredFileError } from "@jointarp/core/node/storage/structured-file";
 import {
@@ -30,6 +29,7 @@ import {
   type StoredGameSettings,
 } from "../config/app-settings";
 import { createSerialQueue } from "../serial-queue";
+import { ensureBunOAuthFlows } from "./subscription-auth";
 
 export const ACP_PROVIDER_ID = "antigravity";
 export const GROK_PROVIDER_ID = "grok-build";
@@ -222,8 +222,8 @@ export class LocalGameSettings {
   private readonly configPath: string;
   private readonly modelsPath: string;
   private readonly authPath: string;
-  private readonly builtins = builtinProviders();
-  private readonly providerOptions: readonly { id: string; name: string }[];
+  private builtinsPromise?: Promise<readonly Provider[]>;
+  private providerOptionsCache?: readonly { id: string; name: string }[];
   private runtimePromise?: Promise<ModelRuntime>;
   private readonly serial = createSerialQueue();
   private readonly playerSerial = createSerialQueue();
@@ -246,15 +246,30 @@ export class LocalGameSettings {
     this.authPath = join(root, "auth.json");
     this.acpPresets = acpProviderPresets(options);
     this.acpPresetIds = new Set(this.acpPresets.map((preset) => preset.id));
-    this.providerOptions = [
-      ...this.builtins
-        .filter(
-          (provider) =>
-            provider.id !== "openai-codex" && provider.auth.apiKey && provider.getModels().length,
-        )
-        .map((provider) => ({ id: provider.id, name: provider.name })),
-      ...this.acpPresets.map(({ id, name }) => ({ id, name })),
-    ];
+  }
+  private loadBuiltins(): Promise<readonly Provider[]> {
+    this.builtinsPromise ??= import("@earendil-works/pi-ai/providers/all")
+      .then(({ builtinProviders }) => builtinProviders())
+      .catch((error) => {
+        this.builtinsPromise = undefined;
+        throw error;
+      });
+    return this.builtinsPromise;
+  }
+  private async loadProviderOptions(): Promise<readonly { id: string; name: string }[]> {
+    if (!this.providerOptionsCache) {
+      const builtins = await this.loadBuiltins();
+      this.providerOptionsCache = [
+        ...builtins
+          .filter(
+            (provider) =>
+              provider.id !== "openai-codex" && provider.auth.apiKey && provider.getModels().length,
+          )
+          .map((provider) => ({ id: provider.id, name: provider.name })),
+        ...this.acpPresets.map(({ id, name }) => ({ id, name })),
+      ];
+    }
+    return this.providerOptionsCache;
   }
   private modelsFile() {
     return structuredFile(this.modelsPath, {
@@ -283,15 +298,20 @@ export class LocalGameSettings {
   }
   private baseRuntime(): Promise<ModelRuntime> {
     if (!this.runtimePromise) {
-      this.runtimePromise = ModelRuntime.create({
-        authPath: this.authPath,
-        modelsPath: this.modelsPath,
-        modelsStore: new InMemoryModelsStore(),
-        allowModelNetwork: false,
-        refreshOnCreate: false,
-      })
-        .then((runtime) => {
-          for (const provider of this.builtins)
+      this.runtimePromise = Promise.all([
+        import("@jointarp/core/node/agent/models"),
+        this.loadBuiltins(),
+        ensureBunOAuthFlows(),
+      ])
+        .then(async ([{ ModelRuntime, InMemoryModelsStore }, builtins]) => {
+          const runtime = await ModelRuntime.create({
+            authPath: this.authPath,
+            modelsPath: this.modelsPath,
+            modelsStore: new InMemoryModelsStore(),
+            allowModelNetwork: false,
+            refreshOnCreate: false,
+          });
+          for (const provider of builtins)
             if (provider.auth.apiKey) runtime.registerNativeProvider(desktopProvider(provider));
           for (const agent of this.acpPresets) {
             this.acpFastModels.set(agent.id, new Set());
@@ -496,8 +516,8 @@ export class LocalGameSettings {
       this.load(),
       models ?? this.loadModels(),
     ]);
-    const stored = await runtime.listCredentials();
-    const builtinIds = new Set(this.builtins.map((provider) => provider.id));
+    const [stored, builtins] = await Promise.all([runtime.listCredentials(), this.loadBuiltins()]);
+    const builtinIds = new Set(builtins.map((provider) => provider.id));
     const providers = runtime
       .getProviders()
       .filter(
@@ -555,8 +575,9 @@ export class LocalGameSettings {
     }
     return result;
   }
-  providers() {
-    return Promise.resolve(this.providerOptions.map((item) => ({ ...item })));
+  async providers() {
+    const options = await this.loadProviderOptions();
+    return options.map((item) => ({ ...item }));
   }
   async player() {
     const configFingerprint = await fileFingerprint(this.configPath);
@@ -752,7 +773,8 @@ export class LocalGameSettings {
           throw new ORPCError("BAD_REQUEST", { message: `本机未检测到可用的 ${managed.name} CLI` });
         return this.publicSettings(models);
       }
-      const builtin = this.builtins.find((provider) => provider.id === parsed.provider);
+      const builtins = await this.loadBuiltins();
+      const builtin = builtins.find((provider) => provider.id === parsed.provider);
       if (parsed.custom ? Boolean(builtin) : !builtin?.auth.apiKey)
         throw new ORPCError("BAD_REQUEST", {
           message: parsed.custom

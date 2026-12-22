@@ -63,6 +63,7 @@ import { steeringBatchSchema, steeringCustomType } from "./steering-batch";
 
 export interface PiRuntimeOptions {
   readonly modelRuntime: () => Promise<ModelRuntime>;
+  readonly sessions?: PiSessionCache;
 }
 
 export function supportsFastServiceTier(api: string): boolean {
@@ -257,7 +258,7 @@ export function roomResources(
 }
 
 export function createPiRuntime(options: PiRuntimeOptions): Runtime {
-  const sessions = new PiSessionCache();
+  const sessions = options.sessions ?? new PiSessionCache();
   return {
     history: new PiHistory(sessions),
     closeRoom: (roomDirectory) => sessions.closeRoom(roomDirectory),

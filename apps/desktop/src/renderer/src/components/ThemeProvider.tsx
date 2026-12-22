@@ -1,4 +1,4 @@
-import { appThemeStorageKey, appThemes, defaultAppTheme, type AppTheme } from "@shared/app-config";
+import { appThemeStorageKey, appThemes, defaultAppTheme, type AppTheme } from "@shared/app-theme";
 import { ThemeProvider as NextThemeProvider, useTheme as useNextTheme } from "next-themes";
 import { useEffect, useRef, type ReactNode } from "react";
 
