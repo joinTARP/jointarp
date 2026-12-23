@@ -1,5 +1,10 @@
 name: 安装仓库开发环境
 description: 安装根级 packageManager 指定的 Bun 和 workspace 依赖
+inputs:
+  install-linux-webview:
+    description: 是否在 Linux 上安装桌面打包与验收所需的系统 WebView 依赖
+    required: false
+    default: "false"
 runs:
   using: composite
   steps:
@@ -47,7 +52,7 @@ runs:
         SIMPLE_GIT_HOOKS: "0"
       run: bun install --frozen-lockfile
     - name: 安装 Linux 系统 WebView 依赖
-      if: runner.os == 'Linux'
+      if: inputs.install-linux-webview == 'true' && runner.os == 'Linux'
       shell: bash
       run: |
         sudo apt-get update

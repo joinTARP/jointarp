@@ -54,6 +54,8 @@ jobs:
         with:
           persist-credentials: false
       - uses: ./.github/actions/setup
+        with:
+          install-linux-webview: "true"
       - name: 校验 tag 与桌面版本
         if: github.ref_type == 'tag'
         run: |

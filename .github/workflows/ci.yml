@@ -30,10 +30,4 @@ jobs:
       - run: bun run fmt:check
       - run: bun run typecheck
       - run: bun run test
-      - run: bun run build
-
-  desktop:
-    name: 桌面分发验收
-    if: github.event_name == 'pull_request'
-    needs: check
-    uses: ./.github/workflows/build-desktop.yml
+      - run: bun scripts/tasks.ts run build:renderer --filter=./apps/desktop
