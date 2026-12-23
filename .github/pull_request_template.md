@@ -10,7 +10,4 @@
 
 ## 验证
 
-- [ ] `bun run fmt:check`
-- [ ] `bun run typecheck`
-- [ ] `bun run test`
 - [ ] 如有界面或发布相关改动，补充手动验收说明
