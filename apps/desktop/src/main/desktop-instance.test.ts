@@ -23,7 +23,10 @@ test("重复启动只唤醒原实例并传递预览路径，关闭后允许重�
       ),
       null,
     );
-    const request = { kind: "import" as const, url: "tarp://import?repository=author%2Frepo" };
+    const request = {
+      kind: "import" as const,
+      url: `tarp://import?repository=author%2Frepo&version=1.2.3&sha256=${"a".repeat(64)}`,
+    };
     assert.equal(
       await acquireDesktopInstance(directory, request, () => assert.fail("不应创建第二实例")),
       null,

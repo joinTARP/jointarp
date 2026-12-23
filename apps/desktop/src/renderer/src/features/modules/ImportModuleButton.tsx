@@ -1,5 +1,5 @@
 import { useMutation, useQuery } from "@tanstack/react-query";
-import { FileArchive, Folder, FolderInput, GitBranch, LoaderCircle } from "lucide-react";
+import { FileArchive, Folder, FolderInput, LoaderCircle } from "lucide-react";
 import { useState } from "react";
 
 import { Button } from "../../components/ui/button";
@@ -10,38 +10,27 @@ import {
   DialogHeader,
   DialogTitle,
 } from "../../components/ui/dialog";
-import { Field, FieldError, FieldLabel, Form, FieldDescription } from "../../components/ui/form";
-import { Input } from "../../components/ui/input";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "../../components/ui/tabs";
 import { desktopOrpc, desktopRpc, queryClient } from "../../desktop-rpc";
 
-type ImportSource = { kind: "zip" | "folder" } | { kind: "git"; url: string };
+type ImportSource = { kind: "tarp" | "zip" | "folder" };
 
 export function ImportModuleButton({ directory }: { directory?: string }) {
   const [open, setOpen] = useState(false);
-  const [sourceKind, setSourceKind] = useState<ImportSource["kind"]>("zip");
-  const [url, setUrl] = useState("");
+  const [sourceKind, setSourceKind] = useState<ImportSource["kind"]>("tarp");
   const [importedName, setImportedName] = useState<string | null>(null);
   const importer = useMutation({
-    mutationFn: async (source: ImportSource) =>
-      source.kind === "git"
-        ? await desktopRpc.modules.importGit({ url: source.url })
-        : await desktopRpc.modules.importLocal(source),
-    onSuccess: async (module, source) => {
-      if (source.kind !== "git" && !module) return;
-      if (!module) {
-        setOpen(false);
-        return;
-      }
+    mutationFn: (source: ImportSource) => desktopRpc.modules.importLocal(source),
+    onSuccess: async (module) => {
+      if (!module) return;
       setImportedName(module.name);
       await queryClient.invalidateQueries(desktopOrpc.modules.list.queryOptions());
       setOpen(false);
-      setUrl("");
     },
   });
   const importState = useQuery({
     ...desktopOrpc.modules.importState.queryOptions(),
-    enabled: importer.isPending && importer.variables?.kind !== "git",
+    enabled: importer.isPending,
     staleTime: 0,
     refetchInterval: 250,
   });
@@ -81,7 +70,7 @@ export function ImportModuleButton({ directory }: { directory?: string }) {
           <DialogHeader>
             <DialogTitle>导入模组</DialogTitle>
             <DialogDescription>
-              选择 ZIP、文件夹或 Git 仓库，将模组保存到你的模组库。
+              选择 .tarp 模组包、ZIP 或文件夹，将模组保存到你的模组库。
             </DialogDescription>
           </DialogHeader>
           <Tabs
@@ -93,6 +82,10 @@ export function ImportModuleButton({ directory }: { directory?: string }) {
             }}
           >
             <TabsList className="w-full" aria-label="模组导入方式">
+              <TabsTrigger value="tarp" disabled={importer.isPending}>
+                <FileArchive aria-hidden="true" />
+                .tarp
+              </TabsTrigger>
               <TabsTrigger value="zip" disabled={importer.isPending}>
                 <FileArchive aria-hidden="true" />
                 ZIP
@@ -101,32 +94,35 @@ export function ImportModuleButton({ directory }: { directory?: string }) {
                 <Folder aria-hidden="true" />
                 文件夹
               </TabsTrigger>
-              <TabsTrigger value="git" disabled={importer.isPending}>
-                <GitBranch aria-hidden="true" />
-                Git
-              </TabsTrigger>
             </TabsList>
-            <TabsContent value="zip" className="space-y-4 pt-3">
-              <p className="text-muted-foreground text-sm leading-6">
-                选择一份模组 ZIP。支持直接打包模组内容，或在外层保留模组文件夹。
-              </p>
-              <Button
-                className="w-full"
-                disabled={importer.isPending}
-                onClick={() => importer.mutate({ kind: "zip" })}
-              >
-                {importing ? (
-                  <LoaderCircle className="size-4 animate-spin" aria-hidden="true" />
-                ) : (
-                  <FileArchive className="size-4" aria-hidden="true" />
-                )}
-                {importing
-                  ? "正在导入并校验…"
-                  : importer.isPending
-                    ? "请选择 ZIP 文件…"
-                    : "选择 ZIP 文件并导入"}
-              </Button>
-            </TabsContent>
+            {(["tarp", "zip"] as const).map((kind) => {
+              const label = kind === "tarp" ? ".tarp 模组包" : "ZIP 文件";
+              return (
+                <TabsContent key={kind} value={kind} className="space-y-4 pt-3">
+                  <p className="text-muted-foreground text-sm leading-6">
+                    {kind === "tarp"
+                      ? "选择下载好的 .tarp 模组包。每个版本单独安装。"
+                      : "支持直接打包模组内容，或在外层保留模组文件夹。"}
+                  </p>
+                  <Button
+                    className="w-full"
+                    disabled={importer.isPending}
+                    onClick={() => importer.mutate({ kind })}
+                  >
+                    {importing ? (
+                      <LoaderCircle className="size-4 animate-spin" aria-hidden="true" />
+                    ) : (
+                      <FileArchive className="size-4" aria-hidden="true" />
+                    )}
+                    {importing
+                      ? "正在导入并校验…"
+                      : importer.isPending
+                        ? `请选择${label}…`
+                        : `选择${label}并导入`}
+                  </Button>
+                </TabsContent>
+              );
+            })}
             <TabsContent value="folder" className="space-y-4 pt-3">
               <p className="text-muted-foreground text-sm leading-6">
                 选择包含 module.toml 或 module.json 的完整模组文件夹，也可以选择包含 module/
@@ -148,58 +144,6 @@ export function ImportModuleButton({ directory }: { directory?: string }) {
                     ? "请选择文件夹…"
                     : "选择文件夹并导入"}
               </Button>
-            </TabsContent>
-            <TabsContent value="git" className="pt-3">
-              <Form
-                className="space-y-4"
-                aria-busy={importer.isPending}
-                onSubmit={(event) => {
-                  event.preventDefault();
-                  if (url.trim() && !importer.isPending)
-                    importer.mutate({
-                      kind: "git",
-                      url: url.trim(),
-                    });
-                }}
-              >
-                <Field
-                  name="url"
-                  className="space-y-2 text-sm"
-                  validate={(value) =>
-                    String(value ?? "").trim() ? null : "请填写 Git 仓库地址。"
-                  }
-                >
-                  <FieldLabel>Git 仓库地址</FieldLabel>
-                  <Input
-                    autoFocus
-                    aria-required
-                    maxLength={2048}
-                    className="h-10"
-                    placeholder="https://github.com/作者/模组.git"
-                    value={url}
-                    disabled={importer.isPending}
-                    onChange={(event) => setUrl(event.target.value)}
-                  />
-                  <FieldDescription className="text-muted-foreground block text-xs leading-5">
-                    支持 HTTPS、SSH 地址；私有仓库使用本机已有的 Git 凭据。
-                  </FieldDescription>
-                  <FieldError />
-                </Field>
-                <p className="text-muted-foreground text-xs leading-5">
-                  导入默认分支的最新内容，仓库须在 module/
-                  中提供完整模组。同一仓库已导入时会询问是否替换，替换会丢弃本地修改。
-                </p>
-                <Button type="submit" className="w-full" disabled={importer.isPending}>
-                  {importer.isPending ? (
-                    <>
-                      <LoaderCircle className="size-4 animate-spin" aria-hidden="true" />
-                      正在下载并校验…
-                    </>
-                  ) : (
-                    "导入模组"
-                  )}
-                </Button>
-              </Form>
             </TabsContent>
           </Tabs>
           {directory ? (

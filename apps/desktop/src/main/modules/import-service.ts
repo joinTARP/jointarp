@@ -1,18 +1,19 @@
-import type {
-  GitImportRequest,
-  ModuleImportResult,
-  ModuleImportState,
+import {
+  type ModuleRelease,
+  type ModuleImportResult,
+  type ModuleImportState,
+  releasePackageUrl,
 } from "@shared/module-import";
 
-import { ExistingGitModuleError, importGitModule } from "./import-git-module";
+import { importModulePackage } from "./import-package";
 
-/** 任务留在宿主中，刷新页面不会丢失确认、进度或结果。 */
+/** 任务留在宿主中，刷新页面不会丢失进度或结果。 */
 export class ModuleImportService {
   private state: ModuleImportState = { id: 0, status: "idle" };
-  private request?: GitImportRequest;
+  private request?: ModuleRelease;
   constructor(
     private readonly directory: () => Promise<string>,
-    private readonly importGit = importGitModule,
+    private readonly importPackage = importModulePackage,
   ) {}
 
   get(): ModuleImportState {
@@ -20,21 +21,26 @@ export class ModuleImportService {
   }
 
   private available(): void {
-    if (["selecting", "running", "confirm"].includes(this.state.status)) {
+    if (["selecting", "running"].includes(this.state.status)) {
       this.state = { ...this.state, busyNotice: (this.state.busyNotice ?? 0) + 1 };
       throw new Error("正在导入模组，请稍后重试。");
     }
   }
 
-  start(request: GitImportRequest): void {
+  start(request: ModuleRelease): void {
     this.available();
     this.request = request;
-    this.state = { id: this.state.id + 1, status: "running", source: request.url, canRetry: true };
+    this.state = {
+      id: this.state.id + 1,
+      status: "running",
+      source: releasePackageUrl(request),
+      canRetry: true,
+    };
     void this.download();
   }
 
   report(error: unknown): void {
-    if (["selecting", "running", "confirm"].includes(this.state.status)) return;
+    if (["selecting", "running"].includes(this.state.status)) return;
     this.request = undefined;
     this.state = {
       id: this.state.id + 1,
@@ -43,43 +49,17 @@ export class ModuleImportService {
     };
   }
 
-  private async download(replacePath?: string): Promise<void> {
-    const request = this.request!;
+  private async download(): Promise<void> {
     try {
-      const result = await this.importGit(await this.directory(), {
-        url: request.url,
-        replacePath,
-      });
+      const result = await this.importPackage(await this.directory(), this.request!);
+      this.state = { ...this.state, status: "success", result };
+    } catch (error) {
       this.state = {
         ...this.state,
-        status: "success",
-        result,
-        existingPath: undefined,
-        message: undefined,
-        mismatch: Boolean(request.revision && request.revision !== result.revision),
+        status: "error",
+        message: error instanceof Error ? error.message : String(error),
       };
-    } catch (error) {
-      this.state =
-        error instanceof ExistingGitModuleError
-          ? { ...this.state, status: "confirm", existingPath: error.path, message: error.message }
-          : {
-              ...this.state,
-              status: "error",
-              message: error instanceof Error ? error.message : String(error),
-            };
     }
-  }
-
-  confirm(id: number, replace: boolean): void {
-    if (id !== this.state.id || this.state.status !== "confirm")
-      throw new Error("导入确认已失效。");
-    if (!replace) {
-      this.dismiss(id);
-      return;
-    }
-    const path = this.state.existingPath!;
-    this.state = { ...this.state, status: "running" };
-    void this.download(path);
   }
 
   retry(id: number): void {

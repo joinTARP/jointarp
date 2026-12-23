@@ -1,5 +1,5 @@
 import { lstat, mkdir, mkdtemp, readdir, rename, rm } from "node:fs/promises";
-import { basename, join, relative } from "node:path";
+import { join, relative } from "node:path";
 
 import { isMissingFile, withFileMutation } from "@jointarp/core/node/storage/file-queue";
 import { loadDocumentTypes } from "@jointarp/module/node/document-types";
@@ -34,23 +34,15 @@ export async function publishModule(
   directory: string,
   folderName: string,
   prepare: (staging: string) => Promise<string>,
-  options: { replace?: boolean } = {},
 ): Promise<{ path: string; name: string }> {
   await mkdir(directory, { recursive: true });
-  if (options.replace && (basename(folderName) !== folderName || [".", ".."].includes(folderName)))
-    throw new Error("替换目标必须是模组库中的直接子目录。");
-  // 已有仓库可能被用户改名，替换时必须保留真实目录名。
-  const destination = join(directory, options.replace ? folderName : moduleFolderName(folderName));
+  const destination = join(directory, moduleFolderName(folderName));
   return withFileMutation(destination, async () => {
-    const original = await lstat(destination, { bigint: true }).catch((error) => {
+    const original = await lstat(destination).catch((error) => {
       if (!isMissingFile(error)) throw error;
     });
-    if (options.replace && !original?.isDirectory())
-      throw new Error("替换目标已变化，请重新导入并确认。");
-    if (!options.replace && original)
-      throw new Error(`模组目录「${folderName}」已存在，请勿重复导入。`);
+    if (original) throw new Error(`模组目录「${folderName}」已存在，请勿重复导入。`);
     const staging = await mkdtemp(join(directory, ".module-import-"));
-    let preserveBackup = false;
     try {
       const ready = await prepare(staging);
       const content = await resolveModuleRoot(ready);
@@ -58,30 +50,10 @@ export async function publishModule(
         loadModuleMetadata(content),
         loadDocumentTypes(content),
       ]);
-      const backup = join(staging, "previous");
-      if (original) await rename(destination, backup);
-      try {
-        if (original) {
-          // 下载期间目录可能被换掉，核对实际移走的目录，避免删除同名的新内容。
-          const moved = await lstat(backup, { bigint: true });
-          if (moved.dev !== original.dev || moved.ino !== original.ino)
-            throw new Error("替换目标已变化，请重新导入并确认。");
-        }
-        await rename(ready, destination);
-      } catch (error) {
-        if (original) {
-          try {
-            await rename(backup, destination);
-          } catch {
-            preserveBackup = true;
-            throw new Error(`替换失败且无法自动恢复。原模组保留在：${backup}`);
-          }
-        }
-        throw error;
-      }
+      await rename(ready, destination);
       return { path: join(destination, relative(ready, content)), name: metadata.name };
     } finally {
-      if (!preserveBackup) await rm(staging, { recursive: true, force: true });
+      await rm(staging, { recursive: true, force: true });
     }
   });
 }
