@@ -1,5 +1,5 @@
 import { useReducedMotion } from "motion/react";
-import { useEffect, useMemo, useState, useSyncExternalStore } from "react";
+import { useEffect, useState, useSyncExternalStore } from "react";
 import type { Components } from "react-markdown";
 import { Streamdown } from "streamdown";
 
@@ -100,7 +100,7 @@ export function ChatMarkdown({
   streaming?: boolean;
   components?: Components;
 }) {
-  const renderers = useMemo(() => ({ ...typography, ...components }), [components]);
+  const renderers = { ...typography, ...components };
   const isClient = useSyncExternalStore(
     noopSubscribe,
     () => true,
@@ -123,13 +123,10 @@ export function ChatMarkdown({
   }, [streaming, tailActive, reducedMotion]);
 
   const animateTokens = isClient && !reducedMotion && (streaming || tailActive);
-  const split = useMemo(
-    () =>
-      animateTokens || everSplit
-        ? splitStableMarkdownPrefix(children)
-        : { stable: "", tail: children },
-    [animateTokens, everSplit, children],
-  );
+  const split =
+    animateTokens || everSplit
+      ? splitStableMarkdownPrefix(children)
+      : { stable: "", tail: children };
   if (animateTokens && split.stable && !everSplit) setEverSplit(true);
 
   if (split.stable) {

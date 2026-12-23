@@ -22,7 +22,7 @@ export default defineConfig({
     ],
   },
   plugins: [
-    react(),
+    react({ compiler: true }),
     tailwindcss(),
     {
       name: "renderer-production-csp",

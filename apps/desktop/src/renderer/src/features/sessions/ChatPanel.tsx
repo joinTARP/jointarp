@@ -9,6 +9,7 @@ import { BookOpen } from "lucide-react";
 import {
   useCallback,
   useEffect,
+  useEffectEvent,
   useImperativeHandle,
   useMemo,
   useRef,
@@ -150,6 +151,7 @@ function RoomChat({
   } = log;
   const profile = usePlayerProfile(reportError);
   const { player } = profile;
+  const playerId = player?.id;
   const party = useRoomCompanions(roomId);
   const relayActive = Boolean(
     party.data?.members.find((member) => member.id === player?.id)?.relay,
@@ -200,7 +202,7 @@ function RoomChat({
       party.dataUpdatedAt,
       lastPlayerSequence,
       findReadyCard(messages)?.revision ?? 0,
-      player?.id,
+      playerId,
       player?.nickname,
     ],
     queryFn: ({ signal }) => client.chat.mentionTargets({ roomId }, { signal }),
@@ -211,27 +213,25 @@ function RoomChat({
   const mentions = useMemo(
     () =>
       (mentionTargets.data ?? [])
-        .filter((target) => target.id !== player?.id)
+        .filter((target) => target.id !== playerId)
         .map((target) => ({ ...target, name: target.label })),
-    [mentionTargets.data, player?.id],
+    [mentionTargets.data, playerId],
   );
   const mentionTargetIds = useMemo(() => {
     if (!mentionTargets.data) return undefined;
     const ids = new Set<string>([HOST_MENTION_ID]);
-    if (player?.id) ids.add(player.id);
+    if (playerId) ids.add(playerId);
     for (const target of mentionTargets.data) ids.add(target.id);
     for (const id of roleMap.keys()) ids.add(id);
     return ids;
-  }, [mentionTargets.data, player?.id, roleMap]);
+  }, [mentionTargets.data, playerId, roleMap]);
   const onBottomInsetChange = useCallback((height: number) => {
     messageList.current?.setBottomInset(height);
   }, []);
 
   const announcedView = useRef(false);
-  const onGateChangeRef = useRef(onGateChange);
-  const onViewReadyRef = useRef(onViewReady);
-  onGateChangeRef.current = onGateChange;
-  onViewReadyRef.current = onViewReady;
+  const notifyGateChange = useEffectEvent((open: boolean) => onGateChange?.(open));
+  const notifyViewReady = useEffectEvent((lobby: boolean) => onViewReady?.(lobby));
   const composer = useChatComposer({
     roomId,
     client,
@@ -262,11 +262,12 @@ function RoomChat({
     },
     [retryMutate],
   );
+  const { convertToChat } = composer;
   const handleConvertToChat = useCallback(
     (id: string) => {
-      void composer.convertToChat(id);
+      void convertToChat(id);
     },
-    [composer.convertToChat],
+    [convertToChat],
   );
   const handleLoadOlder = useCallback(() => {
     void loadOlder();
@@ -368,12 +369,12 @@ function RoomChat({
     composer.toggleChatOnly,
   );
   useEffect(() => {
-    onGateChangeRef.current?.(showLobby);
+    notifyGateChange(showLobby);
     if (contentReady && !announcedView.current) {
       announcedView.current = true;
-      onViewReadyRef.current?.(showLobby);
+      notifyViewReady(showLobby);
     }
-    return () => onGateChangeRef.current?.(false);
+    return () => notifyGateChange(false);
   }, [showLobby, contentReady]);
 
   return (
