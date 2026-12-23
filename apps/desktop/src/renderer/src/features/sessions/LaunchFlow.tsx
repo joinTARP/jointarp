@@ -2,7 +2,7 @@ import type { LaunchAction, LaunchState } from "@jointarp/core/shared/launch";
 import type { RoomLaunchState } from "@jointarp/core/shared/room-state";
 import { ArrowLeft, ChevronLeft, ChevronRight, Plus, UserRound } from "lucide-react";
 import { AnimatePresence, motion, type Variants } from "motion/react";
-import { useEffect, useId, useRef, useState } from "react";
+import { useLayoutEffect, useEffect, useId, useRef, useState } from "react";
 
 import { Button } from "../../components/ui/button";
 import {
@@ -16,6 +16,7 @@ import {
 } from "../../components/ui/dialog";
 import { ScrollAreaPane } from "../../components/ui/scroll-area";
 import { desktopRpc as desktopClient } from "../../desktop-rpc";
+import { withCleanup } from "../../with-cleanup";
 import { DocumentCard } from "../modules/DocumentCard";
 import { CharacterPortrait } from "./CharacterPortrait";
 import { CharacterPreview } from "./CharacterPreview";
@@ -114,9 +115,11 @@ export function LaunchFlow({
     room: state.room,
     progress: state.progress,
   });
-  if (latest.current.roomId !== roomId)
-    latest.current = { roomId, room: state.room, progress: state.progress };
-  else latest.current = mergeLaunchCommandProgress(latest.current, roomId, state);
+  useLayoutEffect(() => {
+    if (latest.current.roomId !== roomId)
+      latest.current = { roomId, room: state.room, progress: state.progress };
+    else latest.current = mergeLaunchCommandProgress(latest.current, roomId, state);
+  });
   const mounted = useRef(true);
   useEffect(() => {
     mounted.current = true;
@@ -133,35 +136,40 @@ export function LaunchFlow({
     setBusy(true);
     setError("");
     const isCurrent = () => mounted.current && latest.current.roomId === roomId;
-    try {
-      const current = latest.current;
-      const next = await desktopClient.game.launch.advance({
-        roomId,
-        revision: current.progress.revision,
-        roomRevision: current.room.revision,
-        ...args,
-      });
-      if (!isCurrent()) return;
-      if (next) latest.current = mergeLaunchCommandProgress(latest.current, roomId, next);
-      return next;
-    } catch (error) {
-      if (!isCurrent()) return;
-      setError(error instanceof Error ? error.message : String(error));
-      try {
-        const fresh = await desktopClient.game.launch.get({ roomId });
-        if (isCurrent() && fresh)
-          latest.current = mergeLaunchCommandProgress(latest.current, roomId, fresh);
-      } catch {
-        // 保留操作错误；恢复读取不替玩家重放命令。
-      }
-      if (isCurrent()) onRefresh();
-      return undefined;
-    } finally {
-      if (isCurrent()) {
-        operation.current = false;
-        setBusy(false);
-      }
-    }
+    return withCleanup(
+      async () => {
+        try {
+          const current = latest.current;
+          const next = await desktopClient.game.launch.advance({
+            roomId,
+            revision: current.progress.revision,
+            roomRevision: current.room.revision,
+            ...args,
+          });
+          if (!isCurrent()) return;
+          if (next) latest.current = mergeLaunchCommandProgress(latest.current, roomId, next);
+          return next;
+        } catch (error) {
+          if (!isCurrent()) return;
+          setError(error instanceof Error ? error.message : String(error));
+          try {
+            const fresh = await desktopClient.game.launch.get({ roomId });
+            if (isCurrent() && fresh)
+              latest.current = mergeLaunchCommandProgress(latest.current, roomId, fresh);
+          } catch {
+            // 保留操作错误；恢复读取不替玩家重放命令。
+          }
+          if (isCurrent()) onRefresh();
+          return undefined;
+        }
+      },
+      () => {
+        if (isCurrent()) {
+          operation.current = false;
+          setBusy(false);
+        }
+      },
+    );
   }
   const selected = state.characters.find((c) => c.id === p.characterId);
   const pickedCharacter = selectedCharacterId ? selected : undefined;

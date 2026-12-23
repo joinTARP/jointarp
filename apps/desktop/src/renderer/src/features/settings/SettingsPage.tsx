@@ -1,6 +1,6 @@
 import { indexById, searchItems } from "@shared/query";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { Activity, useEffect, useMemo, useRef, useState } from "react";
+import { Activity, useEffect, useRef, useState } from "react";
 
 import { useTheme } from "../../components/ThemeProvider";
 import { ScrollAreaPane } from "../../components/ui/scroll-area";
@@ -89,7 +89,7 @@ export default function SettingsPage() {
       });
   }
 
-  const visibleGroups = useMemo(() => {
+  const visibleGroups = (() => {
     if (!searchQuery.trim()) return settingsNavGroups;
     return settingsNavGroups
       .map((group) => ({
@@ -138,8 +138,8 @@ export default function SettingsPage() {
         ),
       }))
       .filter((group) => group.items.length > 0);
-  }, [searchQuery]);
-  const themeById = useMemo(() => indexById(themeOptions), []);
+  })();
+  const themeById = indexById(themeOptions);
   const currentThemeLabel = (theme && themeById.get(theme)?.label) || "系统";
   const isDefaultModulesPath = modulesDirectory.data?.path === modulesDirectory.data?.defaultPath;
   async function invalidateModuleQueries() {

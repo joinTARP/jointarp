@@ -1,4 +1,4 @@
-import { useVirtualizer } from "@tanstack/react-virtual";
+import { useVirtualizer, type ReactVirtualizer } from "@tanstack/react-virtual";
 import { ArrowDown } from "lucide-react";
 import { AnimatePresence, motion, useReducedMotion } from "motion/react";
 import {
@@ -11,6 +11,7 @@ import {
   useState,
   type ReactNode,
   type Ref,
+  type RefObject,
 } from "react";
 
 import { Button } from "../../components/ui/button";
@@ -74,6 +75,98 @@ export interface ChatMessageListHandle {
   setBottomInset: (height: number) => void;
 }
 
+// TanStack Virtual 在同一实例上更新可见范围。每次渲染都读取本次快照，避免缓存过期的行。
+function useVirtualChatRows(
+  entries: ChatTimelineEntry[],
+  hasMore: boolean,
+  viewport: RefObject<HTMLDivElement | null>,
+  atBottom: RefObject<boolean>,
+  positioned: RefObject<boolean>,
+  reducedMotion: boolean,
+  onVirtualizerChange: () => void,
+) {
+  const count = entries.length;
+  const getItemKey = useCallback((index: number) => entries[index]!.key, [entries]);
+  const virtualizer = useVirtualizer<HTMLDivElement, HTMLDivElement>({
+    count,
+    getScrollElement: () => viewport.current,
+    getItemKey,
+    estimateSize: (index) => {
+      const entry = entries[index];
+      if (!entry) return 320;
+      if (entry.message.kind === "dice") return 240;
+      if (entry.message.kind === "card") return 320;
+      return entry.grouped ? 40 : 120;
+    },
+    overscan: 4,
+    // 测量补偿只更新位置和总高度，避免同一批新行反复触发 React 渲染。
+    directDomUpdates: true,
+    // 下一帧测量避免容器高度更新反复触发 ResizeObserver；滚动独立平滑追随。
+    useAnimationFrameWithResizeObserver: true,
+    paddingStart: hasMore ? 72 : 8,
+    paddingEnd: 12,
+    anchorTo: "end",
+    // 保留前插历史的锚定；底部追随统一由帧动画处理，不再逐行硬跳。
+    followOnAppend: false,
+    scrollEndThreshold: -1,
+    onChange: onVirtualizerChange,
+  });
+  // 跟随时避免虚拟列表的尺寸补偿和帧动画同时写 scrollTop。
+  // 阅读历史时恢复默认补偿，保住视口上方行的测量锚点。
+  virtualizer.shouldAdjustScrollPositionOnItemSizeChange = atBottom.current
+    ? () => false
+    : undefined;
+  // 仅给定位后追加到尾部的新消息柔和淡入，历史消息与前插翻页不触发动画。
+  const knownKeys = useRef<Set<string> | null>(null);
+  const animatedKeys = useRef<Set<string>>(new Set());
+  if (entries.length) {
+    if (knownKeys.current === null) {
+      knownKeys.current = new Set(entries.map((entry) => entry.key));
+    } else {
+      let lastKnownIndex = -1;
+      for (let i = entries.length - 1; i >= 0; i--) {
+        if (knownKeys.current.has(entries[i]!.key)) {
+          lastKnownIndex = i;
+          break;
+        }
+      }
+      for (let i = 0; i < entries.length; i++) {
+        const key = entries[i]!.key;
+        if (!knownKeys.current.has(key)) {
+          knownKeys.current.add(key);
+          if (positioned.current && !reducedMotion && i > lastKnownIndex)
+            animatedKeys.current.add(key);
+        }
+      }
+    }
+  }
+
+  const rows = virtualizer.getVirtualItems().map((item) => ({
+    item,
+    entering: animatedKeys.current.has(entries[item.index]!.key),
+  }));
+  return {
+    virtualizer,
+    rows,
+    measureElement: virtualizer.measureElement,
+    containerRef: virtualizer.containerRef,
+    finishAnimation: (key: string) => animatedKeys.current.delete(key),
+  };
+}
+
+function resizeRows(
+  virtualizer: ReactVirtualizer<HTMLDivElement, HTMLDivElement>,
+  updates: Array<[number, number]>,
+  syncingLayout: RefObject<boolean>,
+) {
+  syncingLayout.current = true;
+  try {
+    for (const [index, measured] of updates) virtualizer.resizeItem(index, measured);
+  } finally {
+    syncingLayout.current = false;
+  }
+}
+
 export const ChatMessageList = memo(function ChatMessageList({
   ref,
   entries,
@@ -111,31 +204,6 @@ export const ChatMessageList = memo(function ChatMessageList({
   const writtenScrollTop = useRef<number | undefined>(undefined);
   const lastScrollTop = useRef(0);
   const [awayFromBottom, setAwayFromBottom] = useState(false);
-
-  // 仅给定位后追加到尾部的新消息柔和淡入，历史消息与前插翻页不触发动画。
-  const knownKeys = useRef<Set<string> | null>(null);
-  const animatedKeys = useRef<Set<string>>(new Set());
-  if (entries.length) {
-    if (knownKeys.current === null) {
-      knownKeys.current = new Set(entries.map((entry) => entry.key));
-    } else {
-      let lastKnownIndex = -1;
-      for (let i = entries.length - 1; i >= 0; i--) {
-        if (knownKeys.current.has(entries[i]!.key)) {
-          lastKnownIndex = i;
-          break;
-        }
-      }
-      for (let i = 0; i < entries.length; i++) {
-        const key = entries[i]!.key;
-        if (!knownKeys.current.has(key)) {
-          knownKeys.current.add(key);
-          if (positioned.current && !reducedMotion && i > lastKnownIndex)
-            animatedKeys.current.add(key);
-        }
-      }
-    }
-  }
 
   const applySpacerHeight = useCallback((height: number) => {
     currentSpacer.current = height;
@@ -280,36 +348,15 @@ export const ChatMessageList = memo(function ChatMessageList({
     if (!syncingLayout.current) followBottom();
   }, [followBottom]);
   const count = entries.length;
-  const getItemKey = useCallback((index: number) => entries[index]!.key, [entries]);
-  const virtualizer = useVirtualizer<HTMLDivElement, HTMLDivElement>({
-    count,
-    getScrollElement: () => viewport.current,
-    getItemKey,
-    estimateSize: (index) => {
-      const entry = entries[index];
-      if (!entry) return 320;
-      if (entry.message.kind === "dice") return 240;
-      if (entry.message.kind === "card") return 320;
-      return entry.grouped ? 40 : 120;
-    },
-    overscan: 4,
-    // 测量补偿只更新位置和总高度，避免同一批新行反复触发 React 渲染。
-    directDomUpdates: true,
-    // 下一帧测量避免容器高度更新反复触发 ResizeObserver；滚动独立平滑追随。
-    useAnimationFrameWithResizeObserver: true,
-    paddingStart: hasMore ? 72 : 8,
-    paddingEnd: 12,
-    anchorTo: "end",
-    // 保留前插历史的锚定；底部追随统一由帧动画处理，不再逐行硬跳。
-    followOnAppend: false,
-    scrollEndThreshold: -1,
-    onChange: onVirtualizerChange,
-  });
-  // 跟随时避免虚拟列表的尺寸补偿和帧动画同时写 scrollTop。
-  // 阅读历史时恢复默认补偿，保住视口上方行的测量锚点。
-  virtualizer.shouldAdjustScrollPositionOnItemSizeChange = atBottom.current
-    ? () => false
-    : undefined;
+  const { virtualizer, rows, measureElement, containerRef, finishAnimation } = useVirtualChatRows(
+    entries,
+    hasMore,
+    viewport,
+    atBottom,
+    positioned,
+    reducedMotion,
+    onVirtualizerChange,
+  );
   const syncMountedSizes = useCallback(() => {
     // 两阶段先批量读 offsetHeight，再批量写 resizeItem，避免循环内读写交错引发强制同步回流。
     const updates: Array<[number, number]> = [];
@@ -321,12 +368,7 @@ export const ChatMessageList = memo(function ChatMessageList({
         updates.push([item.index, measured]);
     }
     if (!updates.length) return;
-    syncingLayout.current = true;
-    try {
-      for (const [index, measured] of updates) virtualizer.resizeItem(index, measured);
-    } finally {
-      syncingLayout.current = false;
-    }
+    resizeRows(virtualizer, updates, syncingLayout);
   }, [virtualizer]);
   const updateBottom = useCallback(
     (value: boolean) => {
@@ -496,15 +538,17 @@ export const ChatMessageList = memo(function ChatMessageList({
       >
         {!count && !hasMore ? (
           <div
-            ref={emptyContainer}
+            ref={(node) => {
+              emptyContainer.current = node;
+              if (node) node.style.paddingBottom = `${20 + targetInset.current}px`;
+            }}
             className="mx-auto w-full max-w-5xl pt-2"
-            style={{ paddingBottom: 20 + targetInset.current }}
           >
             {emptyState}
           </div>
         ) : (
           <>
-            <div ref={virtualizer.containerRef} className="relative mx-auto w-full max-w-5xl">
+            <div ref={containerRef} className="relative mx-auto w-full max-w-5xl">
               {hasMore ? (
                 // 加载入口不参与消息锚定，位于顶部时也能保住前插前的第一条消息。
                 <div className="absolute inset-x-0 top-2 flex h-16 items-center justify-center">
@@ -513,13 +557,13 @@ export const ChatMessageList = memo(function ChatMessageList({
                   </Button>
                 </div>
               ) : null}
-              {virtualizer.getVirtualItems().map((item) => {
+              {rows.map(({ item, entering }) => {
                 const entry = entries[item.index]!;
-                const entering = animatedKeys.current.has(entry.key);
+
                 return (
                   <div
                     key={item.key}
-                    ref={virtualizer.measureElement}
+                    ref={measureElement}
                     data-index={item.index}
                     data-message-key={item.key}
                     // flow-root 把消息和工具卡的外边距纳入测量，防止相邻行重叠。
@@ -531,7 +575,7 @@ export const ChatMessageList = memo(function ChatMessageList({
                         entering
                           ? (event) => {
                               if (event.target !== event.currentTarget) return;
-                              animatedKeys.current.delete(entry.key);
+                              finishAnimation(entry.key);
                               event.currentTarget.classList.remove(styles.messageEnter);
                             }
                           : undefined
@@ -543,7 +587,13 @@ export const ChatMessageList = memo(function ChatMessageList({
                 );
               })}
             </div>
-            <div ref={spacer} aria-hidden="true" style={{ height: currentSpacer.current }} />
+            <div
+              ref={(node) => {
+                spacer.current = node;
+                if (node) node.style.height = `${currentSpacer.current}px`;
+              }}
+              aria-hidden="true"
+            />
           </>
         )}
       </ScrollAreaPane>
@@ -552,13 +602,15 @@ export const ChatMessageList = memo(function ChatMessageList({
           {awayFromBottom ? (
             <motion.div
               key="jump-to-bottom"
-              ref={jumpButton}
+              ref={(node) => {
+                jumpButton.current = node;
+                if (node) node.style.bottom = `${targetInset.current + 8}px`;
+              }}
               initial={reducedMotion ? false : { opacity: 0, y: 8, scale: 0.96 }}
               animate={{ opacity: 1, y: 0, scale: 1 }}
               exit={reducedMotion ? { opacity: 0 } : { opacity: 0, y: 6, scale: 0.96 }}
               transition={{ duration: reducedMotion ? 0 : 0.18, ease: pillEase }}
               className={`${styles.jumpButton} absolute right-7 z-30`}
-              style={{ bottom: targetInset.current + 8 }}
             >
               <Button
                 className="rounded-full shadow-sm"

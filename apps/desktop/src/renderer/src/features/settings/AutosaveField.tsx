@@ -1,4 +1,5 @@
 import {
+  useLayoutEffect,
   useId,
   useRef,
   useState,
@@ -10,6 +11,7 @@ import {
 import { Button } from "../../components/ui/button";
 import { Input } from "../../components/ui/input";
 import { Textarea } from "../../components/ui/textarea";
+import { withCleanup } from "../../with-cleanup";
 import { errorMessage } from "../sessions/game-client";
 import { useRegisterSave } from "./AutosaveScope";
 import { useConfigurationSaveStatus } from "./ConfigurationSaveStatus";
@@ -45,11 +47,16 @@ export function AutosaveField({
     error ? "error" : busy ? "saving" : text !== value ? "dirty" : "saved",
   );
   const latest = useRef({ text, value, onSave, validate });
-  latest.current = { text, value, onSave, validate };
+  useLayoutEffect(() => {
+    latest.current = { text, value, onSave, validate };
+  });
   function commit(): boolean | Promise<boolean> {
     if (inFlight.current) {
-      return inFlight.current.then(() => commit());
+      return afterPendingSave(inFlight, saveCurrent);
     }
+    return saveCurrent();
+  }
+  function saveCurrent(): boolean | Promise<boolean> {
     const current = latest.current;
     if (current.text === current.value) return true;
     const invalid = current.validate?.(current.text);
@@ -58,21 +65,24 @@ export function AutosaveField({
       return false;
     }
     setBusy(true);
-    const work = (async () => {
-      try {
-        await current.onSave(current.text);
-        setDraft((previous) => (previous === current.text ? undefined : previous));
-        latest.current.value = current.text;
-        setError("");
-        return true;
-      } catch (reason) {
-        setError(errorMessage(reason));
-        return false;
-      } finally {
+    const work = withCleanup(
+      async () => {
+        try {
+          await current.onSave(current.text);
+          setDraft((previous) => (previous === current.text ? undefined : previous));
+          latest.current.value = current.text;
+          setError("");
+          return true;
+        } catch (reason) {
+          setError(errorMessage(reason));
+          return false;
+        }
+      },
+      () => {
         setBusy(false);
         inFlight.current = null;
-      }
-    })();
+      },
+    );
     inFlight.current = work;
     return work;
   }
@@ -157,4 +167,12 @@ export function AutosaveField({
       </div>
     </div>
   );
+}
+
+async function afterPendingSave(
+  inFlight: { current: Promise<boolean> | null },
+  save: () => boolean | Promise<boolean>,
+) {
+  while (inFlight.current) await inFlight.current;
+  return save();
 }

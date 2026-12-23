@@ -92,29 +92,36 @@ function RoomInvite({ value, online }: { value: string; online: boolean }) {
   );
 }
 
+async function watchLanStatus(
+  client: ReturnType<typeof useQueryClient>,
+  roomId: string,
+  signal: AbortSignal,
+) {
+  const queryKey = desktopOrpc.lan.status.queryOptions({ input: { roomId } }).queryKey;
+
+  let attempt = 0;
+  while (!signal.aborted) {
+    try {
+      const stream = await desktopRpc.lan.watchStatus({ roomId }, { signal });
+      for await (const next of stream) {
+        if (signal.aborted) return;
+        attempt = 0;
+        client.setQueryData(queryKey, next);
+      }
+    } catch {
+      if (signal.aborted) return;
+    }
+    if (signal.aborted) return;
+    await reconnectDelay(signal, Math.min(1000 * 2 ** attempt++, 5000));
+  }
+}
+
 function useWatchLanStatus(roomId: string) {
   const client = useQueryClient();
   useEffect(() => {
     const controller = new AbortController();
     const { signal } = controller;
-    const queryKey = desktopOrpc.lan.status.queryOptions({ input: { roomId } }).queryKey;
-    void (async () => {
-      let attempt = 0;
-      while (!signal.aborted) {
-        try {
-          const stream = await desktopRpc.lan.watchStatus({ roomId }, { signal });
-          for await (const next of stream) {
-            if (signal.aborted) return;
-            attempt = 0;
-            client.setQueryData(queryKey, next);
-          }
-        } catch {
-          if (signal.aborted) return;
-        }
-        if (signal.aborted) return;
-        await reconnectDelay(signal, Math.min(1000 * 2 ** attempt++, 5000));
-      }
-    })();
+    void watchLanStatus(client, roomId, signal);
     return () => controller.abort();
   }, [client, roomId]);
 }

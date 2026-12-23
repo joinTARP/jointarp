@@ -9,6 +9,7 @@ import {
   DialogHeader,
   DialogTitle,
 } from "../../components/ui/dialog";
+import { withCleanup } from "../../with-cleanup";
 import { AutosaveField } from "./AutosaveField";
 import { useFlushSettings } from "./AutosaveScope";
 
@@ -33,11 +34,14 @@ export function ConfigurationTextSetting({
   async function close() {
     if (closing) return;
     setClosing(true);
-    try {
-      if (await flush()) setOpen(false);
-    } finally {
-      setClosing(false);
-    }
+    return withCleanup(
+      async () => {
+        if (await flush()) setOpen(false);
+      },
+      () => {
+        setClosing(false);
+      },
+    );
   }
   return (
     <>

@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useLayoutEffect, useCallback, useEffect, useRef, useState } from "react";
 
 import { Button } from "../../components/ui/button";
 import { Textarea } from "../../components/ui/textarea";
@@ -28,8 +28,9 @@ export function RoomNotes({ roomId, playerId }: { roomId: string; playerId: stri
   const mountedNotesRef = useRef(notesKey);
   const readyNotesRef = useRef("");
 
-  mountedNotesRef.current = notesKey;
-
+  useLayoutEffect(() => {
+    mountedNotesRef.current = notesKey;
+  });
   const persist = useCallback(
     (value: string, revision: number) => {
       writeNotesDraft(notesKey, value);

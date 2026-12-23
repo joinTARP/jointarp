@@ -5,6 +5,7 @@ import { useState } from "react";
 
 import { Button } from "../../components/ui/button";
 import { desktopRpc } from "../../desktop-rpc";
+import { withCleanup } from "../../with-cleanup";
 import { DocumentCover } from "../modules/DocumentCover";
 import { errorMessage } from "./game-client";
 
@@ -36,13 +37,18 @@ export function ReadyLobby({
     if (mine?.confirmed) return;
     setBusy(true);
     setError("");
-    try {
-      await desktopRpc.game.launch.confirmReady({ roomId, messageId: message.id });
-    } catch (reason) {
-      setError(errorMessage(reason));
-    } finally {
-      setBusy(false);
-    }
+    return withCleanup(
+      async () => {
+        try {
+          await desktopRpc.game.launch.confirmReady({ roomId, messageId: message.id });
+        } catch (reason) {
+          setError(errorMessage(reason));
+        }
+      },
+      () => {
+        setBusy(false);
+      },
+    );
   }
 
   return (

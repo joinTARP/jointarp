@@ -17,7 +17,7 @@ export function FieldTable({
   field,
   config,
   fieldErrors,
-  path = field.key,
+  path: suppliedPath,
 }: {
   readonly value: unknown;
   readonly field: DocumentField;
@@ -25,6 +25,7 @@ export function FieldTable({
   readonly fieldErrors?: Readonly<Record<string, string>>;
   readonly path?: string;
 }) {
+  const path = suppliedPath ?? field.key;
   const [query, setQuery] = useState("");
   try {
     validateFieldTableRows(value, config);

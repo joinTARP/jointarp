@@ -9,7 +9,6 @@ import {
   useCallback,
   useEffect,
   useId,
-  useMemo,
   useRef,
   useState,
   type ReactNode,
@@ -57,7 +56,7 @@ export function SplashScreen({ router, children }: SplashScreenProps) {
     [],
   );
   const handleDone = useCallback(() => setPhase("done"), []);
-  const context = useMemo(() => ({ phase, registerTarget }), [phase, registerTarget]);
+  const context = { phase, registerTarget };
 
   return (
     <SplashContext value={context}>

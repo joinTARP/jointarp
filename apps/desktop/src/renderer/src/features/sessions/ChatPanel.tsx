@@ -11,7 +11,6 @@ import {
   useEffect,
   useEffectEvent,
   useImperativeHandle,
-  useMemo,
   useRef,
   useState,
   type Ref,
@@ -80,6 +79,47 @@ export function ChatPanel(props: ChatPanelProps) {
   return <RoomChat key={props.roomId} {...props} />;
 }
 
+function useChatParty(roomId: string, roles: readonly PlayerRole[]) {
+  const party = useRoomCompanions(roomId);
+  const roleMap = chatPlayerRoles(roles, party.data);
+  return { party, roleMap };
+}
+
+function chatPlayerRoles(
+  roles: readonly PlayerRole[],
+  party: ReturnType<typeof useRoomCompanions>["data"],
+) {
+  const map = new Map(roles.map((role) => [role.playerId, role]));
+  for (const seat of party?.seats ?? []) {
+    if (!seat.companion) continue;
+    const character = party?.characters.find((item) => item.id === seat.companion?.characterId);
+    if (!character) continue;
+    const current = map.get(seat.id);
+    map.set(seat.id, {
+      playerId: seat.id,
+      characterId: character.id,
+      name: character.name,
+      image: character.image ?? current?.image,
+      path: character.card?.sourcePath,
+      avatar: character.avatar,
+    });
+  }
+  return map;
+}
+
+function chatMentionTargetIds(
+  targets: readonly { id: string }[] | undefined,
+  playerId: string | undefined,
+  roleMap: ReadonlyMap<string, PlayerRole>,
+) {
+  if (!targets) return undefined;
+  const ids = new Set<string>([HOST_MENTION_ID]);
+  if (playerId) ids.add(playerId);
+  for (const target of targets) ids.add(target.id);
+  for (const id of roleMap.keys()) ids.add(id);
+  return ids;
+}
+
 function findReadyCard(messages: readonly ChatMessage[]) {
   for (const message of messages) {
     if (message.kind === "card" && message.card.type === "ready") return message;
@@ -109,10 +149,9 @@ function RoomChat({
   const messageList = useRef<ChatMessageListHandle>(null);
   const bottom = useRef(true);
   const speech = useSpeech(roomId);
-  const speechPlayerNames = useMemo(() => new Set(roles.map((role) => role.name)), [roles]);
-  const speechPlayerPaths = useMemo(
-    () => new Set(roles.flatMap((role) => (role.path ? [documentIdentity(role.path)] : []))),
-    [roles],
+  const speechPlayerNames = new Set(roles.map((role) => role.name));
+  const speechPlayerPaths = new Set(
+    roles.flatMap((role) => (role.path ? [documentIdentity(role.path)] : [])),
   );
   const onSpeechMessage = useCallback(
     (id: string, parts: SpeechPart[]) => {
@@ -152,7 +191,7 @@ function RoomChat({
   const profile = usePlayerProfile(reportError);
   const { player } = profile;
   const playerId = player?.id;
-  const party = useRoomCompanions(roomId);
+  const { party, roleMap } = useChatParty(roomId, roles);
   const relayActive = Boolean(
     party.data?.members.find((member) => member.id === player?.id)?.relay,
   );
@@ -163,29 +202,15 @@ function RoomChat({
   const openCharacter =
     characters.find((item) => item.id === openCharacterId) ??
     party.data?.characters.find((item) => item.id === openCharacterId)?.card;
-  const roleMap = useMemo(() => {
-    const map = new Map(roles.map((role) => [role.playerId, role]));
-    for (const seat of party.data?.seats ?? []) {
-      if (!seat.companion) continue;
-      const character = party.data?.characters.find(
-        (item) => item.id === seat.companion?.characterId,
-      );
-      if (!character) continue;
-      const current = map.get(seat.id);
-      map.set(seat.id, {
-        playerId: seat.id,
-        characterId: character.id,
-        name: character.name,
-        image: character.image ?? current?.image,
-        path: character.card?.sourcePath,
-        avatar: character.avatar,
-      });
-    }
-    return map;
-  }, [roles, party.data]);
   const npcViews = useRoomNpcDocuments(roomId, messages, session.documents, speechPlayerNames);
-  const resolveNpcPortrait = useMemo(() => createNpcPortraitResolver(npcViews), [npcViews]);
-  const timeline = useMemo(() => chatTimeline(messages), [messages]);
+  const narrativePlayerNames = new Set(Array.from(roleMap.values(), (role) => role.name));
+  const narrativePlayerPaths = new Set(
+    Array.from(roleMap.values()).flatMap((role) =>
+      role.path ? [documentIdentity(role.path)] : [],
+    ),
+  );
+  const resolveNpcPortrait = createNpcPortraitResolver(npcViews);
+  const timeline = chatTimeline(messages);
   const onBottomChange = useCallback(
     (atBottom: boolean) => {
       bottom.current = atBottom;
@@ -210,21 +235,10 @@ function RoomChat({
     // 此键含当前身份版本；旧版本无需按普通查询缓存保留半小时。
     gcTime: 0,
   });
-  const mentions = useMemo(
-    () =>
-      (mentionTargets.data ?? [])
-        .filter((target) => target.id !== playerId)
-        .map((target) => ({ ...target, name: target.label })),
-    [mentionTargets.data, playerId],
-  );
-  const mentionTargetIds = useMemo(() => {
-    if (!mentionTargets.data) return undefined;
-    const ids = new Set<string>([HOST_MENTION_ID]);
-    if (playerId) ids.add(playerId);
-    for (const target of mentionTargets.data) ids.add(target.id);
-    for (const id of roleMap.keys()) ids.add(id);
-    return ids;
-  }, [mentionTargets.data, playerId, roleMap]);
+  const mentions = (mentionTargets.data ?? [])
+    .filter((target) => target.id !== playerId)
+    .map((target) => ({ ...target, name: target.label }));
+  const mentionTargetIds = chatMentionTargetIds(mentionTargets.data, playerId, roleMap);
   const onBottomInsetChange = useCallback((height: number) => {
     messageList.current?.setBottomInset(height);
   }, []);
@@ -274,76 +288,59 @@ function RoomChat({
   }, [loadOlder]);
   const retryingMessageId = retry.isPending ? retry.variables?.messageId : undefined;
   const retryDisabled = retry.isPending || Boolean(log.chatActivity?.running);
-  const emptyState = useMemo(
-    () =>
-      !messages.length ? (
-        <div className="flex min-h-72 flex-col items-center justify-center py-16 text-center">
-          <BookOpen className="text-ring mx-auto mb-5 size-8" strokeWidth={1.3} />
-          <h3 className="text-xl font-semibold">{ready ? "开始这场冒险" : "正在加载消息"}</h3>
-          <p className="text-muted-foreground mt-3 text-sm">
-            {ready ? "发条消息，和主持人一起开始故事。" : "正在同步这段冒险的记录…"}
-          </p>
-        </div>
-      ) : null,
-    [messages.length, ready],
-  );
+  const emptyState = !messages.length ? (
+    <div className="flex min-h-72 flex-col items-center justify-center py-16 text-center">
+      <BookOpen className="text-ring mx-auto mb-5 size-8" strokeWidth={1.3} />
+      <h3 className="text-xl font-semibold">{ready ? "开始这场冒险" : "正在加载消息"}</h3>
+      <p className="text-muted-foreground mt-3 text-sm">
+        {ready ? "发条消息，和主持人一起开始故事。" : "正在同步这段冒险的记录…"}
+      </p>
+    </div>
+  ) : null;
   const { chatStatus, quickMention, convertingMessageId } = composer;
-  const renderMessage = useCallback(
-    ({ message, key, grouped, detailsMessage }: ReturnType<typeof chatTimeline>[number]) => {
-      if (message.kind === "card")
-        return (
-          <LaunchCard
-            message={message}
-            roomId={roomId}
-            isHost={log.isHost}
-            onOpenCharacterCard={setOpenCharacterId}
-          />
-        );
-      if (message.kind === "dice")
-        return <DiceCard message={message} player={player} client={client} />;
+  const renderMessage = ({
+    message,
+    key,
+    grouped,
+    detailsMessage,
+  }: ReturnType<typeof chatTimeline>[number]) => {
+    if (message.kind === "card")
       return (
-        <MessageEntry
-          currentPlayerId={player?.id}
-          speechOwner={roomId}
-          speechId={`${roomId}:${key}`}
-          speechEnabled={speech.available}
+        <LaunchCard
           message={message}
-          hostName={session.module.hostName}
-          hostAvatar={session.module.hostAvatar}
-          resolveNpcPortrait={resolveNpcPortrait}
-          grouped={grouped}
-          onOpenCharacterCard={setOpenCharacterId}
-          onQuickMention={quickMention}
-          mentionTargetIds={mentionTargetIds}
-          onConvertToChat={handleConvertToChat}
-          convertingMessageId={convertingMessageId}
+          roomId={roomId}
           isHost={log.isHost}
-          onRetry={handleRetry}
-          retryingMessageId={retryingMessageId}
-          retryDisabled={retryDisabled}
-          detailsMessage={showReasoning ? detailsMessage : undefined}
+          onOpenCharacterCard={setOpenCharacterId}
         />
       );
-    },
-    [
-      client,
-      convertingMessageId,
-      handleConvertToChat,
-      handleRetry,
-      log.isHost,
-      mentionTargetIds,
-      player,
-      quickMention,
-      resolveNpcPortrait,
-      retryDisabled,
-      retryingMessageId,
-      roomId,
-      session.module.hostAvatar,
-      session.module.hostName,
-      showReasoning,
-      speech.available,
-    ],
-  );
+    if (message.kind === "dice")
+      return <DiceCard message={message} player={player} client={client} />;
+    return (
+      <MessageEntry
+        playerCharacterNames={narrativePlayerNames}
+        playerCharacterPaths={narrativePlayerPaths}
+        currentPlayerId={player?.id}
+        speechOwner={roomId}
+        speechId={`${roomId}:${key}`}
+        speechEnabled={speech.available}
+        message={message}
+        hostName={session.module.hostName}
+        hostAvatar={session.module.hostAvatar}
+        resolveNpcPortrait={resolveNpcPortrait}
+        grouped={grouped}
+        onOpenCharacterCard={setOpenCharacterId}
+        onQuickMention={quickMention}
+        mentionTargetIds={mentionTargetIds}
+        onConvertToChat={handleConvertToChat}
+        convertingMessageId={convertingMessageId}
+        isHost={log.isHost}
+        onRetry={handleRetry}
+        retryingMessageId={retryingMessageId}
+        retryDisabled={retryDisabled}
+        detailsMessage={showReasoning ? detailsMessage : undefined}
+      />
+    );
+  };
   useImperativeHandle(actionsRef, () => ({ mention: quickMention }), [quickMention]);
   const readyCard = findReadyCard(messages);
   const storyStarted = messages.some(

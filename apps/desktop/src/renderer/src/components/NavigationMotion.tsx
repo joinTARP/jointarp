@@ -5,7 +5,6 @@ import {
   useContext,
   useEffect,
   useLayoutEffect,
-  useMemo,
   useRef,
   type ReactNode,
 } from "react";
@@ -187,7 +186,7 @@ export function NavigationMotion({
     return () => observer.disconnect();
   }, [applyTarget]);
 
-  const contextValue = useMemo(() => ({ register, unregister }), [register, unregister]);
+  const contextValue = { register, unregister };
 
   return (
     <NavigationMotionContext value={contextValue}>

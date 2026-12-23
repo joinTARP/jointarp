@@ -11,7 +11,6 @@ import {
 import type { ChatMessage } from "@jointarp/core/shared/game";
 import { parseMentionRefs } from "@jointarp/core/shared/mentions";
 import { parseNarrative, type NarrativeSegment } from "@jointarp/core/shared/narrative";
-import { documentIdentity } from "@jointarp/module/document-path";
 import { Flag, RotateCw } from "lucide-react";
 import { AnimatePresence, motion, useReducedMotion } from "motion/react";
 import {
@@ -22,7 +21,6 @@ import {
   Suspense,
   useContext,
   useEffect,
-  useMemo,
   useState,
   type ComponentProps,
 } from "react";
@@ -247,21 +245,16 @@ interface MessageEntryProps {
   resolveNpcPortrait: NpcPortraitResolver;
 }
 
-export const MessageEntry = memo(function MessageEntry(props: MessageEntryProps) {
+export const MessageEntry = memo(function MessageEntry({
+  playerCharacterNames,
+  playerCharacterPaths,
+  ...props
+}: MessageEntryProps & {
+  playerCharacterNames: ReadonlySet<string>;
+  playerCharacterPaths: ReadonlySet<string>;
+}) {
   const { message } = props;
-  const roles = useContext(PlayerRolesContext);
-  const playerCharacterNames = useMemo(
-    () => new Set(Array.from(roles.values(), (role) => role.name)),
-    [roles],
-  );
-  const playerCharacterPaths = useMemo(
-    () =>
-      new Set(
-        [...roles.values()].flatMap((role) => (role.path ? [documentIdentity(role.path)] : [])),
-      ),
-    [roles],
-  );
-  const segments = useMemo(() => {
+  const segments = (() => {
     if (message.kind !== "assistant" || message.companionId) return [];
     if (message.internal && message.status === "running") return [];
     const sources = visibleAgentMessages(message).map((item) =>
@@ -276,7 +269,7 @@ export const MessageEntry = memo(function MessageEntry(props: MessageEntryProps)
         renderKey: `${index}:${segment.key}`,
       })),
     );
-  }, [message, playerCharacterNames, playerCharacterPaths]);
+  })();
   if (message.kind !== "assistant") return <MessageSegment {...props} />;
   if (message.companionId) {
     // 队友已结束时由后端落盘字段权威渲染；包成单元素数组以复用流式态 key="chat"，避免结束瞬间卸载重建。
@@ -435,14 +428,11 @@ const MessageSegment = memo(function MessageSegment({
     hour: "2-digit",
     minute: "2-digit",
   });
-  const openMention = useMemo(
-    () => (id: string) => {
-      const selected = roles.get(id);
-      if (selected?.characterId) onOpenCharacterCard(selected.characterId);
-      else onQuickMention(id);
-    },
-    [roles, onOpenCharacterCard, onQuickMention],
-  );
+  const openMention = (id: string) => {
+    const selected = roles.get(id);
+    if (selected?.characterId) onOpenCharacterCard(selected.characterId);
+    else onQuickMention(id);
+  };
   const avatar = (
     <MessagePortrait
       host={host}

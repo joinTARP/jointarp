@@ -1,7 +1,7 @@
 import { mapLineage } from "@jointarp/module/map";
 import { firstBlocked } from "@jointarp/module/map-geometry";
 import { Footprints, Maximize2, Undo2, X } from "lucide-react";
-import { lazy, Suspense, useEffect, useMemo, useRef, useState } from "react";
+import { lazy, Suspense, useEffect, useRef, useState } from "react";
 
 import { Button } from "../../components/ui/button";
 import { useRetainedDialogValue } from "../../components/ui/dialog";
@@ -177,10 +177,7 @@ export function MapDialog({ roomId }: { roomId: string }) {
     }
   }, [roomId, own]);
   const plan = ui.plan?.map === selected?.resource.id ? ui.plan : undefined;
-  const planMap = useMemo(
-    () => model.maps.find((item) => item.resource.id === plan?.map),
-    [model.maps, plan?.map],
-  );
+  const planMap = model.maps.find((item) => item.resource.id === plan?.map);
   const summary = plan && planMap ? summarizePlan(planMap, plan) : undefined;
   const canPlan = Boolean(own && !own.token.relay && selected && own.map === selected.resource.id);
   const planning = ui.planning && canPlan;

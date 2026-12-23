@@ -28,6 +28,8 @@ jobs:
           node-version: "22.12.0"
           package-manager-cache: false
       - run: bun run fmt:check
+      - name: 检查 React Compiler 和手写缓存
+        run: bun run --filter @jointarp/desktop check:renderer-memo
       - run: bun run typecheck
       - run: bun run test
       - run: bun scripts/tasks.ts run build:renderer --filter=./apps/desktop

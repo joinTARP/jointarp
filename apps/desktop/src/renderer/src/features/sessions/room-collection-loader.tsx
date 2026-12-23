@@ -1,5 +1,5 @@
 import type { ModuleDocument } from "@shared/desktop-api";
-import { useMemo, type ReactNode } from "react";
+import { type ReactNode } from "react";
 
 import type { ReferenceCollectionRow } from "../modules/reference-collection";
 import { ComputedReferenceItems } from "../modules/ReferenceItemDocument";
@@ -18,6 +18,6 @@ export default function RoomCollectionLoader({
   children: (rows: ReferenceCollectionRow[]) => ReactNode;
 }) {
   const current = useRoomVisibleDocuments(roomId, documents);
-  const computed = useMemo(() => computedCollectionRows(rows, current), [rows, current]);
+  const computed = computedCollectionRows(rows, current);
   return <ComputedReferenceItems>{children(computed)}</ComputedReferenceItems>;
 }

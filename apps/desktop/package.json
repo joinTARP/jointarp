@@ -9,6 +9,7 @@
   "scripts": {
     "dev": "bun run scripts/desktop.ts dev",
     "build": "bun run scripts/desktop.ts build",
+    "check:renderer-memo": "bun scripts/check-renderer-memo.ts",
     "typecheck": "bun run prepare:desktop && bun check --no-script --all",
     "fmt": "bun fmt --no-script",
     "fmt:check": "bun fmt --no-script --check",

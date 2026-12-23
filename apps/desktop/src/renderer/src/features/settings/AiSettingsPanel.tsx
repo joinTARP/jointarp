@@ -24,6 +24,7 @@ import {
   SelectValue,
 } from "../../components/ui/select";
 import { desktopOrpc, desktopRpc } from "../../desktop-rpc";
+import { withCleanup } from "../../with-cleanup";
 import { errorMessage } from "../sessions/game-client";
 import { SearchField } from "./ModelPicker";
 import { SubscriptionLogin } from "./SubscriptionLogin";
@@ -89,18 +90,23 @@ export function AiSettingsPanel({
     if (busy) return;
     setBusy(true);
     setActionError("");
-    try {
-      const value = await desktopRpc.ai.disconnect({ provider: service.id });
-      queryClient.setQueryData(desktopOrpc.ai.get.queryOptions().queryKey, value);
-      setDialog(null);
-      refreshQueries();
-      setNotice("已断开服务商连接。");
-      onSaved?.(value);
-    } catch (reason) {
-      setActionError(errorMessage(reason));
-    } finally {
-      setBusy(false);
-    }
+    return withCleanup(
+      async () => {
+        try {
+          const value = await desktopRpc.ai.disconnect({ provider: service.id });
+          queryClient.setQueryData(desktopOrpc.ai.get.queryOptions().queryKey, value);
+          setDialog(null);
+          refreshQueries();
+          setNotice("已断开服务商连接。");
+          onSaved?.(value);
+        } catch (reason) {
+          setActionError(errorMessage(reason));
+        }
+      },
+      () => {
+        setBusy(false);
+      },
+    );
   }
 
   const dialogOpen = dialog !== null;
@@ -496,20 +502,25 @@ function ProviderForm({
     }
     setBusy(true);
     onBusyChange(true);
-    try {
-      const value = await desktopRpc.ai.connect({
-        provider: custom ? providerId.trim() : provider!.id,
-        custom,
-        ...(custom ? { baseUrl: baseUrl.trim(), api, model: model.trim(), reasoning } : {}),
-        ...(!managed && apiKey.trim() ? { apiKey: apiKey.trim() } : {}),
-      });
-      onSaved(value);
-    } catch (reason) {
-      setError(errorMessage(reason));
-    } finally {
-      setBusy(false);
-      onBusyChange(false);
-    }
+    return withCleanup(
+      async () => {
+        try {
+          const value = await desktopRpc.ai.connect({
+            provider: custom ? providerId.trim() : provider!.id,
+            custom,
+            ...(custom ? { baseUrl: baseUrl.trim(), api, model: model.trim(), reasoning } : {}),
+            ...(!managed && apiKey.trim() ? { apiKey: apiKey.trim() } : {}),
+          });
+          onSaved(value);
+        } catch (reason) {
+          setError(errorMessage(reason));
+        }
+      },
+      () => {
+        setBusy(false);
+        onBusyChange(false);
+      },
+    );
   }
   return (
     <Form

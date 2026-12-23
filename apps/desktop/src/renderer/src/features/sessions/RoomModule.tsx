@@ -3,7 +3,7 @@ import { documentIdentity, typeFormatLabel } from "@jointarp/module/document-pat
 import type { ModuleDocument } from "@shared/desktop-api";
 import { searchItems } from "@shared/query";
 import { BookOpenText, FileCode2, FileText, Library } from "lucide-react";
-import { useEffect, useMemo, useState, type ReactNode } from "react";
+import { useEffect, useState, type ReactNode } from "react";
 
 import { PageToolbarHeader } from "../../components/StickyPageToolbar";
 import { Button } from "../../components/ui/button";
@@ -39,7 +39,7 @@ export function RoomModule({
   useEffect(() => {
     preloadDocumentMarkdown();
   }, []);
-  const documentItems = useMemo((): readonly ModuleNavItem[] => {
+  const documentItems = ((): readonly ModuleNavItem[] => {
     const types: ModuleNavItem[] = session.documentTypes.map((documentType) => ({
       id: documentType.id,
       label: documentType.name,
@@ -50,16 +50,16 @@ export function RoomModule({
       return [...types, { id: untypedId, label: "未分类", icon: FileCode2 }];
     }
     return types;
-  }, [session]);
-  const readingItems = useMemo((): readonly ModuleNavItem[] => {
+  })();
+  const readingItems = ((): readonly ModuleNavItem[] => {
     return session.pages.map((item) => ({
       id: `reading:${item.path}`,
       label: item.title,
       icon: BookOpenText,
       reading: item.path,
     }));
-  }, [session.pages]);
-  const groups = useMemo((): readonly ModuleNavGroup[] => {
+  })();
+  const groups = ((): readonly ModuleNavGroup[] => {
     const documents = searchQuery.trim()
       ? searchItems(documentItems, searchQuery, (item) => [item.label, item.id])
       : documentItems;
@@ -70,7 +70,7 @@ export function RoomModule({
       ...(readings.length > 0 ? [{ label: "阅读", items: readings }] : []),
       ...(documents.length > 0 ? [{ label: "文档", items: documents }] : []),
     ];
-  }, [documentItems, readingItems, searchQuery]);
+  })();
   const selectable = [...readingItems, ...documentItems];
   const current =
     selectable.find((item) => item.id === activeId) ?? documentItems[0] ?? readingItems[0];

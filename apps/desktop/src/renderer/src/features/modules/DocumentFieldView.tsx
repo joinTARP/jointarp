@@ -13,7 +13,7 @@ export function DocumentFieldView({
   field,
   config,
   fieldErrors,
-  path = field.key,
+  path: suppliedPath,
 }: {
   readonly value: unknown;
   readonly field: DocumentField;
@@ -21,6 +21,7 @@ export function DocumentFieldView({
   readonly fieldErrors?: Readonly<Record<string, string>>;
   readonly path?: string;
 }) {
+  const path = suppliedPath ?? field.key;
   if (value === null || fieldErrorAtPath(fieldErrors, path))
     return <DocumentValue value={value} definition={field} fieldErrors={fieldErrors} path={path} />;
   if (config.type === "FieldTable")

@@ -2,7 +2,7 @@ import type { ChatMessage } from "@jointarp/core/shared/game";
 import { useQuery } from "@tanstack/react-query";
 import { Brain, ChevronRight, Wrench } from "lucide-react";
 import { AnimatePresence, motion, useReducedMotion } from "motion/react";
-import { useId, useRef, useState } from "react";
+import { useId, useState } from "react";
 
 import { Button } from "../../components/ui/button";
 import { ScrollAreaPane } from "../../components/ui/scroll-area";
@@ -15,7 +15,7 @@ export function AgentDetails({ message }: { message: ChatMessage }) {
   const contentId = useId();
   const reducedMotion = Boolean(useReducedMotion());
   const running = message.status === "running";
-  const mountedWhileRunning = useRef(running);
+  const [mountedWhileRunning] = useState(running);
   const details = useQuery({
     // 结束状态重新读取 Pi 会话，补齐最后一批事件。
     queryKey: ["agent-details", message.roomId, message.id, message.status],
@@ -33,7 +33,7 @@ export function AgentDetails({ message }: { message: ChatMessage }) {
   // 仅在正在调用具体工具时透出工具名；纯思考态不重复展示「正在思考」和第二个呼吸点。
   const runningTool =
     running && latest?.kind === "tool" && latest.status === "running" ? latest.text : undefined;
-  const animateMount = mountedWhileRunning.current && !reducedMotion;
+  const animateMount = mountedWhileRunning && !reducedMotion;
 
   return (
     <motion.div

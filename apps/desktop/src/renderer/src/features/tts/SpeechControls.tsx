@@ -1,7 +1,7 @@
 import { speechText } from "@shared/speech-text";
 import type { TtsSpeaker } from "@shared/tts";
 import { LoaderCircle, Square, Volume2, VolumeX } from "lucide-react";
-import { memo, useMemo } from "react";
+import { memo } from "react";
 
 import { Button } from "../../components/ui/button";
 import { errorMessage } from "../sessions/game-client";
@@ -21,7 +21,7 @@ export const ReadAloudButton = memo(function ReadAloudButton({
   enabled?: boolean;
 }) {
   const active = useSpeechActive(id);
-  const spoken = useMemo(() => (enabled ? speechText(text) : ""), [enabled, text]);
+  const spoken = enabled ? speechText(text) : "";
   if (!spoken || !enabled) return null;
   return (
     <Button

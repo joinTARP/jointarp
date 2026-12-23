@@ -5,6 +5,7 @@ import { motion, useReducedMotion } from "motion/react";
 import { memo, useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 
 import { Button } from "../../components/ui/button";
+import { withCleanup } from "../../with-cleanup";
 import { primeDiceAudio } from "./dice-physics";
 import { DiceTray, type DiceTrayPhase } from "./DiceTray";
 import { errorMessage, type GameClient } from "./game-client";
@@ -84,14 +85,19 @@ export const DiceCard = memo(function DiceCard({
     primeDiceAudio();
     setBusy(true);
     setError("");
-    try {
-      await client.dice.roll({ roomId: message.roomId, messageId: message.id });
-      setRolled(true);
-    } catch (reason) {
-      setError(errorMessage(reason));
-    } finally {
-      setBusy(false);
-    }
+    return withCleanup(
+      async () => {
+        try {
+          await client.dice.roll({ roomId: message.roomId, messageId: message.id });
+          setRolled(true);
+        } catch (reason) {
+          setError(errorMessage(reason));
+        }
+      },
+      () => {
+        setBusy(false);
+      },
+    );
   }, [busy, canRoll, client, message.id, message.roomId]);
   const handleTriggerRoll = useCallback(() => {
     void roll();

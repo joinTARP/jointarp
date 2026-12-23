@@ -176,6 +176,8 @@ test("只有自己的待提交行动显示改为聊天，转换后旗帜和操�
         TooltipProvider,
         null,
         createElement(MessageEntry, {
+          playerCharacterNames: new Set<string>(),
+          playerCharacterPaths: new Set<string>(),
           message,
           currentPlayerId: viewer,
           grouped: false,
@@ -453,6 +455,8 @@ test("队友流式实时分段展开、提前展示行动蓝旗，并保持终�
         TooltipProvider,
         null,
         createElement(MessageEntry, {
+          playerCharacterNames: new Set<string>(),
+          playerCharacterPaths: new Set<string>(),
           message,
           grouped: false,
           speechOwner: "room",

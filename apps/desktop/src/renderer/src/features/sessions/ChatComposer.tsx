@@ -4,8 +4,8 @@ import {
   useCallback,
   useEffect,
   useLayoutEffect,
-  useMemo,
   useRef,
+  useState,
   type MouseEvent,
   type ReactNode,
   type RefObject,
@@ -134,9 +134,9 @@ export function ChatComposer({
   } = composer;
   const maps = useRoomMaps(roomId);
   const reducedMotion = Boolean(useReducedMotion());
-  const lastPendingCount = useRef(pendingIds.size);
-  if (pendingIds.size > 0) lastPendingCount.current = pendingIds.size;
-  const visiblePendingCount = pendingIds.size || lastPendingCount.current;
+  const [lastPendingCount, setLastPendingCount] = useState(pendingIds.size);
+  if (pendingIds.size && pendingIds.size !== lastPendingCount) setLastPendingCount(pendingIds.size);
+  const visiblePendingCount = pendingIds.size || lastPendingCount;
   const plan = composer.plan;
   const planMap = maps.maps.find((item) => item.resource.id === plan?.map);
   const planSummary = plan && planMap ? summarizePlan(planMap, plan) : undefined;
@@ -157,13 +157,16 @@ export function ChatComposer({
   const companionTrayNode = useRef<HTMLDivElement | null>(null);
   const pendingTrayNode = useRef<HTMLDivElement | null>(null);
   const onBottomInsetChangeRef = useRef(onBottomInsetChange);
-  onBottomInsetChangeRef.current = onBottomInsetChange;
+
   // 退场期间 AnimatePresence 仍保留 DOM 节点，占位高度仅统计当前激活的托盘。
   const activeTray = useRef({ companion: false, pending: false });
-  activeTray.current = {
-    companion: !relay && Boolean(backgroundCompanion),
-    pending: !relay && composer.showPendingBanner,
-  };
+  useIsomorphicLayoutEffect(() => {
+    onBottomInsetChangeRef.current = onBottomInsetChange;
+    activeTray.current = {
+      companion: !relay && Boolean(backgroundCompanion),
+      pending: !relay && composer.showPendingBanner,
+    };
+  });
   const syncBottomInset = useCallback(() => {
     const dockHeight = dockNode.current?.getBoundingClientRect().height ?? 0;
     const activeTrayHeight =
@@ -176,7 +179,7 @@ export function ChatComposer({
     onBottomInsetChangeRef.current?.(dockHeight + activeTrayReserve(dockHeight, activeTrayHeight));
   }, []);
   const observeNode = useCallback(
-    (target: RefObject<HTMLDivElement | null>) => (node: HTMLDivElement | null) => {
+    (target: RefObject<HTMLDivElement | null>, node: HTMLDivElement | null) => {
       target.current = node;
       if (!node) return;
       syncBottomInset();
@@ -189,9 +192,18 @@ export function ChatComposer({
     },
     [syncBottomInset],
   );
-  const dockRef = useMemo(() => observeNode(dockNode), [observeNode]);
-  const companionTrayRef = useMemo(() => observeNode(companionTrayNode), [observeNode]);
-  const pendingTrayRef = useMemo(() => observeNode(pendingTrayNode), [observeNode]);
+  const dockRef = useCallback(
+    (node: HTMLDivElement | null) => observeNode(dockNode, node),
+    [observeNode],
+  );
+  const companionTrayRef = useCallback(
+    (node: HTMLDivElement | null) => observeNode(companionTrayNode, node),
+    [observeNode],
+  );
+  const pendingTrayRef = useCallback(
+    (node: HTMLDivElement | null) => observeNode(pendingTrayNode, node),
+    [observeNode],
+  );
   const hasRelay = Boolean(relay);
   const hasBackgroundCompanion = Boolean(backgroundCompanion);
   // 托盘激活态切换在同一次提交内同步底部占位；尺寸变化已由 ResizeObserver 覆盖，避免每次击键同步回流。

@@ -1,5 +1,5 @@
 import { cn } from "cn";
-import { memo, useEffect, useRef } from "react";
+import { useLayoutEffect, memo, useEffect, useRef } from "react";
 import { createPortal } from "react-dom";
 
 import {
@@ -101,8 +101,9 @@ export const DiceTray = memo(function DiceTray({
   const localCanvasRef = useRef<HTMLCanvasElement>(null);
   const overlayCanvasRef = useRef<HTMLCanvasElement>(null);
   const callbackRef = useRef(onSettled);
-  callbackRef.current = onSettled;
-
+  useLayoutEffect(() => {
+    callbackRef.current = onSettled;
+  });
   // 记住刚投完的自然物理停稳位置，切回本地 Canvas 时实现零跳变衔接
   const settledRef = useRef<{
     key: string;
@@ -269,7 +270,7 @@ export const DiceTray = memo(function DiceTray({
           sim.impacts[nextImpactIdx]!.time <= elapsedSec
         ) {
           const impact = sim.impacts[nextImpactIdx]!;
-          nextImpactIdx++;
+          nextImpactIdx += 1;
           if (inViewport) {
             playDiceImpact(impact.kind, impact.strength);
             if (impact.kind === "floor" || impact.kind === "wall") {

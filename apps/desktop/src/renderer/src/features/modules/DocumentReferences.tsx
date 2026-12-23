@@ -3,7 +3,7 @@ import { documentIdentity } from "@jointarp/module/document-path";
 import { defaultDocumentHover, type DocumentType } from "@jointarp/module/document-type";
 import { isDocumentVisible } from "@jointarp/module/module-document";
 import type { ModuleDocument } from "@shared/desktop-api";
-import { createContext, useContext, useMemo, useState, useEffect, type ReactNode } from "react";
+import { createContext, useContext, useState, useEffect, type ReactNode } from "react";
 import type { Components } from "react-markdown";
 
 import { ImagePreview, ImagePreviewProvider } from "../../components/ImagePreview";
@@ -55,17 +55,14 @@ export function DocumentReferences({
   onOpen?: () => void;
   children: ReactNode;
 }) {
-  const context = useMemo(
-    () => ({
-      documents: new Map(
-        documents.map((document) => [documentIdentity(document.path), document] as const),
-      ),
-      types: new Map(types.map((type) => [type.id, type])),
-      view,
-      onOpen,
-    }),
-    [documents, onOpen, types, view],
-  );
+  const context = {
+    documents: new Map(
+      documents.map((document) => [documentIdentity(document.path), document] as const),
+    ),
+    types: new Map(types.map((type) => [type.id, type])),
+    view,
+    onOpen,
+  };
   return (
     <ImagePreviewProvider>
       <ReferenceContext.Provider value={context}>{children}</ReferenceContext.Provider>

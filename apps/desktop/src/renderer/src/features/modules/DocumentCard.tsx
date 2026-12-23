@@ -4,7 +4,7 @@ import type { ModuleDocument } from "@shared/desktop-api";
 import { cn } from "cn";
 import { Check } from "lucide-react";
 import { AnimatePresence, motion } from "motion/react";
-import { useMemo, type ReactNode } from "react";
+import { type ReactNode } from "react";
 
 import { RoomDocument } from "../sessions/room-document";
 import { useDocumentLibrary } from "./document-library-context";
@@ -42,7 +42,7 @@ function DocumentCardContents({
 }) {
   const library = useDocumentLibrary();
   const unavailable = !document.valid && !library;
-  const types = useMemo(() => (documentType ? [documentType] : []), [documentType]);
+  const types = documentType ? [documentType] : [];
   if (!library && !isDocumentVisible(document, documentType)) return null;
   const body = references ? (
     <DocumentReferences documents={references} types={referenceTypes ?? types}>

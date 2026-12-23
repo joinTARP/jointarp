@@ -1,7 +1,7 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useNavigate } from "@tanstack/react-router";
 import { TriangleAlert } from "lucide-react";
-import { useMemo, useState } from "react";
+import { useState } from "react";
 
 import { Button } from "../../components/ui/button";
 import {
@@ -150,26 +150,29 @@ export function RoomVoiceSettings({ roomId }: RoomSettingsProps) {
   );
 }
 
-export function RoomDisplaySettings({ roomId }: RoomSettingsProps) {
+export function RoomDisplaySettings(props: RoomSettingsProps) {
+  return <RoomDisplayForm key={props.roomId} {...props} />;
+}
+
+function RoomDisplayForm({ roomId }: RoomSettingsProps) {
   const client = useQueryClient();
   const sessionOptions = desktopOrpc.sessions.load.queryOptions({ input: { id: roomId } });
   const displayOptions = desktopOrpc.sessions.display.get.queryOptions({ input: { roomId } });
   const display = useQuery(displayOptions);
-  const displayMutation = useMemo(
-    () =>
-      roomDisplayMutation(
-        client,
-        displayOptions.queryKey,
-        roomId,
-        (patch) => desktopRpc.sessions.display.save({ roomId, ...patch }),
-        () => {
-          void client.invalidateQueries({ queryKey: sessionOptions.queryKey });
-          const channel = new BroadcastChannel("tarp-documents");
-          channel.postMessage(roomId);
-          channel.close();
-        },
-      ),
-    [client, roomId],
+  // 同一房间内连续提交共用字段版本和回滚记录。
+  const [displayMutation] = useState(() =>
+    roomDisplayMutation(
+      client,
+      displayOptions.queryKey,
+      roomId,
+      (patch) => desktopRpc.sessions.display.save({ roomId, ...patch }),
+      () => {
+        void client.invalidateQueries({ queryKey: sessionOptions.queryKey });
+        const channel = new BroadcastChannel("tarp-documents");
+        channel.postMessage(roomId);
+        channel.close();
+      },
+    ),
   );
   const saveDisplay = useMutation(displayMutation);
   function toggleDisplay(key: "showReasoning" | "showAllDocuments") {

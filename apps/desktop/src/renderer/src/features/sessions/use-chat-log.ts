@@ -4,8 +4,16 @@ import type {
   SteeringSnapshot,
 } from "@jointarp/core/shared/game";
 import { AutomaticSpeechTracker, type SpeechPart } from "@shared/speech-text";
-import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
+import {
+  useCallback,
+  useEffect,
+  useEffectEvent,
+  useRef,
+  useState,
+  useSyncExternalStore,
+} from "react";
 
+import { withCleanup } from "../../with-cleanup";
 import { errorMessage, type GameClient } from "./game-client";
 import { localRoomModuleLoader } from "./local-room-module";
 import { roomConnection } from "./room-connection";
@@ -38,11 +46,8 @@ export function useChatLog({
   playerCharacterNames,
   playerCharacterPaths,
 }: ChatLogOptions) {
-  const shared = useMemo(
-    () => roomConnection(client, roomId, localRoomModuleLoader),
-    [client, roomId],
-  );
-  const snapshot = useSyncExternalStore(shared.chat.subscribe, shared.chat.getSnapshot);
+  const shared = roomConnection(client, roomId, localRoomModuleLoader);
+  const { snapshot, pendingIds } = useChatSnapshot(shared);
   const connection = useSyncExternalStore(shared.subscribe, shared.getConnectionSnapshot);
   const chatActivity = useSyncExternalStore(shared.subscribe, shared.getChatActivitySnapshot);
   const [error, reportError] = useState("");
@@ -50,14 +55,11 @@ export function useChatLog({
   const [unread, setUnread] = useState(false);
   const lifecycle = useRef<AbortController | null>(null);
   const historyLock = useRef(false);
-  const onSettledRef = useRef(onAssistantSettled);
-  onSettledRef.current = onAssistantSettled;
-  const onSpeechRef = useRef(onSpeechMessage);
-  onSpeechRef.current = onSpeechMessage;
-  const playerNamesRef = useRef(playerCharacterNames);
-  playerNamesRef.current = playerCharacterNames;
-  const playerPathsRef = useRef(playerCharacterPaths);
-  playerPathsRef.current = playerCharacterPaths;
+  const handleMessage = useEffectEvent((tracker: AutomaticSpeechTracker, message: ChatMessage) => {
+    const spoken = tracker.takeParts(message, playerCharacterNames, playerCharacterPaths);
+    if (spoken) onSpeechMessage?.(message.id, spoken);
+    if (message.kind === "assistant" && message.status !== "running") onAssistantSettled?.();
+  });
 
   useEffect(() => {
     const controller = new AbortController();
@@ -74,14 +76,7 @@ export function useChatLog({
     const offChat = shared.onChat((event) => {
       if (event.type !== "message") return;
       if (!bottom.current) setUnread(true);
-      const spoken = speechTracker.takeParts(
-        event.message,
-        playerNamesRef.current,
-        playerPathsRef.current,
-      );
-      if (spoken) onSpeechRef.current?.(event.message.id, spoken);
-      if (event.message.kind === "assistant" && event.message.status !== "running")
-        onSettledRef.current?.();
+      handleMessage(speechTracker, event.message);
     });
     seed();
     const release = shared.retain();
@@ -98,31 +93,23 @@ export function useChatLog({
     historyLock.current = true;
     setLoadingHistory(true);
     const signal = lifecycle.current?.signal;
-    try {
-      await shared.chat.loadOlder(signal);
-    } catch (reason) {
-      if (!signal?.aborted) reportError(errorMessage(reason));
-    } finally {
-      historyLock.current = false;
-      if (!signal?.aborted) setLoadingHistory(false);
-    }
+    return withCleanup(
+      async () => {
+        try {
+          await shared.chat.loadOlder(signal);
+        } catch (reason) {
+          if (!signal?.aborted) reportError(errorMessage(reason));
+        }
+      },
+      () => {
+        historyLock.current = false;
+        if (!signal?.aborted) setLoadingHistory(false);
+      },
+    );
   }
 
-  const actions = useMemo<ChatLogActions>(
-    () => ({
-      acceptMessage: (message) => shared.chat.acceptMessage(message),
-      acceptSteering: (snapshot) => shared.chat.acceptSteering(snapshot),
-      confirmSubmissionMode: (mode) => shared.chat.confirmSubmissionMode(mode),
-      reportError,
-      requestSignal: () => lifecycle.current?.signal,
-    }),
-    [shared],
-  );
+  const actions = useChatLogActions(shared, reportError, lifecycle);
   const clearUnread = useCallback(() => setUnread(false), []);
-  const pendingIds = useMemo(
-    () => new Set(snapshot.pendingMessageIds),
-    [snapshot.pendingMessageIds],
-  );
   return {
     messages: snapshot.messages,
     submissionMode: snapshot.submissionMode.mode,
@@ -146,4 +133,25 @@ export function useChatLog({
     clearUnread,
     loadOlder,
   };
+}
+
+function useChatLogActions(
+  shared: ReturnType<typeof roomConnection>,
+  reportError: ChatLogActions["reportError"],
+  lifecycle: { current: AbortController | null },
+): ChatLogActions {
+  "use memo";
+  return {
+    acceptMessage: (message) => shared.chat.acceptMessage(message),
+    acceptSteering: (snapshot) => shared.chat.acceptSteering(snapshot),
+    confirmSubmissionMode: (mode) => shared.chat.confirmSubmissionMode(mode),
+    reportError,
+    requestSignal: () => lifecycle.current?.signal,
+  };
+}
+
+function useChatSnapshot(shared: ReturnType<typeof roomConnection>) {
+  const snapshot = useSyncExternalStore(shared.chat.subscribe, shared.chat.getSnapshot);
+  const pendingIds = new Set(snapshot.pendingMessageIds);
+  return { snapshot, pendingIds };
 }

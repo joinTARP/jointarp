@@ -6,6 +6,7 @@ import { memo, useLayoutEffect, useRef, useState, type ReactNode } from "react";
 
 import { Button } from "../../components/ui/button";
 import { desktopRpc } from "../../desktop-rpc";
+import { withCleanup } from "../../with-cleanup";
 import { CharacterPortrait } from "./CharacterPortrait";
 import { CompanionLaunchCard } from "./CompanionLaunchCard";
 import { errorMessage } from "./game-client";
@@ -87,20 +88,25 @@ export const LaunchCard = memo(function LaunchCard({
   const launch = useRoomLaunch(roomId);
   const [error, setError] = useState("");
   const [busy, setBusy] = useState(false);
-  const seenPicking = useRef(false);
-  if (pending && card.type === "character") seenPicking.current = true;
+  const [seenPicking, setSeenPicking] = useState(false);
+  if (!seenPicking && pending && card.type === "character") setSeenPicking(true);
 
   async function choose(startId: string) {
     if (busy || !pending || !isHost || card.type !== "start") return;
     setBusy(true);
     setError("");
-    try {
-      await desktopRpc.game.launch.chooseStart({ roomId, messageId: message.id, startId });
-    } catch (reason) {
-      setError(errorMessage(reason));
-    } finally {
-      setBusy(false);
-    }
+    return withCleanup(
+      async () => {
+        try {
+          await desktopRpc.game.launch.chooseStart({ roomId, messageId: message.id, startId });
+        } catch (reason) {
+          setError(errorMessage(reason));
+        }
+      },
+      () => {
+        setBusy(false);
+      },
+    );
   }
 
   if (card.type === "companions")
@@ -177,10 +183,7 @@ export const LaunchCard = memo(function LaunchCard({
   }
 
   return (
-    <CollapseSwap
-      changeKey={pending ? "picking" : "chosen"}
-      enter={seenPicking.current && !pending}
-    >
+    <CollapseSwap changeKey={pending ? "picking" : "chosen"} enter={seenPicking && !pending}>
       {pending ? (
         <div aria-label="选择角色">
           {launch.data ? (
@@ -215,7 +218,7 @@ export const LaunchCard = memo(function LaunchCard({
           character={chosen}
           typeName={launch.data?.types.find((type) => type.id === chosen?.typeId)?.name}
           label={chosen?.name ?? card.selectedLabel ?? "已选择角色"}
-          animate={seenPicking.current}
+          animate={seenPicking}
           onOpen={chosen && onOpenCharacterCard ? () => onOpenCharacterCard(chosen.id) : undefined}
         />
       )}
