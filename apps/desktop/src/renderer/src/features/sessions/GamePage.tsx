@@ -286,10 +286,10 @@ export function GamePage() {
               className={`border-border/60 bg-sidebar text-sidebar-foreground flex w-60 shrink-0 flex-col border-r px-3 pt-14 pb-3 ${collapsed ? `absolute inset-y-0 left-0 z-40 shadow-[8px_0_24px_-12px_rgba(0,0,0,0.45)] transition-transform duration-300 ease-[cubic-bezier(0.22,1,0.36,1)] motion-reduce:transition-none ${sidebarHidden ? "pointer-events-none -translate-x-full" : "translate-x-0"}` : ""}`}
             >
               <ScrollAreaPane
-                className="min-h-0 flex-1"
+                className="-mx-3 min-h-0 flex-1 [&>[data-slot=scroll-area-scrollbar]]:mx-0"
                 viewportClassName="overscroll-contain"
                 // Base UI 的内联 min-width: fit-content 会让长名称撑宽侧栏。
-                contentClassName="w-full min-w-0! max-w-full"
+                contentClassName="w-full min-w-0! max-w-full px-3"
               >
                 {session.data ? (
                   <>
