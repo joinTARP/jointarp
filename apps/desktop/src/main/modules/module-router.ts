@@ -21,6 +21,7 @@ import { desktopProcedure as procedure } from "../desktop-rpc-context";
 import { allowDocumentMediaRoots } from "../media-path";
 import { documentsPath, showPathPicker } from "../native-dialog";
 import { importLocalModule } from "./import-local-module";
+import { importModulePackage } from "./import-package";
 import { listModules } from "./list-modules";
 import { openMapEdit, saveMapEdit } from "./map-editor";
 
@@ -81,9 +82,6 @@ export const moduleRouter = {
     .input(z.object({ path: z.string().min(1) }))
     .handler(({ input }) => loadModuleMapEntries(assertAbsolutePath(input.path))),
   importState: procedure.handler(({ context }) => context.moduleImports.get()),
-  confirmImport: procedure
-    .input(z.object({ id: z.number().int(), replace: z.boolean() }))
-    .handler(({ context, input }) => context.moduleImports.confirm(input.id, input.replace)),
   retryImport: procedure
     .input(z.object({ id: z.number().int() }))
     .handler(({ context, input }) => context.moduleImports.retry(input.id)),
@@ -91,38 +89,27 @@ export const moduleRouter = {
     .input(z.object({ id: z.number().int() }))
     .handler(({ context, input }) => context.moduleImports.dismiss(input.id)),
   importLocal: procedure
-    .input(z.object({ kind: z.enum(["zip", "folder"]) }))
+    .input(z.object({ kind: z.enum(["tarp", "zip", "folder"]) }))
     .handler(async ({ context, input }) => {
+      const label = { tarp: ".tarp 模组包", zip: "ZIP 文件", folder: "本地文件夹" }[input.kind];
       try {
         return await context.moduleImports.local(
-          input.kind === "zip" ? "ZIP 文件" : "本地文件夹",
+          label,
           async () => {
             const selection = await showPathPicker({
-              title: input.kind === "zip" ? "选择模组 ZIP 文件" : "选择模组文件夹",
-              properties: [input.kind === "zip" ? "openFile" : "openDirectory"],
-              ...(input.kind === "zip"
-                ? { filters: [{ name: "ZIP 压缩包", extensions: ["zip"] }] }
-                : {}),
+              title: `选择${label}`,
+              properties: [input.kind === "folder" ? "openDirectory" : "openFile"],
+              ...(input.kind === "folder"
+                ? {}
+                : { filters: [{ name: label, extensions: [input.kind] }] }),
             });
             return selection.canceled ? null : (selection.filePaths[0] ?? null);
           },
-          (directory, path) => importLocalModule(directory, path, input.kind),
+          (directory, path) =>
+            input.kind === "tarp"
+              ? importModulePackage(directory, path)
+              : importLocalModule(directory, path, input.kind),
         );
-      } catch (error) {
-        throw new ORPCError("BAD_REQUEST", {
-          message: error instanceof Error ? error.message : "导入模组失败，请重试。",
-        });
-      }
-    }),
-  importGit: procedure
-    .input(
-      z.strictObject({
-        url: z.string().trim().min(1).max(2048),
-      }),
-    )
-    .handler(async ({ context, input }) => {
-      try {
-        context.moduleImports.start(input);
       } catch (error) {
         throw new ORPCError("BAD_REQUEST", {
           message: error instanceof Error ? error.message : "导入模组失败，请重试。",

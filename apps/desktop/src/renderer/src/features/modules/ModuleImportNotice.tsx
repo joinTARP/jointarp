@@ -3,14 +3,6 @@ import { useNavigate, useRouterState } from "@tanstack/react-router";
 import { useEffect, useRef, useState } from "react";
 
 import { Button } from "../../components/ui/button";
-import {
-  Dialog,
-  DialogContent,
-  DialogDescription,
-  DialogHeader,
-  DialogTitle,
-  useRetainedDialogValue,
-} from "../../components/ui/dialog";
 import { desktopOrpc, desktopRpc, queryClient } from "../../desktop-rpc";
 
 export function ModuleImportNotice() {
@@ -44,11 +36,6 @@ export function ModuleImportNotice() {
     if (!pathname.startsWith("/game/"))
       void navigate({ to: "/module", search: { path: state.result.path } });
   }, [state, pathname, reference, navigate]);
-  const confirmOpen = !reference && state?.status === "confirm";
-  const [activeConfirm, clearActiveConfirm] = useRetainedDialogValue(
-    confirmOpen ? state : undefined,
-    confirmOpen,
-  );
   if (reference) return null;
   const showToast = Boolean(state && state.status !== "idle" && state.status !== "selecting");
   const busyKey = state ? `${state.id}:${state.busyNotice}` : "";
@@ -69,9 +56,7 @@ export function ModuleImportNotice() {
                 : "正在导入并校验模组…"
               : state.status === "success"
                 ? `已导入「${state.result?.name}」`
-                : state.status === "confirm"
-                  ? "该模组已在模组库中"
-                  : "导入失败"}
+                : "导入失败"}
           </p>
           {state.source ? (
             <p className="text-muted-foreground mt-2 text-xs break-all">{state.source}</p>
@@ -79,11 +64,6 @@ export function ModuleImportNotice() {
           {state.status === "error" ? (
             <p role="alert" className="text-destructive mt-2 text-xs whitespace-pre-wrap">
               {state.message}
-            </p>
-          ) : null}
-          {state.mismatch ? (
-            <p className="text-muted-foreground mt-2 text-xs leading-5">
-              已导入默认分支最新内容，与官网记录的版本不同。官网介绍和测试信息可能尚未同步。
             </p>
           ) : null}
           {busy ? (
@@ -132,51 +112,6 @@ export function ModuleImportNotice() {
           ) : null}
         </aside>
       ) : null}
-      <Dialog
-        open={confirmOpen}
-        onOpenChange={(open) => {
-          if (!open && !action.isPending && state?.status === "confirm")
-            run(() => desktopRpc.modules.confirmImport({ id: state.id, replace: false }));
-        }}
-        onOpenChangeComplete={(open) => {
-          if (!open) clearActiveConfirm();
-        }}
-      >
-        <DialogContent>
-          <DialogHeader>
-            <DialogTitle>替换已有模组？</DialogTitle>
-            <DialogDescription>{activeConfirm?.message}</DialogDescription>
-          </DialogHeader>
-          <p className="text-muted-foreground text-xs break-all">{activeConfirm?.existingPath}</p>
-          <div className="flex justify-end gap-2">
-            <Button
-              variant="ghost"
-              disabled={action.isPending}
-              onClick={() =>
-                state?.status === "confirm" &&
-                run(() => desktopRpc.modules.confirmImport({ id: state.id, replace: false }))
-              }
-            >
-              取消
-            </Button>
-            <Button
-              variant="destructive"
-              disabled={action.isPending}
-              onClick={() =>
-                state?.status === "confirm" &&
-                run(() => desktopRpc.modules.confirmImport({ id: state.id, replace: true }))
-              }
-            >
-              替换并丢弃本地修改
-            </Button>
-          </div>
-          {action.error ? (
-            <p role="alert" className="text-destructive text-sm">
-              {action.error.message}
-            </p>
-          ) : null}
-        </DialogContent>
-      </Dialog>
     </>
   );
 }
