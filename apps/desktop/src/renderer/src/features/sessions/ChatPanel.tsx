@@ -6,19 +6,12 @@ import { documentIdentity } from "@jointarp/module/document-path";
 import type { SpeechPart } from "@shared/speech-text";
 import { useMutation, useQuery } from "@tanstack/react-query";
 import { BookOpen } from "lucide-react";
-import {
-  useCallback,
-  useEffect,
-  useEffectEvent,
-  useImperativeHandle,
-  useRef,
-  useState,
-  type Ref,
-} from "react";
+import { useEffect, useEffectEvent, useImperativeHandle, useRef, useState, type Ref } from "react";
 import { createPortal } from "react-dom";
 
 import { Tooltip } from "../../components/ui/tooltip";
 import { desktopRpc } from "../../desktop-rpc";
+import { useStableCallback } from "../../use-stable-callback";
 import { speechPlayer, useSpeech } from "../tts/use-speech";
 import { CharacterCardDialog } from "./CharacterCardDialog";
 import type { ChatTimelineEntry } from "./chat-timeline";
@@ -160,19 +153,16 @@ function RoomChat({
   const speechPlayerPaths = new Set(
     roles.flatMap((role) => (role.path ? [documentIdentity(role.path)] : [])),
   );
-  const onSpeechMessage = useCallback(
-    (id: string, parts: SpeechPart[]) => {
-      if (speech.available && speech.settings.data?.automatic)
-        for (const part of parts)
-          speechPlayer.enqueue({
-            owner: roomId,
-            key: `${roomId}:${id}:${part.key}`,
-            text: part.text,
-            speaker: part.speaker,
-          });
-    },
-    [roomId, speech.available, speech.settings.data?.automatic],
-  );
+  const onSpeechMessage = useStableCallback((id: string, parts: SpeechPart[]) => {
+    if (speech.available && speech.settings.data?.automatic)
+      for (const part of parts)
+        speechPlayer.enqueue({
+          owner: roomId,
+          key: `${roomId}:${id}:${part.key}`,
+          text: part.text,
+          speaker: part.speaker,
+        });
+  });
   const log = useChatLog({
     client,
     roomId,
@@ -218,13 +208,10 @@ function RoomChat({
   );
   const resolveNpcPortrait = createNpcPortraitResolver(npcViews);
   const timeline = log.timeline;
-  const onBottomChange = useCallback(
-    (atBottom: boolean) => {
-      bottom.current = atBottom;
-      if (atBottom) clearUnread();
-    },
-    [clearUnread],
-  );
+  const onBottomChange = useStableCallback((atBottom: boolean) => {
+    bottom.current = atBottom;
+    if (atBottom) clearUnread();
+  });
   const lastPlayerSequence = latestPlayerSequence(messages);
   const readyCard = findReadyCard(messages);
   const mentionTargets = useQuery({
@@ -246,9 +233,9 @@ function RoomChat({
     .filter((target) => target.id !== playerId)
     .map((target) => ({ ...target, name: target.label }));
   const mentionTargetIds = chatMentionTargetIds(mentionTargets.data, playerId, roleMap);
-  const onBottomInsetChange = useCallback((height: number) => {
+  const onBottomInsetChange = useStableCallback((height: number) => {
     messageList.current?.setBottomInset(height);
-  }, []);
+  });
 
   const announcedView = useRef(false);
   const notifyGateChange = useEffectEvent((open: boolean) => onGateChange?.(open));
@@ -277,22 +264,16 @@ function RoomChat({
     onError: (reason) => log.reportError(`重试失败：${errorMessage(reason)}`),
   });
   const retryMutate = retry.mutate;
-  const handleRetry = useCallback(
-    (messageId: string) => {
-      retryMutate({ messageId });
-    },
-    [retryMutate],
-  );
+  const handleRetry = useStableCallback((messageId: string) => {
+    retryMutate({ messageId });
+  });
   const { convertToChat } = composer;
-  const handleConvertToChat = useCallback(
-    (id: string) => {
-      void convertToChat(id);
-    },
-    [convertToChat],
-  );
-  const handleLoadOlder = useCallback(() => {
+  const handleConvertToChat = useStableCallback((id: string) => {
+    void convertToChat(id);
+  });
+  const handleLoadOlder = useStableCallback(() => {
     void loadOlder();
-  }, [loadOlder]);
+  });
   const retryingMessageId = retry.isPending ? retry.variables?.messageId : undefined;
   const retryDisabled = retry.isPending || Boolean(log.chatActivity?.running);
   const emptyState = !messages.length ? (
@@ -358,7 +339,7 @@ function RoomChat({
     return () => {
       active = false;
     };
-  }, []);
+  });
   const needMarkdown = !showLobby && messages.length > 0;
   const contentReady = viewReady && (!needMarkdown || markdownReady);
   useComposerFocus(

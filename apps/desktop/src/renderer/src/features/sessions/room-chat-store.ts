@@ -55,6 +55,11 @@ export class RoomChatStore {
     private readonly roomId: string,
   ) {}
   getSnapshot = () => this.state;
+  getMessagesSnapshot = () => this.state.messages;
+  getTimelineSnapshot = () => this.state.timeline;
+  getPendingIdsSnapshot = () => this.state.pendingMessageIds;
+  getInputSnapshot = () =>
+    this.state.submissionMode.mode + "|" + this.state.pendingMessageIds.join(",");
   subscribe = (listener: () => void) => {
     this.listeners.add(listener);
     return () => {

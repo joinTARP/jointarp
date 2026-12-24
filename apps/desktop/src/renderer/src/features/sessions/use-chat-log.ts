@@ -47,7 +47,7 @@ export function useChatLog({
   playerCharacterPaths,
 }: ChatLogOptions) {
   const shared = roomConnection(client, roomId, localRoomModuleLoader);
-  const { snapshot, pendingIds } = useChatSnapshot(shared);
+  const chatSnapshot = useChatSnapshot(shared);
   const connection = useSyncExternalStore(shared.subscribe, shared.getConnectionSnapshot);
   const chatActivity = useSyncExternalStore(shared.subscribe, shared.getChatActivitySnapshot);
   const [error, reportError] = useState("");
@@ -111,13 +111,13 @@ export function useChatLog({
   const actions = useChatLogActions(shared, reportError, lifecycle);
   const clearUnread = useCallback(() => setUnread(false), []);
   return {
-    messages: snapshot.messages,
-    timeline: snapshot.timeline,
-    submissionMode: snapshot.submissionMode.mode,
+    messages: chatSnapshot.messages,
+    timeline: chatSnapshot.timeline,
+    submissionMode: chatSnapshot.submissionMode,
     chatActivity,
-    steering: snapshot.steering,
-    isHost: snapshot.isHost,
-    pendingIds,
+    steering: chatSnapshot.steering,
+    isHost: chatSnapshot.isHost,
+    pendingIds: chatSnapshot.pendingIds,
     actions,
     error,
     reportError,
@@ -126,10 +126,10 @@ export function useChatLog({
       : connection.error
         ? `同步失败：${connection.error.message}`
         : "正在连接…",
-    hasMore: snapshot.hasMore,
+    hasMore: chatSnapshot.hasMore,
     loadingHistory,
-    ready: snapshot.initialized && chatActivity !== undefined,
-    viewReady: snapshot.initialized || Boolean(connection.error),
+    ready: chatSnapshot.initialized && chatActivity !== undefined,
+    viewReady: chatSnapshot.initialized || Boolean(connection.error),
     unread,
     clearUnread,
     loadOlder,
@@ -152,7 +152,41 @@ function useChatLogActions(
 }
 
 function useChatSnapshot(shared: ReturnType<typeof roomConnection>) {
-  const snapshot = useSyncExternalStore(shared.chat.subscribe, shared.chat.getSnapshot);
-  const pendingIds = new Set(snapshot.pendingMessageIds);
-  return { snapshot, pendingIds };
+  const messages = useSyncExternalStore(shared.chat.subscribe, shared.chat.getMessagesSnapshot);
+  const timeline = useSyncExternalStore(shared.chat.subscribe, shared.chat.getTimelineSnapshot);
+  const pendingMessageIds = useSyncExternalStore(
+    shared.chat.subscribe,
+    shared.chat.getPendingIdsSnapshot,
+  );
+  const submissionMode = useSyncExternalStore(
+    shared.chat.subscribe,
+    () => shared.chat.getSnapshot().submissionMode.mode,
+  );
+  const hasMore = useSyncExternalStore(
+    shared.chat.subscribe,
+    () => shared.chat.getSnapshot().hasMore,
+  );
+  const initialized = useSyncExternalStore(
+    shared.chat.subscribe,
+    () => shared.chat.getSnapshot().initialized,
+  );
+  const steering = useSyncExternalStore(
+    shared.chat.subscribe,
+    () => shared.chat.getSnapshot().steering,
+  );
+  const isHost = useSyncExternalStore(
+    shared.chat.subscribe,
+    () => shared.chat.getSnapshot().isHost,
+  );
+  const pendingIds = new Set(pendingMessageIds);
+  return {
+    messages,
+    timeline,
+    pendingIds,
+    submissionMode,
+    hasMore,
+    initialized,
+    steering,
+    isHost,
+  };
 }
