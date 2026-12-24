@@ -58,6 +58,8 @@ export function useFlushSettingsNow() {
 export function useRegisterSave(save: Save) {
   const scope = useContext(SaveContext);
   const latest = useRef(save);
-  latest.current = save;
+  useLayoutEffect(() => {
+    latest.current = save;
+  });
   useLayoutEffect(() => scope?.register(() => latest.current()), [scope?.register]);
 }

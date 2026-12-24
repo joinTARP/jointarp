@@ -95,7 +95,7 @@ export function HandlebarsContent({
       if (html.name.startsWith("tarp-")) {
         try {
           const component = templateComponentNode(html.name, html.attribs);
-          if (!component) throw new Error(`未定义模板组件：${html.attribs.name ?? html.name}`);
+          if (!component) missingComponent(html.attribs.name ?? html.name);
           const parsed = templateComponentSchema.parse(component);
           if (context.documentType)
             validateTemplateComponent(
@@ -160,4 +160,8 @@ export function HandlebarsContent({
       />
     );
   }
+}
+
+function missingComponent(name: string): never {
+  throw new Error(`未定义模板组件：${name}`);
 }

@@ -1,7 +1,7 @@
 import type { DocumentField } from "@jointarp/module/document-type";
 import type { ReferenceCollectionLayout } from "@jointarp/module/reference-collection";
 import { LayoutGrid, List, PanelsTopLeft, Search } from "lucide-react";
-import { lazy, Suspense, useMemo, useState } from "react";
+import { lazy, Suspense, useState } from "react";
 
 import { Button } from "../../components/ui/button";
 import { Input } from "../../components/ui/input";
@@ -51,11 +51,8 @@ export function ReferenceCollection({
 }) {
   const documents = useDocumentReferenceIndex();
   const roomId = useRoomDocumentId();
-  const rows = useMemo(
-    () => buildReferenceCollectionRows(value, field, config, documents, !roomId),
-    [value, field, config, documents, roomId],
-  );
-  const candidates = useMemo(() => roomCollectionCandidates(rows, documents), [rows, documents]);
+  const rows = buildReferenceCollectionRows(value, field, config, documents, !roomId);
+  const candidates = roomCollectionCandidates(rows, documents);
   if (!roomId) return <ReferenceCollectionView rows={rows} field={field} config={config} />;
   return (
     <Suspense

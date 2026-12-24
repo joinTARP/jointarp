@@ -1,6 +1,6 @@
 import type Konva from "konva";
 import { useReducedMotion } from "motion/react";
-import { useEffect, useLayoutEffect, useMemo, useRef } from "react";
+import { useEffect, useLayoutEffect, useRef } from "react";
 import { Image as KonvaImage } from "react-konva";
 
 import {
@@ -27,10 +27,7 @@ export function MapTerrain({
     { canvas: HTMLCanvasElement; image?: HTMLImageElement; id: string } | undefined
   >(undefined);
   const reducedMotion = useReducedMotion();
-  const layers = useMemo(
-    () => createFogLayers(resource, view, image, maxResolution),
-    [resource, view.explored, view.visible, image, maxResolution],
-  );
+  const layers = createFogLayers(resource, view, image, maxResolution);
 
   // 离屏迷雾图层变更或卸载时及时清空像素缓冲，避免 2048px 离屏 Canvas 长期滞留显存。
   useEffect(() => {

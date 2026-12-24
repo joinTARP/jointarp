@@ -3,6 +3,7 @@ import { useEffect, useRef, useState } from "react";
 import { Button } from "../../components/ui/button";
 import { Input } from "../../components/ui/input";
 import { desktopRpc } from "../../desktop-rpc";
+import { withCleanup } from "../../with-cleanup";
 
 type Status = Awaited<ReturnType<typeof desktopRpc.ai.subscription.status>>;
 
@@ -54,36 +55,46 @@ export function SubscriptionLogin({
     setError("");
     setCode("");
     onConnected(false);
-    try {
-      const { id } = await desktopRpc.ai.subscription.start({ method });
-      if (!mounted.current) {
-        await desktopRpc.ai.subscription.cancel({ id });
-        return;
-      }
-      attempt.current = id;
-      setStatus(await desktopRpc.ai.subscription.status());
-    } catch {
-      setError("无法启动登录，请重试。");
-    } finally {
-      if (mounted.current) setBusy(false);
-    }
+    return withCleanup(
+      async () => {
+        try {
+          const { id } = await desktopRpc.ai.subscription.start({ method });
+          if (!mounted.current) {
+            await desktopRpc.ai.subscription.cancel({ id });
+            return;
+          }
+          attempt.current = id;
+          setStatus(await desktopRpc.ai.subscription.status());
+        } catch {
+          setError("无法启动登录，请重试。");
+        }
+      },
+      () => {
+        if (mounted.current) setBusy(false);
+      },
+    );
   }
 
   async function action(fn: () => Promise<unknown>) {
     setBusy(true);
     setError("");
-    try {
-      await fn();
-      const next = await desktopRpc.ai.subscription.status();
-      if (mounted.current) {
-        setStatus(next);
-        onConnected(next.connected && next.status !== "pending");
-      }
-    } catch {
-      if (mounted.current) setError("操作失败，请重试。");
-    } finally {
-      if (mounted.current) setBusy(false);
-    }
+    return withCleanup(
+      async () => {
+        try {
+          await fn();
+          const next = await desktopRpc.ai.subscription.status();
+          if (mounted.current) {
+            setStatus(next);
+            onConnected(next.connected && next.status !== "pending");
+          }
+        } catch {
+          if (mounted.current) setError("操作失败，请重试。");
+        }
+      },
+      () => {
+        if (mounted.current) setBusy(false);
+      },
+    );
   }
 
   const pending = status?.status === "pending";

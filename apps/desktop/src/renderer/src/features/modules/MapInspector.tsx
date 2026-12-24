@@ -16,11 +16,12 @@ import {
   Undo2,
   X,
 } from "lucide-react";
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 
 import { PageToolbarHeader } from "../../components/StickyPageToolbar";
 import { Button } from "../../components/ui/button";
 import { desktopOrpc, desktopRpc } from "../../desktop-rpc";
+import { withCleanup } from "../../with-cleanup";
 import { useDocumentImage } from "./document-image";
 import { previewSight } from "./map-inspector-sight";
 import { MapConnections } from "./MapConnections";
@@ -31,7 +32,7 @@ export function MapInspector({ path }: { path: string }) {
   const query = useQuery(desktopOrpc.modules.maps.queryOptions({ input: { path } }));
   const [lastMap, setLastMap] = useState<ModuleMap>();
   const maps = query.data?.maps ?? emptyMaps;
-  const hierarchy = useMemo(() => {
+  const hierarchy = (() => {
     const byId = new Map(maps.map((map) => [map.id, map]));
     return maps
       .map((map) => {
@@ -51,7 +52,7 @@ export function MapInspector({ path }: { path: string }) {
         return { id: map.id, chain, label };
       })
       .sort((a, b) => a.label.localeCompare(b.label, "zh"));
-  }, [maps]);
+  })();
   const current = maps.find((map) => map.id === lastMap?.id);
   const stale =
     !!lastMap && !current && !!query.data?.issues.some((issue) => issue.path === lastMap.path);
@@ -124,6 +125,68 @@ export function MapInspector({ path }: { path: string }) {
 const layers = { walls: "墙线", doors: "门", regions: "区域", starts: "起点", sight: "视野" };
 type Layer = keyof typeof layers;
 
+function useMapPreview(config: MapConfig) {
+  const [session, setSession] = useState<{ config: MapConfig; revision: string }>();
+  const [edits, setEdits] = useState<MapEdit[]>([]);
+  const [moving, setMoving] = useState<VertexEdit>();
+  const m = (() => {
+    if (!session) return config;
+    return (moving ? [...edits, moving] : edits).reduce(applyMapEdit, session.config);
+  })();
+  const [visible, setVisible] = useState<Record<Layer, boolean>>({
+    walls: true,
+    doors: true,
+    regions: true,
+    starts: true,
+    sight: true,
+  });
+  const [at, setAt] = useState<MapPoint>();
+  const objects = [
+    ...m.walls.map((w, i) => ({
+      key: `walls[${i}]`,
+      name: `墙线 ${i + 1}`,
+      points: w.points,
+      layer: "walls" as const,
+    })),
+    ...m.doors.map((d, i) => ({
+      key: `doors[${i}]`,
+      name: d.id,
+      points: [d.from, d.to],
+      layer: "doors" as const,
+    })),
+    ...m.starts.map((s, i) => ({
+      key: `starts[${i}]`,
+      name: s.name,
+      points: [s.at],
+      layer: "starts" as const,
+    })),
+    ...m.regions.map((r, i) => ({
+      key: `regions[${i}]`,
+      name: r.name ?? r.id,
+      points: r.points,
+      layer: "regions" as const,
+    })),
+  ];
+  const point =
+    at && at[0] >= 0 && at[1] >= 0 && at[0] <= m.width && at[1] <= m.height ? at : undefined;
+  const sight = point && visible.sight ? previewSight(m, point) : [];
+  return {
+    session,
+    setSession,
+    edits,
+    setEdits,
+    moving,
+    setMoving,
+    visible,
+    setVisible,
+    setAt,
+    m,
+    objects,
+    point,
+    sight,
+  };
+}
+
 function MapSheet({
   map,
   hierarchy,
@@ -144,9 +207,21 @@ function MapSheet({
   reload: () => Promise<unknown>;
 }) {
   const { path } = map;
-  const [session, setSession] = useState<{ config: MapConfig; revision: string }>();
-  const [edits, setEdits] = useState<MapEdit[]>([]);
-  const [moving, setMoving] = useState<VertexEdit>();
+  const {
+    session,
+    setSession,
+    edits,
+    setEdits,
+    moving,
+    setMoving,
+    visible,
+    setVisible,
+    setAt,
+    m,
+    objects,
+    point,
+    sight,
+  } = useMapPreview(map.config);
   const [busy, setBusy] = useState(false);
   const [message, setMessage] = useState("");
   const [discard, setDiscard] = useState(false);
@@ -168,10 +243,6 @@ function MapSheet({
       return true;
     },
   });
-  const m = useMemo(() => {
-    if (!session) return map.config;
-    return (moving ? [...edits, moving] : edits).reduce(applyMapEdit, session.config);
-  }, [map.config, session, edits, moving]);
   function selectTool(value: typeof tool) {
     setTool(value);
     setHover(undefined);
@@ -200,37 +271,39 @@ function MapSheet({
     setBusy(true);
     pin(map);
     setMessage("");
-    try {
-      setSession(await desktopRpc.modules.openMapEdit(file));
-    } catch (error) {
-      setMessage(String(error));
-      pin(undefined);
-    } finally {
-      setBusy(false);
-    }
+    return withCleanup(
+      async () => {
+        try {
+          setSession(await desktopRpc.modules.openMapEdit(file));
+        } catch (error) {
+          setMessage(String(error));
+          pin(undefined);
+        }
+      },
+      () => {
+        setBusy(false);
+      },
+    );
   }
   async function save() {
     if (!session) return;
     setBusy(true);
-    try {
-      await desktopRpc.modules.saveMapEdit({ ...file, revision: session.revision, edits });
-      await reload();
-      finish();
-      setMessage("地图已保存");
-    } catch (error) {
-      setMessage(error instanceof Error ? error.message : String(error));
-    } finally {
-      setBusy(false);
-    }
+    return withCleanup(
+      async () => {
+        try {
+          await desktopRpc.modules.saveMapEdit({ ...file, revision: session.revision, edits });
+          await reload();
+          finish();
+          setMessage("地图已保存");
+        } catch (error) {
+          setMessage(error instanceof Error ? error.message : String(error));
+        }
+      },
+      () => {
+        setBusy(false);
+      },
+    );
   }
-  const [visible, setVisible] = useState<Record<Layer, boolean>>({
-    walls: true,
-    doors: true,
-    regions: true,
-    starts: true,
-    sight: true,
-  });
-  const [at, setAt] = useState<MapPoint>();
   const svgRef = useRef<SVGSVGElement>(null);
   const [camera, setCamera] = useState({ x: 0, y: 0, scale: 1 });
   const drag = useRef<{
@@ -264,47 +337,12 @@ function MapSheet({
     svg.addEventListener("wheel", wheel, { passive: false });
     return () => svg.removeEventListener("wheel", wheel);
   }, [camera.scale]);
-  const objects = useMemo(
-    () => [
-      ...m.walls.map((w, i) => ({
-        key: `walls[${i}]`,
-        name: `墙线 ${i + 1}`,
-        points: w.points,
-        layer: "walls" as const,
-      })),
-      ...m.doors.map((d, i) => ({
-        key: `doors[${i}]`,
-        name: d.id,
-        points: [d.from, d.to],
-        layer: "doors" as const,
-      })),
-      ...m.starts.map((s, i) => ({
-        key: `starts[${i}]`,
-        name: s.name,
-        points: [s.at],
-        layer: "starts" as const,
-      })),
-      ...m.regions.map((r, i) => ({
-        key: `regions[${i}]`,
-        name: r.name ?? r.id,
-        points: r.points,
-        layer: "regions" as const,
-      })),
-    ],
-    [m],
-  );
   const object = objects.find((o) => o.key === objectKey && visible[o.layer]);
   const [copy, setCopy] = useState("");
   const [failed, setFailed] = useState("");
   const localImage = !/^(?:[a-z]+:|[/\\])/i.test(m.image) && !m.image.split(/[/\\]/).includes("..");
   const src = useDocumentImage("", localImage ? m.image : undefined);
   const href = src && src + "&revision=" + version;
-  const point =
-    at && at[0] >= 0 && at[1] >= 0 && at[0] <= m.width && at[1] <= m.height ? at : undefined;
-  const sight = useMemo(
-    () => (point && visible.sight ? previewSight(m, point) : []),
-    [m, point, visible.sight],
-  );
   const draft = line.length > 0 || !!first;
   const dirty = edits.length > 0 || draft;
   const canSave = !!session && !!edits.length && !draft && !moving && !busy;

@@ -1,7 +1,7 @@
 import type { CardData } from "@jointarp/core/shared/game";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { Check, ChevronRight, UserRound, UsersRound } from "lucide-react";
-import { useRef } from "react";
+import { useLayoutEffect, useRef } from "react";
 
 import { Button } from "../../components/ui/button";
 import { desktopOrpc, desktopRpc } from "../../desktop-rpc";
@@ -30,11 +30,13 @@ export function CompanionLaunchCard({
   const launch = useRoomLaunch(roomId);
   const party = useRoomCompanions(roomId, pending && mine);
   const latest = useRef<LaunchCommandProgress | undefined>(undefined);
-  if (launch.data)
-    latest.current =
-      latest.current?.roomId === roomId
-        ? mergeLaunchCommandProgress(latest.current, roomId, launch.data)
-        : { roomId, room: launch.data.room, progress: launch.data.progress };
+  useLayoutEffect(() => {
+    if (launch.data)
+      latest.current =
+        latest.current?.roomId === roomId
+          ? mergeLaunchCommandProgress(latest.current, roomId, launch.data)
+          : { roomId, room: launch.data.room, progress: launch.data.progress };
+  });
   const flow = useMutation({
     mutationFn: async (action: "chooseCompanions" | "beginAdventure") => {
       const state = latest.current;

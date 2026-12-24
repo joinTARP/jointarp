@@ -3,7 +3,7 @@ import { searchItems } from "@shared/query";
 import { useQuery } from "@tanstack/react-query";
 import { useSearch } from "@tanstack/react-router";
 import { BookOpenText, FileCode2, FileText, MapIcon, TriangleAlert } from "lucide-react";
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useState } from "react";
 
 import { PageToolbarHeader } from "../../components/StickyPageToolbar";
 import { desktopOrpc } from "../../desktop-rpc";
@@ -52,7 +52,7 @@ export function ModulePage() {
     setSelectedDocumentPath(null);
   }, [path, type]);
 
-  const documentItems = useMemo((): readonly ModuleNavItem[] => {
+  const documentItems = ((): readonly ModuleNavItem[] => {
     if (opened?.status !== "success") return [];
     const types: ModuleNavItem[] = opened.documentTypes.map((documentType) => ({
       id: documentType.id,
@@ -64,9 +64,9 @@ export function ModulePage() {
       return [...types, { id: untypedId, label: "未分类", icon: FileCode2 }];
     }
     return types;
-  }, [opened]);
+  })();
 
-  const readingItems = useMemo((): readonly ModuleNavItem[] => {
+  const readingItems = ((): readonly ModuleNavItem[] => {
     if (opened?.status !== "success") return [];
     return opened.pages.map((item) => ({
       id: `reading:${item.path}`,
@@ -74,9 +74,9 @@ export function ModulePage() {
       icon: BookOpenText,
       reading: item.path,
     }));
-  }, [opened]);
+  })();
 
-  const navGroups = useMemo((): readonly ModuleNavGroup[] => {
+  const navGroups = ((): readonly ModuleNavGroup[] => {
     const typesItem: ModuleNavItem = {
       id: typesPageId,
       label: "文档类型",
@@ -104,7 +104,7 @@ export function ModulePage() {
       ...(documents.length > 0 ? [{ label: "文档", items: documents }] : []),
       ...(meta.length > 0 ? [{ label: "模组", items: meta }] : []),
     ];
-  }, [documentItems, readingItems, searchQuery]);
+  })();
 
   const onTypesPage = !reading && page === "types";
   const selectedReading =
@@ -125,7 +125,7 @@ export function ModulePage() {
           activeId === untypedId ? !document.docType : document.docType === activeId,
         )
       : [];
-  const documentCounts = useMemo(() => {
+  const documentCounts = (() => {
     const counts = new Map<string, number>();
     if (opened?.status !== "success") return counts;
     for (const document of opened.documents) {
@@ -133,7 +133,7 @@ export function ModulePage() {
       counts.set(document.docType, (counts.get(document.docType) ?? 0) + 1);
     }
     return counts;
-  }, [opened]);
+  })();
   const selectedDocumentType =
     opened?.status === "success"
       ? opened.documentTypes.find((documentType) => documentType.id === activeId)

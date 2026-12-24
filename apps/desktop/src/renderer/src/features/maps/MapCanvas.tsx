@@ -3,7 +3,7 @@ import type { MapPoint } from "@jointarp/module/map";
 import { firstBlocked, footprintPixels, snapToGrid } from "@jointarp/module/map-geometry";
 import type Konva from "konva";
 import { LocateFixed, Maximize2, Minus, Plus } from "lucide-react";
-import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useLayoutEffect, useEffectEvent, useState } from "react";
 import { Circle, Group, Image as KonvaImage, Layer, Line, Stage, Text } from "react-konva";
 
 import { Button } from "../../components/ui/button";
@@ -21,14 +21,13 @@ import { MapTerrain } from "./MapTerrain";
 
 function useLoadedImage(src: string | undefined, onError?: (src: string) => void) {
   const [image, setImage] = useState<HTMLImageElement>();
-  const report = useRef(onError);
-  report.current = onError;
+  const report = useEffectEvent((url: string) => onError?.(url));
   useEffect(() => {
     setImage(undefined);
     if (!src) return;
     const element = new window.Image();
     element.onload = () => setImage(element);
-    element.onerror = () => report.current?.(src);
+    element.onerror = () => report(src);
     element.src = src;
     return () => {
       element.onload = null;
@@ -202,14 +201,14 @@ export default function MapCanvas({
   const image = useLoadedImage(
     useDocumentImage(resource.path, resource.image, `room-module:${roomId}`),
   );
-  const fit = useMemo(() => {
+  const fit = (() => {
     const scale = Math.min(size.width / resource.width, size.height / resource.height) || 1;
     return {
       scale,
       x: (size.width - resource.width * scale) / 2,
       y: (size.height - resource.height * scale) / 2,
     };
-  }, [size.width, size.height, resource.width, resource.height]);
+  })();
   const saved = useMapUiSelector(roomId, (state) =>
     interactive ? state.cameras[resource.id] : undefined,
   );
@@ -261,8 +260,10 @@ export default function MapCanvas({
     )
       return snapped;
   };
-  const zoom = (factor: number, anchor = { x: size.width / 2, y: size.height / 2 }) => {
-    setCamera(zoomCamera(camera, factor, fit.scale, anchor));
+  const zoom = (factor: number, anchor?: { x: number; y: number }) => {
+    setCamera(
+      zoomCamera(camera, factor, fit.scale, anchor ?? { x: size.width / 2, y: size.height / 2 }),
+    );
   };
 
   const handleWheel = (event: Konva.KonvaEventObject<WheelEvent>) => {

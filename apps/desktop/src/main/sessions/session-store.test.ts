@@ -291,9 +291,15 @@ describe("游戏房存档", () => {
         await rm(join(directory, name));
         await rename(join(f.root, name), join(directory, name));
       }
-      await symlink(join(directory, "session.sqlite"), join(directory, "session.sqlite-wal"));
+      // 前面的副本目录检查会打开数据库，SQLite 关闭后可能保留 WAL。
+      const wal = join(directory, "session.sqlite-wal");
+      const savedWal = join(f.root, "session.sqlite-wal");
+      const hadWal = (await readdir(directory)).includes("session.sqlite-wal");
+      if (hadWal) await rename(wal, savedWal);
+      await symlink(join(directory, "session.sqlite"), wal);
       await assert.rejects(openSessionDatabase(f.sessions, room.id), /路径/);
-      await rm(join(directory, "session.sqlite-wal"));
+      await rm(wal);
+      if (hadWal) await rename(savedWal, wal);
       const configPath = join(directory, "adventure.json");
       const source = await readFile(configPath, "utf8");
       const mismatched = JSON.parse(source);

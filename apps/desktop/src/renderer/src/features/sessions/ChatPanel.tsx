@@ -6,22 +6,15 @@ import { documentIdentity } from "@jointarp/module/document-path";
 import type { SpeechPart } from "@shared/speech-text";
 import { useMutation, useQuery } from "@tanstack/react-query";
 import { BookOpen } from "lucide-react";
-import {
-  useCallback,
-  useEffect,
-  useImperativeHandle,
-  useMemo,
-  useRef,
-  useState,
-  type Ref,
-} from "react";
+import { useEffect, useEffectEvent, useImperativeHandle, useRef, useState, type Ref } from "react";
 import { createPortal } from "react-dom";
 
 import { Tooltip } from "../../components/ui/tooltip";
 import { desktopRpc } from "../../desktop-rpc";
+import { useStableCallback } from "../../use-stable-callback";
 import { speechPlayer, useSpeech } from "../tts/use-speech";
 import { CharacterCardDialog } from "./CharacterCardDialog";
-import { chatTimeline } from "./chat-timeline";
+import type { ChatTimelineEntry } from "./chat-timeline";
 import { ChatComposer } from "./ChatComposer";
 import { MessageEntry, waitForChatMarkdown } from "./ChatMessageEntry";
 import { ChatMessageList, type ChatMessageListHandle } from "./ChatMessageList";
@@ -79,6 +72,54 @@ export function ChatPanel(props: ChatPanelProps) {
   return <RoomChat key={props.roomId} {...props} />;
 }
 
+function useChatParty(roomId: string, roles: readonly PlayerRole[]) {
+  const party = useRoomCompanions(roomId);
+  const roleMap = chatPlayerRoles(roles, party.data);
+  return { party, roleMap };
+}
+
+function chatPlayerRoles(
+  roles: readonly PlayerRole[],
+  party: ReturnType<typeof useRoomCompanions>["data"],
+) {
+  const map = new Map(roles.map((role) => [role.playerId, role]));
+  for (const seat of party?.seats ?? []) {
+    if (!seat.companion) continue;
+    const character = party?.characters.find((item) => item.id === seat.companion?.characterId);
+    if (!character) continue;
+    const current = map.get(seat.id);
+    map.set(seat.id, {
+      playerId: seat.id,
+      characterId: character.id,
+      name: character.name,
+      image: character.image ?? current?.image,
+      path: character.card?.sourcePath,
+      avatar: character.avatar,
+    });
+  }
+  return map;
+}
+
+function chatMentionTargetIds(
+  targets: readonly { id: string }[] | undefined,
+  playerId: string | undefined,
+  roleMap: ReadonlyMap<string, PlayerRole>,
+) {
+  if (!targets) return undefined;
+  const ids = new Set<string>([HOST_MENTION_ID]);
+  if (playerId) ids.add(playerId);
+  for (const target of targets) ids.add(target.id);
+  for (const id of roleMap.keys()) ids.add(id);
+  return ids;
+}
+
+function latestPlayerSequence(messages: readonly ChatMessage[]) {
+  for (let i = messages.length - 1; i >= 0; i--) {
+    if (messages[i].kind === "player") return messages[i].sequence;
+  }
+  return 0;
+}
+
 function findReadyCard(messages: readonly ChatMessage[]) {
   for (const message of messages) {
     if (message.kind === "card" && message.card.type === "ready") return message;
@@ -108,24 +149,20 @@ function RoomChat({
   const messageList = useRef<ChatMessageListHandle>(null);
   const bottom = useRef(true);
   const speech = useSpeech(roomId);
-  const speechPlayerNames = useMemo(() => new Set(roles.map((role) => role.name)), [roles]);
-  const speechPlayerPaths = useMemo(
-    () => new Set(roles.flatMap((role) => (role.path ? [documentIdentity(role.path)] : []))),
-    [roles],
+  const speechPlayerNames = new Set(roles.map((role) => role.name));
+  const speechPlayerPaths = new Set(
+    roles.flatMap((role) => (role.path ? [documentIdentity(role.path)] : [])),
   );
-  const onSpeechMessage = useCallback(
-    (id: string, parts: SpeechPart[]) => {
-      if (speech.available && speech.settings.data?.automatic)
-        for (const part of parts)
-          speechPlayer.enqueue({
-            owner: roomId,
-            key: `${roomId}:${id}:${part.key}`,
-            text: part.text,
-            speaker: part.speaker,
-          });
-    },
-    [roomId, speech.available, speech.settings.data?.automatic],
-  );
+  const onSpeechMessage = useStableCallback((id: string, parts: SpeechPart[]) => {
+    if (speech.available && speech.settings.data?.automatic)
+      for (const part of parts)
+        speechPlayer.enqueue({
+          owner: roomId,
+          key: `${roomId}:${id}:${part.key}`,
+          text: part.text,
+          speaker: part.speaker,
+        });
+  });
   const log = useChatLog({
     client,
     roomId,
@@ -150,7 +187,8 @@ function RoomChat({
   } = log;
   const profile = usePlayerProfile(reportError);
   const { player } = profile;
-  const party = useRoomCompanions(roomId);
+  const playerId = player?.id;
+  const { party, roleMap } = useChatParty(roomId, roles);
   const relayActive = Boolean(
     party.data?.members.find((member) => member.id === player?.id)?.relay,
   );
@@ -161,46 +199,29 @@ function RoomChat({
   const openCharacter =
     characters.find((item) => item.id === openCharacterId) ??
     party.data?.characters.find((item) => item.id === openCharacterId)?.card;
-  const roleMap = useMemo(() => {
-    const map = new Map(roles.map((role) => [role.playerId, role]));
-    for (const seat of party.data?.seats ?? []) {
-      if (!seat.companion) continue;
-      const character = party.data?.characters.find(
-        (item) => item.id === seat.companion?.characterId,
-      );
-      if (!character) continue;
-      const current = map.get(seat.id);
-      map.set(seat.id, {
-        playerId: seat.id,
-        characterId: character.id,
-        name: character.name,
-        image: character.image ?? current?.image,
-        path: character.card?.sourcePath,
-        avatar: character.avatar,
-      });
-    }
-    return map;
-  }, [roles, party.data]);
   const npcViews = useRoomNpcDocuments(roomId, messages, session.documents, speechPlayerNames);
-  const resolveNpcPortrait = useMemo(() => createNpcPortraitResolver(npcViews), [npcViews]);
-  const timeline = useMemo(() => chatTimeline(messages), [messages]);
-  const onBottomChange = useCallback(
-    (atBottom: boolean) => {
-      bottom.current = atBottom;
-      if (atBottom) clearUnread();
-    },
-    [clearUnread],
+  const narrativePlayerNames = new Set(Array.from(roleMap.values(), (role) => role.name));
+  const narrativePlayerPaths = new Set(
+    Array.from(roleMap.values()).flatMap((role) =>
+      role.path ? [documentIdentity(role.path)] : [],
+    ),
   );
-  const lastPlayerSequence =
-    messages.filter((message) => message.kind === "player").at(-1)?.sequence ?? 0;
+  const resolveNpcPortrait = createNpcPortraitResolver(npcViews);
+  const timeline = log.timeline;
+  const onBottomChange = useStableCallback((atBottom: boolean) => {
+    bottom.current = atBottom;
+    if (atBottom) clearUnread();
+  });
+  const lastPlayerSequence = latestPlayerSequence(messages);
+  const readyCard = findReadyCard(messages);
   const mentionTargets = useQuery({
     queryKey: [
       "chat-mention-targets",
       roomId,
       party.dataUpdatedAt,
       lastPlayerSequence,
-      findReadyCard(messages)?.revision ?? 0,
-      player?.id,
+      readyCard?.revision ?? 0,
+      playerId,
       player?.nickname,
     ],
     queryFn: ({ signal }) => client.chat.mentionTargets({ roomId }, { signal }),
@@ -208,30 +229,17 @@ function RoomChat({
     // 此键含当前身份版本；旧版本无需按普通查询缓存保留半小时。
     gcTime: 0,
   });
-  const mentions = useMemo(
-    () =>
-      (mentionTargets.data ?? [])
-        .filter((target) => target.id !== player?.id)
-        .map((target) => ({ ...target, name: target.label })),
-    [mentionTargets.data, player?.id],
-  );
-  const mentionTargetIds = useMemo(() => {
-    if (!mentionTargets.data) return undefined;
-    const ids = new Set<string>([HOST_MENTION_ID]);
-    if (player?.id) ids.add(player.id);
-    for (const target of mentionTargets.data) ids.add(target.id);
-    for (const id of roleMap.keys()) ids.add(id);
-    return ids;
-  }, [mentionTargets.data, player?.id, roleMap]);
-  const onBottomInsetChange = useCallback((height: number) => {
+  const mentions = (mentionTargets.data ?? [])
+    .filter((target) => target.id !== playerId)
+    .map((target) => ({ ...target, name: target.label }));
+  const mentionTargetIds = chatMentionTargetIds(mentionTargets.data, playerId, roleMap);
+  const onBottomInsetChange = useStableCallback((height: number) => {
     messageList.current?.setBottomInset(height);
-  }, []);
+  });
 
   const announcedView = useRef(false);
-  const onGateChangeRef = useRef(onGateChange);
-  const onViewReadyRef = useRef(onViewReady);
-  onGateChangeRef.current = onGateChange;
-  onViewReadyRef.current = onViewReady;
+  const notifyGateChange = useEffectEvent((open: boolean) => onGateChange?.(open));
+  const notifyViewReady = useEffectEvent((lobby: boolean) => onViewReady?.(lobby));
   const composer = useChatComposer({
     roomId,
     client,
@@ -256,39 +264,30 @@ function RoomChat({
     onError: (reason) => log.reportError(`重试失败：${errorMessage(reason)}`),
   });
   const retryMutate = retry.mutate;
-  const handleRetry = useCallback(
-    (messageId: string) => {
-      retryMutate({ messageId });
-    },
-    [retryMutate],
-  );
-  const handleConvertToChat = useCallback(
-    (id: string) => {
-      void composer.convertToChat(id);
-    },
-    [composer.convertToChat],
-  );
-  const handleLoadOlder = useCallback(() => {
+  const handleRetry = useStableCallback((messageId: string) => {
+    retryMutate({ messageId });
+  });
+  const { convertToChat } = composer;
+  const handleConvertToChat = useStableCallback((id: string) => {
+    void convertToChat(id);
+  });
+  const handleLoadOlder = useStableCallback(() => {
     void loadOlder();
-  }, [loadOlder]);
+  });
   const retryingMessageId = retry.isPending ? retry.variables?.messageId : undefined;
   const retryDisabled = retry.isPending || Boolean(log.chatActivity?.running);
-  const emptyState = useMemo(
-    () =>
-      !messages.length ? (
-        <div className="flex min-h-72 flex-col items-center justify-center py-16 text-center">
-          <BookOpen className="text-ring mx-auto mb-5 size-8" strokeWidth={1.3} />
-          <h3 className="text-xl font-semibold">{ready ? "开始这场冒险" : "正在加载消息"}</h3>
-          <p className="text-muted-foreground mt-3 text-sm">
-            {ready ? "发条消息，和主持人一起开始故事。" : "正在同步这段冒险的记录…"}
-          </p>
-        </div>
-      ) : null,
-    [messages.length, ready],
-  );
+  const emptyState = !messages.length ? (
+    <div className="flex min-h-72 flex-col items-center justify-center py-16 text-center">
+      <BookOpen className="text-ring mx-auto mb-5 size-8" strokeWidth={1.3} />
+      <h3 className="text-xl font-semibold">{ready ? "开始这场冒险" : "正在加载消息"}</h3>
+      <p className="text-muted-foreground mt-3 text-sm">
+        {ready ? "发条消息，和主持人一起开始故事。" : "正在同步这段冒险的记录…"}
+      </p>
+    </div>
+  ) : null;
   const { chatStatus, quickMention, convertingMessageId } = composer;
-  const renderMessage = useCallback(
-    ({ message, key, grouped, detailsMessage }: ReturnType<typeof chatTimeline>[number]) => {
+  const renderMessage = useStableCallback(
+    ({ message, key, grouped, detailsMessage }: ChatTimelineEntry) => {
       if (message.kind === "card")
         return (
           <LaunchCard
@@ -302,6 +301,8 @@ function RoomChat({
         return <DiceCard message={message} player={player} client={client} />;
       return (
         <MessageEntry
+          playerCharacterNames={narrativePlayerNames}
+          playerCharacterPaths={narrativePlayerPaths}
           currentPlayerId={player?.id}
           speechOwner={roomId}
           speechId={`${roomId}:${key}`}
@@ -324,27 +325,8 @@ function RoomChat({
         />
       );
     },
-    [
-      client,
-      convertingMessageId,
-      handleConvertToChat,
-      handleRetry,
-      log.isHost,
-      mentionTargetIds,
-      player,
-      quickMention,
-      resolveNpcPortrait,
-      retryDisabled,
-      retryingMessageId,
-      roomId,
-      session.module.hostAvatar,
-      session.module.hostName,
-      showReasoning,
-      speech.available,
-    ],
   );
   useImperativeHandle(actionsRef, () => ({ mention: quickMention }), [quickMention]);
-  const readyCard = findReadyCard(messages);
   const storyStarted = messages.some(
     (message) =>
       message.kind === "scripted" || (message.kind === "card" && message.card.type !== "ready"),
@@ -359,7 +341,7 @@ function RoomChat({
     return () => {
       active = false;
     };
-  }, []);
+  });
   const needMarkdown = !showLobby && messages.length > 0;
   const contentReady = viewReady && (!needMarkdown || markdownReady);
   useComposerFocus(
@@ -368,12 +350,12 @@ function RoomChat({
     composer.toggleChatOnly,
   );
   useEffect(() => {
-    onGateChangeRef.current?.(showLobby);
+    notifyGateChange(showLobby);
     if (contentReady && !announcedView.current) {
       announcedView.current = true;
-      onViewReadyRef.current?.(showLobby);
+      notifyViewReady(showLobby);
     }
-    return () => onGateChangeRef.current?.(false);
+    return () => notifyGateChange(false);
   }, [showLobby, contentReady]);
 
   return (

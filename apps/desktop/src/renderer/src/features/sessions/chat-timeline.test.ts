@@ -20,6 +20,7 @@ const { DiceCard } = await import("./DiceCard");
 const { frameTextBuffer, streamTextPacer } = await import("./use-frame-text");
 
 import type { GameClient } from "./game-client";
+import { emptyRoomChat, RoomChatStore } from "./room-chat-store";
 
 const frames = {
   request: (callback: (time: number) => void) => Number(setTimeout(() => callback(Date.now()), 16)),
@@ -176,6 +177,8 @@ test("只有自己的待提交行动显示改为聊天，转换后旗帜和操�
         TooltipProvider,
         null,
         createElement(MessageEntry, {
+          playerCharacterNames: new Set<string>(),
+          playerCharacterPaths: new Set<string>(),
           message,
           currentPlayerId: viewer,
           grouped: false,
@@ -283,6 +286,65 @@ test("AI 队友沉默和后台思考回合不在聊天时间线中显示，仅�
   );
 });
 
+test("流式更新复用历史行，修订、隐藏和插入后与完整时间线一致", () => {
+  const store = new RoomChatStore({} as GameClient, "room");
+  const assistant: ChatMessage = {
+    ...player("host", 3),
+    kind: "assistant",
+    status: "running",
+    attemptId: "a",
+    agentMessages: [native("开场")],
+  };
+  const first = player("first", 1);
+  const next = player("next", 2);
+  store.initialize({ ...emptyRoomChat(), messages: [first, next, assistant] });
+  const before = store.getSnapshot();
+  const event = {
+    type: "agent" as const,
+    cursor: 1,
+    messageId: assistant.id,
+    attemptId: "a",
+    revision: 1,
+    events: [{ type: "text_delta" as const, messageIndex: 0, contentIndex: 0, delta: "继续" }],
+  };
+  store.applyEvent(event);
+  const streamed = store.getSnapshot();
+  assert.equal(streamed.timeline[0], before.timeline[0]);
+  assert.equal(streamed.timeline[1], before.timeline[1]);
+  assert.notEqual(streamed.timeline[2], before.timeline[2]);
+  assert.equal(before.timeline[2].message, assistant);
+  assert.deepEqual(streamed.timeline, chatTimeline(streamed.messages));
+  store.applyEvent(event);
+  assert.equal(store.getSnapshot(), streamed);
+  assert.throws(() => store.applyEvent({ ...event, revision: 3 }), /同步/);
+  assert.equal(store.getSnapshot(), streamed);
+
+  function accept(message: ChatMessage) {
+    store.acceptMessage(message);
+    const snapshot = store.getSnapshot();
+    assert.deepEqual(snapshot.timeline, chatTimeline(snapshot.messages));
+    return snapshot;
+  }
+  const appended = accept(player("later", 4));
+  assert.equal(appended.timeline[2], streamed.timeline[2]);
+  const revised = accept({ ...first, revision: 1, nickname: "新昵称" });
+  assert.equal(revised.timeline[1].grouped, false);
+  assert.equal(revised.timeline[3], appended.timeline[3]);
+  assert.equal(
+    accept({ ...assistant, revision: 2, internal: true, status: "complete" }).timeline.length,
+    3,
+  );
+  accept({ ...assistant, revision: 3, status: "complete" });
+  accept(player("older", 0));
+  accept({ ...next, revision: 1, sequence: 6, pendingAgent: true });
+  const moved = accept({ ...next, revision: 2, sequence: 6, pendingAgent: false });
+  assert.equal(moved.messages.at(-1)?.id, next.id);
+  assert.deepEqual(moved.pendingMessageIds, []);
+  store.reset();
+  assert.throws(() => store.applyEvent(event), /快照/);
+  assert.equal(accept(first).timeline.length, 1);
+});
+
 test("检定切分的叙述只在首段显示完整推理，前插历史保留消息键，旧回合骰子独立保留", () => {
   const assistant: ChatMessage = {
     ...player("assistant", 1),
@@ -304,6 +366,19 @@ test("检定切分的叙述只在首段显示完整推理，前插历史保留�
       afterMessageIndex: 0,
     },
   };
+  const store = new RoomChatStore({} as GameClient, "room");
+  for (const message of [
+    player("older", 0),
+    assistant,
+    dice,
+    { ...assistant, revision: 1, agentMessages: [native("请进行检定"), native("入口打开")] },
+    { ...assistant, revision: 2, attemptId: "retry" },
+    { ...dice, revision: 1, dice: { ...dice.dice, sourceAttemptId: "retry" } },
+  ]) {
+    store.acceptMessage(message);
+    const { timeline, messages } = store.getSnapshot();
+    assert.deepEqual(timeline, chatTimeline(messages));
+  }
   const entries = chatTimeline([assistant, dice]);
   const beforeDice = chatTimeline([
     { ...assistant, agentMessages: assistant.agentMessages.slice(0, 1) },
@@ -453,6 +528,8 @@ test("队友流式实时分段展开、提前展示行动蓝旗，并保持终�
         TooltipProvider,
         null,
         createElement(MessageEntry, {
+          playerCharacterNames: new Set<string>(),
+          playerCharacterPaths: new Set<string>(),
           message,
           grouped: false,
           speechOwner: "room",

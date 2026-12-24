@@ -5,6 +5,7 @@ import { PageToolbarHeader } from "../../components/StickyPageToolbar";
 import { Button } from "../../components/ui/button";
 import { Input } from "../../components/ui/input";
 import { desktopOrpc, desktopRpc } from "../../desktop-rpc";
+import { withCleanup } from "../../with-cleanup";
 import { errorMessage } from "../sessions/game-client";
 import { speechPlayer } from "../tts/use-speech";
 
@@ -25,18 +26,23 @@ function Connection({
   async function save(remove = false) {
     setBusy(true);
     setError("");
-    try {
-      if (remove) {
-        await desktopRpc.tts.disconnect({ provider });
-        speechPlayer.stop();
-      } else await desktopRpc.tts.connect({ provider, apiKey: key.trim() });
-      setKey("");
-      await refresh();
-    } catch (reason) {
-      setError(errorMessage(reason));
-    } finally {
-      setBusy(false);
-    }
+    return withCleanup(
+      async () => {
+        try {
+          if (remove) {
+            await desktopRpc.tts.disconnect({ provider });
+            speechPlayer.stop();
+          } else await desktopRpc.tts.connect({ provider, apiKey: key.trim() });
+          setKey("");
+          await refresh();
+        } catch (reason) {
+          setError(errorMessage(reason));
+        }
+      },
+      () => {
+        setBusy(false);
+      },
+    );
   }
   return (
     <form

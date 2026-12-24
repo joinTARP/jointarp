@@ -30,6 +30,7 @@
     "hutch.config.ts",
     "src/**/*.ts",
     "src/**/*.tsx",
+    "scripts/check-renderer-memo.ts",
     "scripts/desktop.ts",
     "scripts/renderer-csp.ts",
     "scripts/runtime-smoke.ts",

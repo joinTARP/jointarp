@@ -161,18 +161,27 @@ export function applyChatEvent(messages: ChatMessage[], event: ChatEvent): ChatM
       (a, b) => a.sequence - b.sequence,
     );
   }
+  const updated = applyAgentEvent(existing, event);
+  if (updated === existing) return messages;
+  return messages.map((message) => (message.id === id ? updated : message));
+}
+
+/** 已有消息索引的调用方直接传入目标，复用版本和回合校验。 */
+export function applyAgentEvent(
+  existing: ChatMessage | undefined,
+  event: Extract<ChatEvent, { type: "agent" }>,
+): ChatMessage {
   if (!existing) throw new Error("需要读取消息快照");
-  if (event.revision <= existing.revision) return messages;
+  if (event.revision <= existing.revision) return existing;
   if (
     existing.kind !== "assistant" ||
     existing.attemptId !== event.attemptId ||
     event.revision !== existing.revision + 1
   )
     throw new Error("需要同步消息快照");
-  const updated = {
+  return {
     ...existing,
     revision: event.revision,
     agentMessages: applyAgentParts(existing.agentMessages, event.events),
   };
-  return messages.map((message) => (message.id === id ? updated : message));
 }

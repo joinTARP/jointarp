@@ -9,6 +9,7 @@ import { parseMentionRefs } from "@jointarp/core/shared/mentions";
 import type { ChatActivitySnapshot } from "@jointarp/core/shared/room-state";
 import { useCallback, useEffect, useRef, useState } from "react";
 
+import { withCleanup } from "../../with-cleanup";
 import { mapUi, useMapUiSelector } from "../maps/map-ui";
 import { errorMessage, type GameClient } from "./game-client";
 import {
@@ -159,14 +160,19 @@ export function useChatComposer({
     setOpeningPending(true);
     reportError("");
     const signal = actions.requestSignal();
-    try {
-      await client.launch.open({ roomId }, { signal });
-    } catch (reason) {
-      if (signal?.aborted) return;
-      reportError(`无法继续开场：${errorMessage(reason)}`);
-    } finally {
-      if (!signal?.aborted) setOpeningPending(false);
-    }
+    return withCleanup(
+      async () => {
+        try {
+          await client.launch.open({ roomId }, { signal });
+        } catch (reason) {
+          if (signal?.aborted) return;
+          reportError(`无法继续开场：${errorMessage(reason)}`);
+        }
+      },
+      () => {
+        if (!signal?.aborted) setOpeningPending(false);
+      },
+    );
   }
 
   useEffect(() => {
@@ -221,41 +227,45 @@ export function useChatComposer({
           ? steeringRequest.current
           : { text, id: crypto.randomUUID() };
       steeringRequest.current = request;
-      try {
-        const snapshot = await client.steering.enqueue(
-          {
-            roomId,
-            text,
-            clientRequestId: request.id,
-          },
-          { signal },
-        );
-        if (signal?.aborted) return;
-        actions.acceptSteering(snapshot);
-        steeringRequest.current = null;
-        setDraft((current) => (current === submittedDraft ? [] : current));
-      } catch (reason) {
-        if (!signal?.aborted) {
-          if (
-            reason &&
-            typeof reason === "object" &&
-            "code" in reason &&
-            [
-              "BAD_REQUEST",
-              "CONFLICT",
-              "PRECONDITION_FAILED",
-              "TOO_MANY_REQUESTS",
-              "FORBIDDEN",
-            ].includes(String(reason.code))
-          )
+      return withCleanup(
+        async () => {
+          try {
+            const snapshot = await client.steering.enqueue(
+              {
+                roomId,
+                text,
+                clientRequestId: request.id,
+              },
+              { signal },
+            );
+            if (signal?.aborted) return;
+            actions.acceptSteering(snapshot);
             steeringRequest.current = null;
-          reportError(`${errorMessage(reason)} 输入已保留。`);
-        }
-      } finally {
-        sendingLock.current = false;
-        if (!signal?.aborted) setSending(false);
-      }
-      return;
+            setDraft((current) => (current === submittedDraft ? [] : current));
+          } catch (reason) {
+            if (!signal?.aborted) {
+              if (
+                reason &&
+                typeof reason === "object" &&
+                "code" in reason &&
+                [
+                  "BAD_REQUEST",
+                  "CONFLICT",
+                  "PRECONDITION_FAILED",
+                  "TOO_MANY_REQUESTS",
+                  "FORBIDDEN",
+                ].includes(String(reason.code))
+              )
+                steeringRequest.current = null;
+              reportError(`${errorMessage(reason)} 输入已保留。`);
+            }
+          }
+        },
+        () => {
+          sendingLock.current = false;
+          if (!signal?.aborted) setSending(false);
+        },
+      );
     }
     if (!retryPayload && !effectiveOnly && busy && !activeMessage?.companionId) {
       reportError("AI 主持人正在运行。请稍后发送，或切换到「聊天」模式。输入已保留。");
@@ -266,51 +276,56 @@ export function useChatComposer({
     reportError("");
     const signal = actions.requestSignal();
     let payload: SendInput | undefined;
-    try {
-      if (!retryPayload && !effectiveOnly && submissionMode === "auto") {
-        const modelReady = await isHostModelReady(roomId, signal);
-        if (signal?.aborted) return;
-        if (!modelReady) {
-          onOpenRoomSettings();
-          return;
+    return withCleanup(
+      async () => {
+        try {
+          if (!retryPayload && !effectiveOnly && submissionMode === "auto") {
+            const modelReady = await isHostModelReady(roomId, signal);
+            if (signal?.aborted) return;
+            if (!modelReady) {
+              onOpenRoomSettings();
+              return;
+            }
+          }
+          payload = retryPayload ?? {
+            roomId,
+            text,
+            chatOnly: only,
+            clientMessageId: crypto.randomUUID(),
+            ...(movement ? { movement } : {}),
+          };
+          if (submittedDraft !== undefined)
+            setDraft((current) => (current === submittedDraft ? [] : current));
+          const sent = await client.chat.send(payload, { signal });
+          if (signal?.aborted) return;
+          actions.acceptMessage(sent);
+          if (payload.movement)
+            mapUi.update(roomId, (state) =>
+              state.plan === payload!.movement ? { ...state, plan: undefined } : state,
+            );
+          const sentId = payload.clientMessageId;
+          setFailedSends((current) => current.filter((item) => item.clientMessageId !== sentId));
+          scrollToBottom();
+        } catch (reason) {
+          if (signal?.aborted) return;
+          if (payload) {
+            if (submittedDraft !== undefined)
+              setDraft((current) => (current.length ? current : submittedDraft));
+            const failed = payload;
+            setFailedSends((current) =>
+              current.some((item) => item.clientMessageId === failed.clientMessageId)
+                ? current
+                : [...current, failed],
+            );
+          }
+          reportError(`${errorMessage(reason)} 输入已保留。`);
         }
-      }
-      payload = retryPayload ?? {
-        roomId,
-        text,
-        chatOnly: only,
-        clientMessageId: crypto.randomUUID(),
-        ...(movement ? { movement } : {}),
-      };
-      if (submittedDraft !== undefined)
-        setDraft((current) => (current === submittedDraft ? [] : current));
-      const sent = await client.chat.send(payload, { signal });
-      if (signal?.aborted) return;
-      actions.acceptMessage(sent);
-      if (payload.movement)
-        mapUi.update(roomId, (state) =>
-          state.plan === payload!.movement ? { ...state, plan: undefined } : state,
-        );
-      const sentId = payload.clientMessageId;
-      setFailedSends((current) => current.filter((item) => item.clientMessageId !== sentId));
-      scrollToBottom();
-    } catch (reason) {
-      if (signal?.aborted) return;
-      if (payload) {
-        if (submittedDraft !== undefined)
-          setDraft((current) => (current.length ? current : submittedDraft));
-        const failed = payload;
-        setFailedSends((current) =>
-          current.some((item) => item.clientMessageId === failed.clientMessageId)
-            ? current
-            : [...current, failed],
-        );
-      }
-      reportError(`${errorMessage(reason)} 输入已保留。`);
-    } finally {
-      sendingLock.current = false;
-      if (!signal?.aborted) setSending(false);
-    }
+      },
+      () => {
+        sendingLock.current = false;
+        if (!signal?.aborted) setSending(false);
+      },
+    );
   }
 
   async function changeSubmissionMode(mode: SubmissionMode) {
@@ -318,16 +333,21 @@ export function useChatComposer({
     setModeChanging(true);
     reportError("");
     const signal = actions.requestSignal();
-    try {
-      const confirmed = await client.chat.setSubmissionMode({ roomId, mode }, { signal });
-      if (signal?.aborted) return;
-      actions.confirmSubmissionMode(confirmed);
-    } catch (reason) {
-      if (signal?.aborted) return;
-      reportError(`切换提交方式失败：${errorMessage(reason)}`);
-    } finally {
-      if (!signal?.aborted) setModeChanging(false);
-    }
+    return withCleanup(
+      async () => {
+        try {
+          const confirmed = await client.chat.setSubmissionMode({ roomId, mode }, { signal });
+          if (signal?.aborted) return;
+          actions.confirmSubmissionMode(confirmed);
+        } catch (reason) {
+          if (signal?.aborted) return;
+          reportError(`切换提交方式失败：${errorMessage(reason)}`);
+        }
+      },
+      () => {
+        if (!signal?.aborted) setModeChanging(false);
+      },
+    );
   }
 
   async function continueTurn() {
@@ -347,23 +367,32 @@ export function useChatComposer({
     setContinuing(true);
     reportError("");
     const signal = actions.requestSignal();
-    const request = (continueRequest.current ??= {
+    const request = continueRequest.current ?? {
       id: crypto.randomUUID(),
       pendingIds: new Set(pendingIds),
-    });
-    try {
-      const host = await client.chat.continue({ roomId, clientRequestId: request.id }, { signal });
-      if (signal?.aborted) return;
-      continueRequest.current = null;
-      actions.acceptMessage(host);
-      scrollToBottom();
-    } catch (reason) {
-      if (signal?.aborted) return;
-      reportError(`继续失败：${errorMessage(reason)}`);
-    } finally {
-      continueLock.current = false;
-      if (!signal?.aborted) setContinuing(false);
-    }
+    };
+    continueRequest.current = request;
+    return withCleanup(
+      async () => {
+        try {
+          const host = await client.chat.continue(
+            { roomId, clientRequestId: request.id },
+            { signal },
+          );
+          if (signal?.aborted) return;
+          continueRequest.current = null;
+          actions.acceptMessage(host);
+          scrollToBottom();
+        } catch (reason) {
+          if (signal?.aborted) return;
+          reportError(`继续失败：${errorMessage(reason)}`);
+        }
+      },
+      () => {
+        continueLock.current = false;
+        if (!signal?.aborted) setContinuing(false);
+      },
+    );
   }
 
   async function resolveInput(action: "retry" | "abandon") {
@@ -372,59 +401,68 @@ export function useChatComposer({
     setContinuing(true);
     reportError("");
     const signal = actions.requestSignal();
-    try {
-      const message = await client.chat.resolveInput(
-        { roomId, ...pendingInput, action },
-        { signal },
-      );
-      if (!signal?.aborted) actions.acceptMessage(message);
-    } catch (reason) {
-      if (!signal?.aborted) reportError(`处理未送达行动失败：${errorMessage(reason)}`);
-    } finally {
-      continueLock.current = false;
-      if (!signal?.aborted) setContinuing(false);
-    }
+    return withCleanup(
+      async () => {
+        try {
+          const message = await client.chat.resolveInput(
+            { roomId, ...pendingInput, action },
+            { signal },
+          );
+          if (!signal?.aborted) actions.acceptMessage(message);
+        } catch (reason) {
+          if (!signal?.aborted) reportError(`处理未送达行动失败：${errorMessage(reason)}`);
+        }
+      },
+      () => {
+        continueLock.current = false;
+        if (!signal?.aborted) setContinuing(false);
+      },
+    );
   }
 
-  const convertToChat = useCallback(
-    async (messageId: string) => {
-      if (!playerId || convertLock.current || continueLock.current) return;
-      convertLock.current = true;
-      setConvertingMessageId(messageId);
-      reportError("");
-      const signal = actions.requestSignal();
-      try {
-        const message = await client.chat.convertToChat({ roomId, messageId }, { signal });
-        if (!signal?.aborted) actions.acceptMessage(message);
-      } catch (reason) {
-        if (!signal?.aborted) reportError(`改为聊天失败：${errorMessage(reason)}`);
-      } finally {
+  const convertToChat = async (messageId: string) => {
+    if (!playerId || convertLock.current || continueLock.current) return;
+    convertLock.current = true;
+    setConvertingMessageId(messageId);
+    reportError("");
+    const signal = actions.requestSignal();
+    return withCleanup(
+      async () => {
+        try {
+          const message = await client.chat.convertToChat({ roomId, messageId }, { signal });
+          if (!signal?.aborted) actions.acceptMessage(message);
+        } catch (reason) {
+          if (!signal?.aborted) reportError(`改为聊天失败：${errorMessage(reason)}`);
+        }
+      },
+      () => {
         convertLock.current = false;
         if (!signal?.aborted) setConvertingMessageId(null);
-      }
-    },
-    [actions, client, playerId, reportError, roomId],
-  );
+      },
+    );
+  };
 
-  const actOnRun = useCallback(
-    async (messageId: string) => {
-      if (!isHost || runLock.current) return;
-      runLock.current = true;
-      setPendingRun(messageId);
-      reportError("");
-      const signal = actions.requestSignal();
-      try {
-        await client.agent.cancel({ roomId, messageId }, { signal });
-      } catch (reason) {
-        if (signal?.aborted) return;
-        reportError(`停止失败：${errorMessage(reason)}`);
-      } finally {
+  const actOnRun = async (messageId: string) => {
+    if (!isHost || runLock.current) return;
+    runLock.current = true;
+    setPendingRun(messageId);
+    reportError("");
+    const signal = actions.requestSignal();
+    return withCleanup(
+      async () => {
+        try {
+          await client.agent.cancel({ roomId, messageId }, { signal });
+        } catch (reason) {
+          if (signal?.aborted) return;
+          reportError(`停止失败：${errorMessage(reason)}`);
+        }
+      },
+      () => {
         runLock.current = false;
         if (!signal?.aborted) setPendingRun(null);
-      }
-    },
-    [actions, client, roomId, isHost],
-  );
+      },
+    );
+  };
 
   async function removeSteering(entryId: string) {
     if (steeringLock.current) return;
@@ -432,21 +470,26 @@ export function useChatComposer({
     setSteeringWorking(true);
     reportError("");
     const signal = actions.requestSignal();
-    try {
-      actions.acceptSteering(await client.steering.remove({ roomId, entryId }, { signal }));
-    } catch (reason) {
-      if (!signal?.aborted) {
-        reportError(errorMessage(reason));
+    return withCleanup(
+      async () => {
         try {
-          actions.acceptSteering((await client.steering.get({ roomId }, { signal })).snapshot);
-        } catch {
-          /* 订阅重连恢复。 */
+          actions.acceptSteering(await client.steering.remove({ roomId, entryId }, { signal }));
+        } catch (reason) {
+          if (!signal?.aborted) {
+            reportError(errorMessage(reason));
+            try {
+              actions.acceptSteering((await client.steering.get({ roomId }, { signal })).snapshot);
+            } catch {
+              /* 订阅重连恢复。 */
+            }
+          }
         }
-      }
-    } finally {
-      steeringLock.current = false;
-      if (!signal?.aborted) setSteeringWorking(false);
-    }
+      },
+      () => {
+        steeringLock.current = false;
+        if (!signal?.aborted) setSteeringWorking(false);
+      },
+    );
   }
   async function submitSteering(interrupt: boolean) {
     if (!isHost || steeringLock.current) return;
@@ -454,21 +497,27 @@ export function useChatComposer({
     setSteeringWorking(true);
     reportError("");
     const signal = actions.requestSignal();
-    const id = (steeringSubmitRequest.current ??= crypto.randomUUID());
-    try {
-      actions.acceptSteering(
-        await client.steering.submit({ roomId, clientRequestId: id, interrupt }, { signal }),
-      );
-      steeringSubmitRequest.current = null;
-      scrollToBottom();
-    } catch (reason) {
-      if (!signal?.aborted) reportError(errorMessage(reason));
-    } finally {
-      steeringLock.current = false;
-      if (!signal?.aborted) setSteeringWorking(false);
-    }
+    const id = steeringSubmitRequest.current ?? crypto.randomUUID();
+    steeringSubmitRequest.current = id;
+    return withCleanup(
+      async () => {
+        try {
+          actions.acceptSteering(
+            await client.steering.submit({ roomId, clientRequestId: id, interrupt }, { signal }),
+          );
+          steeringSubmitRequest.current = null;
+          scrollToBottom();
+        } catch (reason) {
+          if (!signal?.aborted) reportError(errorMessage(reason));
+        }
+      },
+      () => {
+        steeringLock.current = false;
+        if (!signal?.aborted) setSteeringWorking(false);
+      },
+    );
   }
-  const toggleChatOnly = useCallback(() => {
+  const toggleChatOnly = () => {
     const value = !chatOnly;
     setChatOnly(value);
     if (playerId) {
@@ -478,7 +527,7 @@ export function useChatComposer({
         /* 无法持久化时仍可使用开关。 */
       }
     }
-  }, [chatOnly, playerId, roomId]);
+  };
 
   return {
     steering,

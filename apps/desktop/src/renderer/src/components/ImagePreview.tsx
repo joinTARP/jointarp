@@ -9,7 +9,6 @@ import {
   useContext,
   useEffect,
   useId,
-  useMemo,
   useRef,
   useState,
   useSyncExternalStore,
@@ -76,10 +75,7 @@ export function ImagePreviewProvider({ children }: { readonly children: ReactNod
     },
     [notify],
   );
-  const group = useMemo(
-    () => ({ getSnapshot, subscribe, register, remove }),
-    [getSnapshot, subscribe, register, remove],
-  );
+  const group = { getSnapshot, subscribe, register, remove };
   return <ImagePreviewContext.Provider value={group}>{children}</ImagePreviewContext.Provider>;
 }
 

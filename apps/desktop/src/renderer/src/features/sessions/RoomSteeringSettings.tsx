@@ -1,5 +1,5 @@
 import { useMutation, useQuery } from "@tanstack/react-query";
-import { useEffect, useMemo, useSyncExternalStore } from "react";
+import { useEffect, useSyncExternalStore } from "react";
 
 import { desktopOrpc, desktopRpc } from "../../desktop-rpc";
 import { SettingsSection } from "../settings/SettingsSection";
@@ -8,10 +8,7 @@ import { roomConnection } from "./room-connection";
 
 /** 房间级选择默认关闭，通过同一队列快照与聊天室同步。 */
 export function RoomSteeringSettings({ roomId }: { roomId: string }) {
-  const shared = useMemo(
-    () => roomConnection(desktopRpc.game, roomId, localRoomModuleLoader),
-    [roomId],
-  );
+  const shared = roomConnection(desktopRpc.game, roomId, localRoomModuleLoader);
   const chat = useSyncExternalStore(shared.chat.subscribe, shared.chat.getSnapshot);
   useEffect(() => shared.retain(), [shared]);
   const settings = useQuery({

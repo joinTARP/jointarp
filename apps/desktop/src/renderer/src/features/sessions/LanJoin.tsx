@@ -121,11 +121,7 @@ export function JoinForm({
       },
     );
     void client.invalidateQueries({ queryKey: desktopOrpc.lan.recent.queryOptions().queryKey });
-    void Promise.all([import("./room-connection"), import("./local-room-module")]).then(
-      ([{ roomConnection }, { localRoomModuleLoader }]) => {
-        roomConnection(desktopRpc.game, connectedRoomId, localRoomModuleLoader).reconnect();
-      },
-    );
+    reconnectJoinedRoom(connectedRoomId);
     onConnectedRef.current?.();
     void navigate({ to: "/game/$roomId", params: { roomId: connectedRoomId } });
   }, [join.data, client, navigate]);
@@ -355,5 +351,13 @@ export function RecentJoinedRooms() {
         </DialogContent>
       </Dialog>
     </section>
+  );
+}
+
+function reconnectJoinedRoom(connectedRoomId: string) {
+  void Promise.all([import("./room-connection"), import("./local-room-module")]).then(
+    ([{ roomConnection }, { localRoomModuleLoader }]) => {
+      roomConnection(desktopRpc.game, connectedRoomId, localRoomModuleLoader).reconnect();
+    },
   );
 }

@@ -9,6 +9,7 @@
   "scripts": {
     "dev": "bun run scripts/desktop.ts dev",
     "build": "bun run scripts/desktop.ts build",
+    "check:renderer-memo": "bun scripts/check-renderer-memo.ts",
     "typecheck": "bun run prepare:desktop && bun check --no-script --all",
     "fmt": "bun fmt --no-script",
     "fmt:check": "bun fmt --no-script --check",
@@ -83,6 +84,7 @@
     "@vitejs/plugin-react": "^6.1.2",
     "electrobun": "2.0.8",
     "libp2p": "^3.5.1",
+    "oxc-transform-react": "^0.152.0",
     "tailwindcss": "^4.3.3",
     "typescript": "^7.0.2",
     "vite": "^8.3.5",

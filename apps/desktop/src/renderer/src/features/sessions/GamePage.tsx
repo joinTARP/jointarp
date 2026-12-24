@@ -9,7 +9,7 @@ import {
   PanelRightClose,
   PanelRightOpen,
 } from "lucide-react";
-import { useCallback, useEffect, useId, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useId, useRef, useState } from "react";
 
 import { GameSidebar } from "../../components/GameSidebar";
 import { SidebarToggle } from "../../components/SidebarToggle";
@@ -112,26 +112,7 @@ export function GamePage() {
   const display = useQuery(desktopOrpc.sessions.display.get.queryOptions({ input: { roomId } }));
   const session = useRoomSession(roomId);
   const mapOpen = useMapUiSelector(roomId, (state) => state.open);
-  const launch = useRoomLaunch(roomId);
-  const characters = launch.data?.characters ?? emptyCharacters;
-  const roles = useMemo(
-    () =>
-      characters.flatMap((item) =>
-        item.playerId
-          ? [
-              {
-                playerId: item.playerId,
-                characterId: item.id,
-                name: item.name,
-                image: item.image,
-                path: item.sourcePath,
-                avatar: item.avatar,
-              },
-            ]
-          : [],
-      ),
-    [characters],
-  );
+  const { launch, characters, roles } = useGameLaunch(roomId);
   const player = useQuery(desktopOrpc.player.get.queryOptions());
   const character = launch.data?.characters.find((c) => c.playerId === player.data?.id);
   const ready = launch.data
@@ -165,9 +146,9 @@ export function GamePage() {
   const roomTitle = session.data?.room.name?.trim() || "聊天";
   const coverStage = atGate;
 
-  const seenRoom = useRef(roomId);
-  if (seenRoom.current !== roomId) {
-    seenRoom.current = roomId;
+  const [seenRoom, setSeenRoom] = useState(roomId);
+  if (seenRoom !== roomId) {
+    setSeenRoom(roomId);
     setActiveTool(null);
     setAtGate(false);
     setChatSettled(false);
@@ -582,4 +563,24 @@ export function GamePage() {
       </DocumentReferences>
     </RoomDocumentScope>
   );
+}
+
+function useGameLaunch(roomId: string) {
+  const launch = useRoomLaunch(roomId);
+  const characters = launch.data?.characters ?? emptyCharacters;
+  const roles = characters.flatMap((item) =>
+    item.playerId
+      ? [
+          {
+            playerId: item.playerId,
+            characterId: item.id,
+            name: item.name,
+            image: item.image,
+            path: item.sourcePath,
+            avatar: item.avatar,
+          },
+        ]
+      : [],
+  );
+  return { launch, characters, roles };
 }

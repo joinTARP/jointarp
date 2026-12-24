@@ -3,7 +3,7 @@ import type { RoomEntity, RoomReplica } from "@jointarp/core/shared/room-state";
 import { publicDocumentType, type Character } from "@jointarp/module/character";
 import type { ModuleDocument } from "@shared/desktop-api";
 import { keepPreviousData, useQueries, useQuery, useQueryClient } from "@tanstack/react-query";
-import { useEffect, useMemo, useRef, useSyncExternalStore } from "react";
+import { useEffect, useRef, useState, useSyncExternalStore } from "react";
 
 import { desktopOrpc, desktopRpc } from "../../desktop-rpc";
 import { localRoomModuleLoader } from "./local-room-module";
@@ -81,10 +81,7 @@ export function useRoomSession(roomId: string, debug = false) {
     connection.subscribe,
     () => connection.getSnapshot().resources,
   );
-  const publicDocumentTypes = useMemo(
-    () => resources?.documentTypes.map(publicDocumentType),
-    [resources],
-  );
+  const publicDocumentTypes = resources?.documentTypes.map(publicDocumentType);
   const debugOptions = desktopOrpc.sessions.load.queryOptions({ input: { id: roomId } });
   const local = useQuery({ ...debugOptions, enabled: debug, staleTime: Infinity });
   const sessionSlice = useRoomReplicaSelector(
@@ -121,7 +118,7 @@ export function useRoomSession(roomId: string, debug = false) {
         query.queryKey[4] < revision,
     });
   }, [client, roomId, revision]);
-  const data = useMemo(() => {
+  const data = (() => {
     if (debug) return local.data;
     return resources && publicDocumentTypes && sessionSlice
       ? {
@@ -131,7 +128,7 @@ export function useRoomSession(roomId: string, debug = false) {
           documents: roomEntitiesDocuments(sessionSlice.entities),
         }
       : undefined;
-  }, [resources, publicDocumentTypes, sessionSlice, debug, local.data]);
+  })();
   const error = (debug ? local.error : undefined) ?? syncError;
   return {
     data,
@@ -173,16 +170,9 @@ export function useRoomLaunch(roomId: string) {
     connection.subscribe,
     () => connection.getSnapshot().resources,
   );
-  const publicDocumentTypes = useMemo(
-    () => resources?.documentTypes.map(publicDocumentType),
-    [resources],
-  );
+  const publicDocumentTypes = resources?.documentTypes.map(publicDocumentType);
   const draft = launchSlice?.launch?.draftView;
   const draftIdentity = draft ? roomDraftIdentity(roomId, draft) : undefined;
-  const previousDraft = useRef<{ identity: string; document: ModuleDocument } | undefined>(
-    undefined,
-  );
-  if (previousDraft.current?.identity !== draftIdentity) previousDraft.current = undefined;
   const draftDocument = useQuery({
     queryKey: [
       "room-draft",
@@ -198,9 +188,18 @@ export function useRoomLaunch(roomId: string) {
     staleTime: Infinity,
     gcTime: 0,
   });
-  if (draftDocument.data?.valid && draftIdentity)
-    previousDraft.current = { identity: draftIdentity, document: draftDocument.data };
-  const detailEntities = useMemo(() => {
+  const [previousDraft, setPreviousDraft] = useState<{
+    identity: string;
+    document: ModuleDocument;
+  }>();
+  const validDraft = draftIdentity && draftDocument.data?.valid ? draftDocument.data : undefined;
+  if (draftIdentity && validDraft) {
+    if (previousDraft?.identity !== draftIdentity || previousDraft.document !== validDraft)
+      setPreviousDraft({ identity: draftIdentity, document: validDraft });
+  } else if (previousDraft && previousDraft.identity !== draftIdentity) {
+    setPreviousDraft(undefined);
+  }
+  const detailEntities = (() => {
     if (!launchSlice) return [];
     const selected = new Map<string, RoomEntity>();
     const entities = Object.values(launchSlice.entities);
@@ -216,7 +215,7 @@ export function useRoomLaunch(roomId: string) {
     for (const entity of workbenchReferenceEntities(launchSlice.launch, launchSlice.entities))
       selected.set(entity.id, entity);
     return [...selected.values()];
-  }, [launchSlice]);
+  })();
   // 可见选角与工作台预览需要本地背景；同一实体与资料面板共用查询键。
   const details = useQueries({
     queries: detailEntities.map((entity) => ({
@@ -239,29 +238,38 @@ export function useRoomLaunch(roomId: string) {
       isFetching: results.some((query) => query.isFetching),
     }),
   });
-  const previousDetails = useRef(new Map<string, ModuleDocument>());
-  const previousRoom = useRef(roomId);
-  if (previousRoom.current !== roomId) {
-    previousRoom.current = roomId;
-    previousDetails.current.clear();
+  // 计算暂时失败时沿用同一房间、同一路径上次有效的预览。
+  const [previous, setPrevious] = useState(() => ({
+    roomId,
+    documents: new Map<string, ModuleDocument>(),
+  }));
+  const documents = new Map<string, ModuleDocument>();
+  for (const [index, entity] of detailEntities.entries()) {
+    const path = entity.document.path;
+    const document = details.documents[index];
+    const current = document?.valid
+      ? document
+      : previous.roomId === roomId
+        ? previous.documents.get(path)
+        : undefined;
+    if (current) documents.set(path, current);
   }
-  const data = useMemo<LaunchState | null | undefined>(() => {
+  if (
+    previous.roomId !== roomId ||
+    previous.documents.size !== documents.size ||
+    Array.from(documents).some(([path, document]) => previous.documents.get(path) !== document)
+  ) {
+    setPrevious({ roomId, documents });
+  }
+  const data = ((): LaunchState | null | undefined => {
     if (!launchSlice || !resources || !publicDocumentTypes) return undefined;
     const launch = launchSlice.launch;
     if (!launch) return null;
     if (!resources.launchConfig) return null;
     const currentDetails = new Map<string, ModuleDocument>();
-    for (const [index, entity] of detailEntities.entries()) {
-      const document = details.documents[index];
-      if (document?.valid) previousDetails.current.set(entity.document.path, document);
-      const current =
-        (document?.valid ? document : undefined) ??
-        previousDetails.current.get(entity.document.path);
+    for (const entity of detailEntities) {
+      const current = documents.get(entity.document.path);
       if (current) currentDetails.set(entity.id, current);
-    }
-    const visiblePaths = new Set(detailEntities.map((entity) => entity.document.path));
-    for (const path of previousDetails.current.keys()) {
-      if (!visiblePaths.has(path)) previousDetails.current.delete(path);
     }
     const charactersById = new Map(
       Object.values(launchSlice.entities).flatMap((entity) =>
@@ -307,21 +315,18 @@ export function useRoomLaunch(roomId: string) {
       types: publicDocumentTypes,
       ...(launch.draftView
         ? {
-            draftView: computedDraftView(launch.draftView, previousDraft.current?.document),
+            draftView: computedDraftView(
+              launch.draftView,
+              validDraft ??
+                (previousDraft?.identity === draftIdentity ? previousDraft?.document : undefined),
+            ),
           }
         : {}),
       openingMessage: undefined,
       characters,
       references,
     };
-  }, [
-    launchSlice,
-    resources,
-    publicDocumentTypes,
-    details.documents,
-    detailEntities,
-    draftDocument.data,
-  ]);
+  })();
   const previewError =
     details.error ??
     (draft ? draftDocument.error : undefined) ??

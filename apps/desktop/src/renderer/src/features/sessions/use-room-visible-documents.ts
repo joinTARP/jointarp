@@ -2,7 +2,7 @@ import type { ChatMessage } from "@jointarp/core/shared/game";
 import { documentIdentity } from "@jointarp/module/document-path";
 import type { ModuleDocument } from "@shared/desktop-api";
 import { keepPreviousData, useQueries } from "@tanstack/react-query";
-import { useMemo, useSyncExternalStore } from "react";
+import { useSyncExternalStore } from "react";
 
 import { desktopRpc } from "../../desktop-rpc";
 import { localRoomModuleLoader } from "./local-room-module";
@@ -30,26 +30,26 @@ export function useRoomDocumentViews(roomId: string, documents: readonly ModuleD
         a.viewerId === b.viewerId &&
         a.documentRevision === b.documentRevision),
   );
-  const entities = useMemo(() => {
+  const entities = (() => {
     if (!slice || !documents.length) return [];
     const paths = new Set(documents.map((document) => documentIdentity(document.path)));
     return Object.values(slice.entities).filter((entity) =>
       paths.has(documentIdentity(entity.document.path)),
     );
-  }, [slice, documents]);
+  })();
   const connection = roomConnection(desktopRpc.game, roomId, localRoomModuleLoader);
   const resources = useSyncExternalStore(
     connection.subscribe,
     () => connection.getSnapshot().resources,
   );
-  const guardedTypes = useMemo(() => {
+  const guardedTypes = (() => {
     if (!resources) return null;
     return new Set(
       resources.documentTypes
         .filter((type) => type.displayWhen !== undefined)
         .map((type) => type.id),
     );
-  }, [resources]);
+  })();
   return useQueries({
     queries: entities.map((entity) => {
       const guarded =
@@ -89,10 +89,7 @@ export function useRoomNpcDocuments(
   documents: readonly ModuleDocument[],
   playerNames: ReadonlySet<string>,
 ) {
-  const selected = useMemo(
-    () => npcPortraitDocuments(messages, documents, playerNames),
-    [messages, documents, playerNames],
-  );
+  const selected = npcPortraitDocuments(messages, documents, playerNames);
   const visible = useRoomVisibleDocuments(roomId, selected);
-  return useMemo(() => visible.filter((document) => document.visible !== false), [visible]);
+  return visible.filter((document) => document.visible !== false);
 }

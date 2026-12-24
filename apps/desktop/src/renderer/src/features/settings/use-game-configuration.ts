@@ -4,9 +4,10 @@ import {
   type GameDefaultsPatch,
 } from "@jointarp/core/shared/game-defaults";
 import { useQuery } from "@tanstack/react-query";
-import { useEffect, useRef, useState } from "react";
+import { useLayoutEffect, useEffect, useRef, useState } from "react";
 
 import { desktopOrpc } from "../../desktop-rpc";
+import { withCleanup } from "../../with-cleanup";
 import { errorMessage } from "../sessions/game-client";
 import { speechPlayer, useSpeechSnapshot } from "../tts/use-speech";
 import { useRegisterSave, useFlushSettings } from "./AutosaveScope";
@@ -34,7 +35,9 @@ export function useGameConfiguration({ settings, onSave }: GameConfigurationProp
   const disabled = busy || Boolean(error);
   useConfigurationSaveStatus(error ? "error" : busy ? "saving" : "saved");
   const latestConfig = useRef(current.tts.config);
-  latestConfig.current = current.tts.config;
+  useLayoutEffect(() => {
+    latestConfig.current = current.tts.config;
+  });
   const previewing = playback.owner === owner && ["loading", "playing"].includes(playback.status);
   async function preview() {
     if (previewing) {
@@ -55,20 +58,23 @@ export function useGameConfiguration({ settings, onSave }: GameConfigurationProp
     setPending(patch);
     setBusy(true);
     setError("");
-    const work = (async () => {
-      try {
-        await onSave(patch);
-        failed.current = null;
-        setPending(null);
-        return true;
-      } catch (reason) {
-        setError(errorMessage(reason));
-        return false;
-      } finally {
+    const work = withCleanup(
+      async () => {
+        try {
+          await onSave(patch);
+          failed.current = null;
+          setPending(null);
+          return true;
+        } catch (reason) {
+          setError(errorMessage(reason));
+          return false;
+        }
+      },
+      () => {
         setBusy(false);
         flight.current = null;
-      }
-    })();
+      },
+    );
     flight.current = work;
     return work;
   }

@@ -11,7 +11,7 @@ import {
   round,
   type Segment,
 } from "@jointarp/module/map-geometry";
-import { useMemo, useSyncExternalStore } from "react";
+import { useSyncExternalStore } from "react";
 
 import { desktopRpc } from "../../desktop-rpc";
 import { localRoomModuleLoader } from "../sessions/local-room-module";
@@ -60,7 +60,7 @@ export function useRoomMaps(roomId: string) {
   const viewerId = slice?.viewerId;
   const entities = slice?.entities;
   const documents = entities ? roomEntitiesDocuments(entities) : undefined;
-  return useMemo(() => {
+  return (() => {
     const maps: RoomMap[] = [];
     for (const view of section?.maps ?? []) {
       const resource = resources?.find((item) => item.id === view.id);
@@ -97,7 +97,7 @@ export function useRoomMaps(roomId: string) {
       tokenPortrait: (token: MapTokenView) =>
         token.document ? portraits.get(token.document) : undefined,
     };
-  }, [resources, section, viewerId, documents, entities]);
+  })();
 }
 
 const resourceWallSegmentsCache = new WeakMap<MapResource, Segment[]>();

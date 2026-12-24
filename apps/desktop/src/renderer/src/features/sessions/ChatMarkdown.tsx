@@ -1,5 +1,5 @@
 import { useReducedMotion } from "motion/react";
-import { useEffect, useMemo, useState, useSyncExternalStore } from "react";
+import { memo, useEffect, useState, useSyncExternalStore } from "react";
 import type { Components } from "react-markdown";
 import { Streamdown } from "streamdown";
 
@@ -90,6 +90,54 @@ function splitStableMarkdownPrefix(markdown: string): { stable: string; tail: st
   };
 }
 
+function splitStableBlocks(markdown: string): string[] {
+  const blocks: string[] = [];
+  let start = 0;
+  let fence: string | null = null;
+  const lines = markdown.split("\n");
+  let offset = 0;
+  for (const line of lines) {
+    const marker = /^\s*(`{3,}|~{3,})/.exec(line);
+    if (marker) {
+      if (!fence) fence = marker[1]![0]!;
+      else if (marker[1]![0] === fence) fence = null;
+    }
+    const end = offset + line.length;
+    if (!fence && line.trim() === "" && end > start) {
+      const block = markdown.slice(start, end).trim();
+      if (block) blocks.push(block);
+      start = end + 1;
+    }
+    offset = end + 1;
+  }
+  const tail = markdown.slice(start).trim();
+  if (tail) blocks.push(tail);
+  return blocks;
+}
+
+const StableMarkdownBlock = memo(function StableMarkdownBlock({
+  text,
+  components,
+}: {
+  text: string;
+  components: Components;
+}) {
+  return (
+    <Streamdown
+      mode="streaming"
+      skipHtml
+      components={components}
+      remarkPlugins={plugins}
+      rehypePlugins={staticRehypePlugins}
+      parseIncompleteMarkdown={false}
+      isAnimating={false}
+      controls={false}
+    >
+      {text}
+    </Streamdown>
+  );
+});
+
 /** 历史和实时消息复用分块结构，结束时平滑收完尾字与光点，避免切换渲染器或重播。 */
 export function ChatMarkdown({
   children,
@@ -100,7 +148,7 @@ export function ChatMarkdown({
   streaming?: boolean;
   components?: Components;
 }) {
-  const renderers = useMemo(() => ({ ...typography, ...components }), [components]);
+  const renderers = { ...typography, ...components };
   const isClient = useSyncExternalStore(
     noopSubscribe,
     () => true,
@@ -123,31 +171,23 @@ export function ChatMarkdown({
   }, [streaming, tailActive, reducedMotion]);
 
   const animateTokens = isClient && !reducedMotion && (streaming || tailActive);
-  const split = useMemo(
-    () =>
-      animateTokens || everSplit
-        ? splitStableMarkdownPrefix(children)
-        : { stable: "", tail: children },
-    [animateTokens, everSplit, children],
-  );
+  const split =
+    animateTokens || everSplit
+      ? splitStableMarkdownPrefix(children)
+      : { stable: "", tail: children };
   if (animateTokens && split.stable && !everSplit) setEverSplit(true);
 
   if (split.stable) {
+    const stableBlocks = splitStableBlocks(split.stable);
     return (
       <div className="space-y-3">
-        <Streamdown
-          mode="streaming"
-          skipHtml
-          components={renderers}
-          remarkPlugins={plugins}
-          rehypePlugins={staticRehypePlugins}
-          parseIncompleteMarkdown={false}
-          isAnimating={false}
-          controls={false}
-          className="space-y-3"
-        >
-          {split.stable}
-        </Streamdown>
+        {stableBlocks.map((block, index) => (
+          <StableMarkdownBlock
+            key={`${index}:${block.slice(0, 32)}`}
+            text={block}
+            components={renderers}
+          />
+        ))}
         <Streamdown
           mode="streaming"
           skipHtml
