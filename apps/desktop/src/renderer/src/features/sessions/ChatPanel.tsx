@@ -286,44 +286,46 @@ function RoomChat({
     </div>
   ) : null;
   const { chatStatus, quickMention, convertingMessageId } = composer;
-  const renderMessage = ({ message, key, grouped, detailsMessage }: ChatTimelineEntry) => {
-    if (message.kind === "card")
+  const renderMessage = useStableCallback(
+    ({ message, key, grouped, detailsMessage }: ChatTimelineEntry) => {
+      if (message.kind === "card")
+        return (
+          <LaunchCard
+            message={message}
+            roomId={roomId}
+            isHost={log.isHost}
+            onOpenCharacterCard={setOpenCharacterId}
+          />
+        );
+      if (message.kind === "dice")
+        return <DiceCard message={message} player={player} client={client} />;
       return (
-        <LaunchCard
+        <MessageEntry
+          playerCharacterNames={narrativePlayerNames}
+          playerCharacterPaths={narrativePlayerPaths}
+          currentPlayerId={player?.id}
+          speechOwner={roomId}
+          speechId={`${roomId}:${key}`}
+          speechEnabled={speech.available}
           message={message}
-          roomId={roomId}
-          isHost={log.isHost}
+          hostName={session.module.hostName}
+          hostAvatar={session.module.hostAvatar}
+          resolveNpcPortrait={resolveNpcPortrait}
+          grouped={grouped}
           onOpenCharacterCard={setOpenCharacterId}
+          onQuickMention={quickMention}
+          mentionTargetIds={mentionTargetIds}
+          onConvertToChat={handleConvertToChat}
+          convertingMessageId={convertingMessageId}
+          isHost={log.isHost}
+          onRetry={handleRetry}
+          retryingMessageId={retryingMessageId}
+          retryDisabled={retryDisabled}
+          detailsMessage={showReasoning ? detailsMessage : undefined}
         />
       );
-    if (message.kind === "dice")
-      return <DiceCard message={message} player={player} client={client} />;
-    return (
-      <MessageEntry
-        playerCharacterNames={narrativePlayerNames}
-        playerCharacterPaths={narrativePlayerPaths}
-        currentPlayerId={player?.id}
-        speechOwner={roomId}
-        speechId={`${roomId}:${key}`}
-        speechEnabled={speech.available}
-        message={message}
-        hostName={session.module.hostName}
-        hostAvatar={session.module.hostAvatar}
-        resolveNpcPortrait={resolveNpcPortrait}
-        grouped={grouped}
-        onOpenCharacterCard={setOpenCharacterId}
-        onQuickMention={quickMention}
-        mentionTargetIds={mentionTargetIds}
-        onConvertToChat={handleConvertToChat}
-        convertingMessageId={convertingMessageId}
-        isHost={log.isHost}
-        onRetry={handleRetry}
-        retryingMessageId={retryingMessageId}
-        retryDisabled={retryDisabled}
-        detailsMessage={showReasoning ? detailsMessage : undefined}
-      />
-    );
-  };
+    },
+  );
   useImperativeHandle(actionsRef, () => ({ mention: quickMention }), [quickMention]);
   const storyStarted = messages.some(
     (message) =>
