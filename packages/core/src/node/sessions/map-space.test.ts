@@ -102,6 +102,42 @@ test("投影只包含已知地图、全队视野内的标记，并把未揭示�
   assert.ok(view!.tokens.some((token) => token.id === "木箱"));
 });
 
+test("投影合并同图两名玩家角色的视野，并隐藏视野外标记", async () => {
+  const { map, state, room } = await scene();
+  const twoPlayerParty = new Map([
+    ["角色/旅人", "玩家甲"],
+    ["角色/学者", "玩家乙"],
+  ]);
+  room.known = true;
+  state.tokens["旅人"]!.at = [150, 250];
+  state.tokens["旅人"]!.vision = 10;
+  state.tokens["学者"] = {
+    ...state.tokens["旅人"]!,
+    at: [650, 350],
+    document: "角色/学者",
+  };
+  state.tokens["暗室标记"] = {
+    ...state.tokens["旅人"]!,
+    at: [950, 250],
+    document: undefined,
+    label: "暗室标记",
+  };
+
+  const [leftView] = projectMapSection([map], state, new Map([["角色/旅人", "玩家甲"]])).maps;
+  const [rightView] = projectMapSection([map], state, new Map([["角色/学者", "玩家乙"]])).maps;
+  const [view] = projectMapSection([map], state, twoPlayerParty).maps;
+  assert.ok(leftView!.tokens.some((token) => token.id === "木箱"));
+  assert.ok(!leftView!.tokens.some((token) => token.id === "守望者"));
+  assert.ok(rightView!.tokens.some((token) => token.id === "守望者"));
+  assert.ok(!rightView!.tokens.some((token) => token.id === "木箱"));
+  const tokenIds = view!.tokens.map((token) => token.id);
+  assert.ok(tokenIds.includes("旅人"));
+  assert.ok(tokenIds.includes("学者"));
+  assert.ok(tokenIds.includes("木箱"));
+  assert.ok(tokenIds.includes("守望者"));
+  assert.ok(!tokenIds.includes("暗室标记"));
+});
+
 test("寻路绕开墙与关闭的门，路线分析给出区域、门、未探索区域与经过的标记", async () => {
   const { map, state, room } = await scene();
   assert.equal(findPath(map, room, [150, 250], [650, 250]), undefined);

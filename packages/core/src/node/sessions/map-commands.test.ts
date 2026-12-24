@@ -31,7 +31,7 @@ async function room(prepare?: (root: string) => Promise<void>) {
   });
   const db = await openSessionDatabase(f.sessions, created.id);
   onTestFinished(() => db.close());
-  return { db, roomId: created.id };
+  return { db, roomId: created.id, sessions: f.sessions };
 }
 
 test("单起点地图在入队时把队伍角色放到起点", async () => {
@@ -214,6 +214,32 @@ test("移动意图经过关闭的门中断后，开门可用同一意图恢复�
   assert.equal(readMapState(db).intents[messageId]?.progress, 25);
   const explored = readMap(db, "测试场景") as ReturnType<typeof readMap> & Record<string, any>;
   assert.ok(explored.regions.find((region: any) => region.id === "东室").explored > 0);
+});
+
+test("房间重启后恢复地图位置、门状态和探索记录", async () => {
+  const { db, roomId, sessions } = await room();
+  await updateMap(db, {
+    action: "place",
+    map: "测试场景",
+    document: "角色/旅人",
+    at: { start: "入口" },
+  });
+  await updateMap(db, { action: "door", map: "测试场景", door: "中门", open: true });
+  await moveToken(db, { token: "角色/旅人", to: { region: "东室" } });
+
+  const before = readMapState(db);
+  const beforeMap = readMap(db, "测试场景");
+  db.close();
+
+  const reopened = await openSessionDatabase(sessions, roomId);
+  onTestFinished(() => reopened.close());
+  const after = readMapState(reopened);
+  const afterMap = readMap(reopened, "测试场景");
+
+  assert.deepEqual(after.tokens["角色/旅人"], before.tokens["角色/旅人"]);
+  assert.deepEqual(after.maps["测试场景"]!.doors, before.maps["测试场景"]!.doors);
+  assert.equal(after.maps["测试场景"]!.explored, before.maps["测试场景"]!.explored);
+  assert.deepEqual(afterMap, beforeMap);
 });
 
 test("父子地图仅在两图均已知时公开关系，保持各自探索状态", async () => {
