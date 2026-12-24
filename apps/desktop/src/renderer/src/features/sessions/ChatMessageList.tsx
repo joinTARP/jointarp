@@ -17,6 +17,7 @@ import {
 import { Button } from "../../components/ui/button";
 import { ScrollAreaPane } from "../../components/ui/scroll-area";
 import type { ChatTimelineEntry } from "./chat-timeline";
+import { VirtualHeightEstimator } from "./virtual-height-estimator";
 
 import styles from "./ChatPanel.module.css";
 
@@ -84,6 +85,7 @@ function useVirtualChatRows(
   positioned: RefObject<boolean>,
   reducedMotion: boolean,
   onVirtualizerChange: () => void,
+  heightEstimator: VirtualHeightEstimator,
 ) {
   const count = entries.length;
   const getItemKey = useCallback((index: number) => entries[index]!.key, [entries]);
@@ -93,10 +95,7 @@ function useVirtualChatRows(
     getItemKey,
     estimateSize: (index) => {
       const entry = entries[index];
-      if (!entry) return 320;
-      if (entry.message.kind === "dice") return 240;
-      if (entry.message.kind === "card") return 320;
-      return entry.grouped ? 40 : 120;
+      return entry ? heightEstimator.estimate(entry) : 320;
     },
     overscan: 4,
     // 测量补偿只更新位置和总高度，避免同一批新行反复触发 React 渲染。
@@ -348,6 +347,7 @@ export const ChatMessageList = memo(function ChatMessageList({
     if (!syncingLayout.current) followBottom();
   }, [followBottom]);
   const count = entries.length;
+  const [heightEstimator] = useState(() => new VirtualHeightEstimator());
   const { virtualizer, rows, measureElement, containerRef, finishAnimation } = useVirtualChatRows(
     entries,
     hasMore,
@@ -356,6 +356,7 @@ export const ChatMessageList = memo(function ChatMessageList({
     positioned,
     reducedMotion,
     onVirtualizerChange,
+    heightEstimator,
   );
   const syncMountedSizes = useCallback(() => {
     // 两阶段先批量读 offsetHeight，再批量写 resizeItem，避免循环内读写交错引发强制同步回流。
@@ -366,10 +367,12 @@ export const ChatMessageList = memo(function ChatMessageList({
       const measured = node.offsetHeight;
       if (virtualizer.itemSizeCache.get(item.key) !== measured)
         updates.push([item.index, measured]);
+      const entry = entries[item.index];
+      if (entry) heightEstimator.record(entry, measured);
     }
     if (!updates.length) return;
     resizeRows(virtualizer, updates, syncingLayout);
-  }, [virtualizer]);
+  }, [entries, heightEstimator, virtualizer]);
   const updateBottom = useCallback(
     (value: boolean) => {
       if (atBottom.current === value) return;
