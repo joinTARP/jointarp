@@ -162,6 +162,60 @@ test("移动意图只允许本人角色且不能穿墙，主持说明标注区�
   await assert.rejects(moveToken(db, { token: "角色/旅人", to: { region: "暗室" } }), /无法到达/);
 });
 
+test("移动意图经过关闭的门中断后，开门可用同一意图恢复并完成探索", async () => {
+  const { db, roomId } = await room();
+  await updateMap(db, {
+    action: "place",
+    map: "测试场景",
+    document: "角色/旅人",
+    at: { start: "入口" },
+  });
+  const messageId = randomUUID();
+  const intent = prepareMovement(db, player, {
+    token: "角色/旅人",
+    map: "测试场景",
+    waypoints: [[650, 250]],
+  });
+  const message: ChatMessage = {
+    id: messageId,
+    sequence: 1,
+    roomId,
+    senderId: player,
+    nickname: "玩家",
+    createdAt: new Date().toISOString(),
+    status: "complete",
+    revision: 0,
+    kind: "player",
+    text: "去看看守望者",
+    chatOnly: false,
+    movement: intent,
+  };
+  db.run(
+    db.query.insertInto("chat_messages").values({ id: messageId, data: JSON.stringify(message) }),
+  );
+
+  const stopped = await moveToken(db, { intent: messageId, until: 100 });
+  assert.equal(stopped.stoppedBy, "门 中门 关闭");
+  assert.deepEqual(stopped.at, [22.5, 12.5]);
+  assert.equal(stopped.moved, 15);
+  assert.equal(stopped.remaining, 10);
+  assert.deepEqual(readMapState(db).tokens["角色/旅人"]?.at, [450, 250]);
+  assert.equal(readMapState(db).intents[messageId]?.progress, 15);
+
+  await updateMap(db, { action: "door", map: "测试场景", door: "中门", open: true });
+  const resumed = await moveToken(db, { intent: messageId });
+  assert.deepEqual(resumed.at, [32.5, 12.5]);
+  assert.equal(resumed.moved, 10);
+  assert.equal(resumed.remaining, 0);
+  assert.deepEqual(resumed.entered, ["东室"]);
+  assert.deepEqual(resumed.overlapping, ["守望者[守望者]"]);
+  assert.deepEqual(resumed.regions, ["东室"]);
+  assert.deepEqual(readMapState(db).tokens["角色/旅人"]?.at, [650, 250]);
+  assert.equal(readMapState(db).intents[messageId]?.progress, 25);
+  const explored = readMap(db, "测试场景") as ReturnType<typeof readMap> & Record<string, any>;
+  assert.ok(explored.regions.find((region: any) => region.id === "东室").explored > 0);
+});
+
 test("父子地图仅在两图均已知时公开关系，保持各自探索状态", async () => {
   const f = await createTestModule();
   onTestFinished(f.cleanup);
