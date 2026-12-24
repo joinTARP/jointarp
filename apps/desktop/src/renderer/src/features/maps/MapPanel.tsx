@@ -189,7 +189,7 @@ export function MapDialog({ roomId }: { roomId: string }) {
   const addWaypoint = (point: [number, number]) => {
     if (!own) return;
     const current =
-      plan && plan.token === own.token.id && plan.map === own.map
+      plan && !("location" in plan) && plan.token === own.token.id && plan.map === own.map
         ? plan
         : { token: own.token.id, map: own.map, waypoints: [] };
     const last = current.waypoints.at(-1) ?? own.token.at;
@@ -198,6 +198,12 @@ export function MapDialog({ roomId }: { roomId: string }) {
       return setWarning("路线不能穿过墙");
     setWarning("");
     mapUi.setPlan(roomId, { ...current, waypoints: [...current.waypoints, point] });
+  };
+
+  const selectLocation = (location: string) => {
+    if (!own || selected.resource.type !== "overview") return;
+    setWarning("");
+    mapUi.setPlan(roomId, { token: own.token.id, map: own.map, location });
   };
 
   return (
@@ -226,16 +232,21 @@ export function MapDialog({ roomId }: { roomId: string }) {
               <span role="status" className="text-muted-foreground text-xs">
                 {warning ||
                   (summary
-                    ? `${plan!.waypoints.length} 个路点 · ${distanceText(summary.length, unit, summary.explore)}`
+                    ? summary.location
+                      ? `前往「${summary.location.name}」`
+                      : plan && !("location" in plan)
+                        ? `${plan.waypoints.length} 个路点 · ${distanceText(summary.length, unit, summary.explore)}`
+                        : "已选择地点"
                     : "点击地图添加路点")}
               </span>
               <Button
                 variant="ghost"
                 size="sm"
-                disabled={!plan?.waypoints.length}
+                disabled={!plan || ("location" in plan ? true : !plan.waypoints.length)}
                 onClick={() => {
                   setWarning("");
                   plan &&
+                    !("location" in plan) &&
                     mapUi.setPlan(
                       roomId,
                       plan.waypoints.length > 1
@@ -261,7 +272,7 @@ export function MapDialog({ roomId }: { roomId: string }) {
               </Button>
               <Button
                 size="sm"
-                disabled={!plan?.waypoints.length || summary?.blocked}
+                disabled={!plan || summary?.blocked}
                 onClick={() => {
                   returnToComposer.current = true;
                   mapUi.close(roomId);
@@ -310,6 +321,7 @@ export function MapDialog({ roomId }: { roomId: string }) {
           planning={displayPlanning}
           interactive
           onAddWaypoint={addWaypoint}
+          onSelectLocation={selectLocation}
           className="min-h-0 flex-1"
         />
       </Suspense>

@@ -27,6 +27,23 @@ export function prepareMovement(
   if (!token || token.map !== map.id) throw new Error("该标记不在这张地图上");
   if (!token.document || partyIndex(db).get(token.document) !== playerId)
     throw new Error("只能为自己的角色提交移动意图");
+  if (map.config.type === "overview") {
+    if (!("location" in input)) throw new Error("概览地图只能前往固定地点");
+    const location = map.config.locations.find(
+      (item) => item.id === input.location || item.name === input.location,
+    );
+    if (!location) throw new Error(`地图「${map.config.name}」没有地点「${input.location}」`);
+    return {
+      ...input,
+      location: location.id,
+      locationName: location.name,
+      from: token.at,
+      length: null,
+      unit: map.config.grid.unit,
+      explore: false,
+    };
+  }
+  if (!("waypoints" in input)) throw new Error("场景地图需要至少一个移动路点");
   for (const [x, y] of input.waypoints)
     if (x < 0 || y < 0 || x > map.config.width || y > map.config.height)
       throw new Error("路点超出地图范围");

@@ -97,3 +97,37 @@ test("父子地图支持多级目录引用，拒绝缺失上级和循环", async
   await put("城/宅邸", "失踪");
   await assert.rejects(loadModuleMaps(root), /上级地图不存在/);
 });
+
+test("概览地图读取固定地点并校验关联场景", async () => {
+  const fixture = await createTestModule();
+  onTestFinished(fixture.cleanup);
+  const root = fixture.modulePath;
+  const [base] = await loadModuleMaps(root);
+  await writeFile(
+    join(root, "maps/城镇.json"),
+    JSON.stringify({
+      ...base!.config,
+      type: "overview",
+      locations: [{ id: "酒馆", name: "酒馆", at: [150, 250], scene: base!.id }],
+    }),
+  );
+  const maps = await loadModuleMaps(root);
+  const overview = maps.find((map) => map.id === "城镇");
+  assert.equal(overview?.config.type, "overview");
+  assert.deepEqual(overview?.config.locations[0], {
+    id: "酒馆",
+    name: "酒馆",
+    at: [150, 250],
+    scene: "测试场景",
+  });
+
+  await writeFile(
+    join(root, "maps/城镇.json"),
+    JSON.stringify({
+      ...base!.config,
+      type: "overview",
+      locations: [{ id: "酒馆", name: "酒馆", at: [150, 250], scene: "不存在" }],
+    }),
+  );
+  await assert.rejects(loadModuleMaps(root), /概览地点关联的场景地图不存在/);
+});

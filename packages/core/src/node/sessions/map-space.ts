@@ -92,6 +92,17 @@ export function partyVision(
   state: MapState,
   party: ReadonlyMap<string, string>,
 ): { readonly token: string; readonly polygon: MapPoint[] }[] {
+  if (map.config.type === "overview") {
+    const polygon: MapPoint[] = [
+      [0, 0],
+      [map.config.width, 0],
+      [map.config.width, map.config.height],
+      [0, map.config.height],
+    ];
+    return tokensOn(state, map.id)
+      .filter(([, token]) => isParty(token, party))
+      .map(([id]) => ({ token: id, polygon }));
+  }
   const blockers = visionBlockers(map, room, state, party);
   return tokensOn(state, map.id)
     .filter(([, token]) => isParty(token, party))

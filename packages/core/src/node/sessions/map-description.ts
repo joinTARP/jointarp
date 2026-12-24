@@ -98,6 +98,18 @@ export function movementPrompt(
   if (!map || !token)
     return `移动意图：标记 ${intent.token} 或地图 ${intent.map} 已不存在，按文字行动裁定。`;
   const names = tokenNames(db, state);
+  if ("location" in intent) {
+    const location = map.config.locations.find((item) => item.id === intent.location);
+    return [
+      `概览移动意图（${names.get(intent.token)}[${intent.token}]，地图「${map.config.name}」[${map.id}]）：从 ${place(map, intent.from)} 前往固定地点「${location?.name ?? intent.location}」。`,
+      location?.scene
+        ? `该地点关联场景地图「${location.scene}」，是否进入及实际入口由主持裁定。`
+        : "",
+      `意图只是计划，按规则与情境裁定实际结果；确认抵达后使用 map_update place 将标记放到该地点，或按剧情处理途中中断。`,
+    ]
+      .filter(Boolean)
+      .join("");
+  }
   const path = [intent.from, ...intent.waypoints];
   const route = analyzeRoute(
     map,

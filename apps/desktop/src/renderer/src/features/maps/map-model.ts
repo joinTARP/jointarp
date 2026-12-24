@@ -1,4 +1,9 @@
-import type { MapResource, MapTokenView, MapView } from "@jointarp/core/shared/map";
+import type {
+  MapLocationView,
+  MapResource,
+  MapTokenView,
+  MapView,
+} from "@jointarp/core/shared/map";
 import { documentIdentity } from "@jointarp/module/document-path";
 import type { MapPoint } from "@jointarp/module/map";
 import {
@@ -151,11 +156,23 @@ export interface PlanSummary {
   readonly length: number | null;
   readonly explore: boolean;
   readonly blocked: boolean;
+  readonly location?: MapLocationView;
 }
 
 export function summarizePlan(map: RoomMap, plan: MovementPlan): PlanSummary | undefined {
   const token = map.view.tokens.find((item) => item.id === plan.token);
   if (!token) return undefined;
+  if ("location" in plan) {
+    const location = map.view.locations.find((item) => item.id === plan.location);
+    if (!location) return undefined;
+    return {
+      path: [token.at, location.at],
+      length: null,
+      explore: false,
+      blocked: false,
+      location,
+    };
+  }
   const path: MapPoint[] = [token.at, ...plan.waypoints];
   const { grid, bits } = cachedExploration(map.resource, map.view);
   const explore = !isExplored(bits, grid, path.at(-1)!);

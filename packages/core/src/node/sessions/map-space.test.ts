@@ -58,6 +58,7 @@ test("创建冒险时按模组地图初始化房间地图状态，玩家资源�
     "image",
     "name",
     "path",
+    "type",
     "walls",
     "width",
   ]);
@@ -136,6 +137,47 @@ test("投影合并同图两名玩家角色的视野，并隐藏视野外标记",
   assert.ok(tokenIds.includes("木箱"));
   assert.ok(tokenIds.includes("守望者"));
   assert.ok(!tokenIds.includes("暗室标记"));
+});
+
+test("已知概览地图投影固定地点并显示整张公开地图", async () => {
+  const { map } = await scene();
+  const overview = {
+    ...map,
+    id: "城镇",
+    config: {
+      ...map.config,
+      name: "城镇概览",
+      type: "overview" as const,
+      vision: 1,
+      walls: [],
+      doors: [],
+      regions: [],
+      starts: [],
+      tokens: [],
+      locations: [{ id: "酒馆", name: "酒馆", at: [650, 250] as [number, number], scene: map.id }],
+    },
+  };
+  const state = initialMapState([overview]);
+  state.maps[overview.id]!.known = true;
+  state.tokens.旅人 = {
+    map: overview.id,
+    at: [150, 250],
+    size: 1,
+    document: "角色/旅人",
+    hidden: false,
+    blocksVision: false,
+    blocksMovement: false,
+  };
+  state.tokens.远处标记 = {
+    ...state.tokens.旅人,
+    document: undefined,
+    label: "远处标记",
+    at: [950, 550],
+  };
+  const [view] = projectMapSection([overview], state, party).maps;
+  assert.equal(view!.type, "overview");
+  assert.deepEqual(view!.locations, [{ id: "酒馆", name: "酒馆", at: [650, 250], scene: map.id }]);
+  assert.ok(view!.tokens.some((token) => token.id === "远处标记"));
 });
 
 test("寻路绕开墙与关闭的门，路线分析给出区域、门、未探索区域与经过的标记", async () => {

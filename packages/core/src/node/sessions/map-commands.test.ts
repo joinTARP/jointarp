@@ -162,6 +162,87 @@ test("移动意图只允许本人角色且不能穿墙，主持说明标注区�
   await assert.rejects(moveToken(db, { token: "角色/旅人", to: { region: "暗室" } }), /无法到达/);
 });
 
+test("概览地图只能提交固定地点，并在主持确认后移动到地点坐标", async () => {
+  const { db, roomId } = await room(async (root) => {
+    const [base] = await loadModuleMaps(root);
+    await writeFile(
+      join(root, "maps/城镇.json"),
+      JSON.stringify({
+        ...base!.config,
+        name: "城镇概览",
+        type: "overview",
+        walls: [],
+        doors: [],
+        regions: [],
+        starts: [],
+        tokens: [],
+        locations: [
+          { id: "酒馆", name: "酒馆", at: [650, 250], scene: "测试场景" },
+          { id: "教堂", name: "教堂", at: [850, 450] },
+        ],
+      }),
+    );
+  });
+  await updateMap(db, {
+    action: "place",
+    map: "城镇",
+    document: "角色/旅人",
+    at: { x: 7.5, y: 12.5 },
+  });
+  const map = readMap(db, "城镇") as ReturnType<typeof readMap> & Record<string, any>;
+  assert.equal(map.type, "overview");
+  assert.deepEqual(
+    map.locations.map((location: any) => [location.id, location.name, location.at, location.scene]),
+    [
+      ["酒馆", "酒馆", [32.5, 12.5], "测试场景"],
+      ["教堂", "教堂", [42.5, 22.5], undefined],
+    ],
+  );
+
+  const intent = prepareMovement(db, player, {
+    token: "角色/旅人",
+    map: "城镇",
+    location: "酒馆",
+  });
+  assert.equal("location" in intent && intent.location, "酒馆");
+  assert.equal("waypoints" in intent, false);
+  assert.equal(intent.length, null);
+  assert.match(movementPrompt(db, randomUUID(), intent), /前往固定地点「酒馆」/);
+
+  const messageId = randomUUID();
+  const message: ChatMessage = {
+    id: messageId,
+    sequence: 1,
+    roomId,
+    senderId: player,
+    nickname: "玩家",
+    createdAt: new Date().toISOString(),
+    status: "complete",
+    revision: 0,
+    kind: "player",
+    text: "去酒馆",
+    chatOnly: false,
+    movement: intent,
+  };
+  db.run(
+    db.query.insertInto("chat_messages").values({ id: messageId, data: JSON.stringify(message) }),
+  );
+  const moved = await moveToken(db, { intent: messageId });
+  assert.deepEqual(moved.at, [32.5, 12.5]);
+  assert.equal("location" in moved && moved.location, "酒馆");
+  assert.equal(readMapState(db).tokens["角色/旅人"]!.map, "城镇");
+  assert.deepEqual(readMapState(db).tokens["角色/旅人"]!.at, [650, 250]);
+  assert.throws(
+    () =>
+      prepareMovement(db, player, {
+        token: "角色/旅人",
+        map: "城镇",
+        waypoints: [[850, 450]],
+      }),
+    /概览地图只能前往固定地点/,
+  );
+});
+
 test("移动意图经过关闭的门中断后，开门可用同一意图恢复并完成探索", async () => {
   const { db, roomId } = await room();
   await updateMap(db, {

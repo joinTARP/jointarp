@@ -10,6 +10,7 @@ export function mapResources(maps: readonly ModuleMap[]): MapResource[] {
     id,
     path,
     name: config.name,
+    type: config.type,
     ...(config.description ? { description: config.description } : {}),
     image: config.image,
     width: config.width,
@@ -41,6 +42,7 @@ export function projectMapSection(
     const visible = visibleTokens(map, state, party, polygons);
     views.push({
       id: map.id,
+      type: map.config.type,
       ...(map.config.parent && state.maps[map.config.parent]?.known
         ? { parent: map.config.parent }
         : {}),
@@ -57,6 +59,12 @@ export function projectMapSection(
       barriers: map.config.doors
         .filter((door) => !room.doors[door.id]?.revealed)
         .map((door) => [door.from, door.to] as const),
+      locations: map.config.locations.map((location) => ({
+        id: location.id,
+        name: location.name,
+        at: location.at,
+        ...(location.scene ? { scene: location.scene } : {}),
+      })),
       tokens: tokensOn(state, map.id)
         .filter(([id]) => visible.has(id))
         .map(([id, token]) => {

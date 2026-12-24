@@ -13,6 +13,9 @@ const mapIdSchema = z
   .max(64)
   .regex(/^[^\s/\\#?]+$/u, "标识不能包含空白、斜杠、# 或 ?");
 
+export const mapTypeSchema = z.enum(["scene", "overview"]);
+export type MapType = z.infer<typeof mapTypeSchema>;
+
 const squareGridSchema = z
   .object({
     type: z.literal("square"),
@@ -76,6 +79,18 @@ export const mapStartSchema = z
   })
   .strict();
 
+/** 概览地图上的固定目的地；玩家只能选择地点，不能提交任意坐标。 */
+export const mapLocationSchema = z
+  .object({
+    id: mapIdSchema,
+    name: z.string().trim().min(1).max(80),
+    at: mapPointSchema,
+    /** 抵达后可由主持决定是否进入的场景地图。 */
+    scene: z.string().trim().min(1).optional(),
+  })
+  .strict();
+export type MapLocation = z.infer<typeof mapLocationSchema>;
+
 export const mapConnectionSchema = z.strictObject({
   from: mapIdSchema,
   map: z.string().min(1),
@@ -107,6 +122,7 @@ const tokenSchema = z
 export const mapConfigSchema = z
   .object({
     name: z.string().trim().min(1).max(80),
+    type: mapTypeSchema.default("scene"),
     description: z.string().trim().min(1).max(1000).optional(),
     parent: z.string().min(1).optional(),
     /** 模组内图片路径。 */
@@ -119,6 +135,7 @@ export const mapConfigSchema = z
     walls: z.array(wallSchema).max(5000).default([]),
     doors: z.array(doorSchema).max(1000).default([]),
     regions: z.array(regionSchema).max(500).default([]),
+    locations: z.array(mapLocationSchema).max(500).default([]),
     connections: z.array(mapConnectionSchema).max(500).default([]),
     starts: z.array(mapStartSchema).max(100).default([]),
     tokens: z.array(tokenSchema).max(1000).default([]),
@@ -170,6 +187,10 @@ export const mapConfigSchema = z
           path: ["connections", index, "from"],
           message: "出发起点不存在",
         });
+    });
+    map.locations.forEach((location, index) => {
+      unique(location.id, ["locations", index, "id"]);
+      inside(location.at, ["locations", index, "at"]);
     });
     map.tokens.forEach((token, index) => {
       unique(token.id, ["tokens", index, "id"]);

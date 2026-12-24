@@ -142,6 +142,7 @@ export function readMap(db: SessionDatabase, mapId?: string) {
       maps: maps.map((map) => ({
         id: map.id,
         name: map.config.name,
+        type: map.config.type,
         ...(map.config.parent ? { parent: map.config.parent } : {}),
         known: state.maps[map.id]?.known ?? false,
         party: tokensOn(state, map.id)
@@ -163,6 +164,7 @@ export function readMap(db: SessionDatabase, mapId?: string) {
   return {
     id: map.id,
     name: map.config.name,
+    type: map.config.type,
     ...(map.config.parent ? { parent: map.config.parent } : {}),
     ...(map.config.description ? { description: map.config.description } : {}),
     known: room.known,
@@ -206,6 +208,12 @@ export function readMap(db: SessionDatabase, mapId?: string) {
       name: start.name,
       at: units(map, start.at),
       regions: regionNames(start.at),
+    })),
+    locations: map.config.locations.map((location) => ({
+      id: location.id,
+      name: location.name,
+      at: units(map, location.at),
+      ...(location.scene ? { scene: location.scene } : {}),
     })),
     tokens: tokensOn(state, map.id).map(([id, token]) => ({
       id,
@@ -270,6 +278,30 @@ export async function moveToken(db: SessionDatabase, raw: unknown, signal?: Abor
     if (intent && token.map !== intent.map) throw new Error("标记已不在意图所在的地图上");
     const map = findMap(db, token.map);
     const room = state.maps[map.id]!;
+    if (intent && "location" in intent) {
+      const location = map.config.locations.find((item) => item.id === intent.location);
+      if (!location) throw new Error(`地图「${map.config.name}」没有地点「${intent.location}」`);
+      const before = visibleSet(map, state, party);
+      token.at = [...location.at];
+      state.intents[input.intent!] = { progress: 1 };
+      const after = visibleSet(map, state, party);
+      const names = tokenNames(db, state);
+      return {
+        token: tokenId,
+        at: units(map, token.at),
+        regions: [],
+        location: location.name,
+        ...(location.scene ? { scene: location.scene } : {}),
+        moved: 1,
+        remaining: 0,
+        stoppedBy: undefined,
+        entered: [],
+        overlapping: [],
+        newlyVisible: [...after]
+          .filter((id) => !before.has(id) && !isParty(state.tokens[id]!, party))
+          .map((id) => `${names.get(id)}[${id}]`),
+      };
+    }
     let path: MapPoint[];
     if (intent) path = [token.at, ...intent.waypoints];
     else {

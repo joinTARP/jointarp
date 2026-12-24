@@ -70,6 +70,9 @@ export async function loadModuleMapEntries(
     try {
       for (const link of map.config.connections)
         validateMapDestination(map.id, link, byId.get(link.map)?.config);
+      for (const location of map.config.locations)
+        if (location.scene && !byId.has(location.scene))
+          throw new Error(`概览地点关联的场景地图不存在：${location.scene}`);
       mapLineage(map.id, (id) => {
         const entry = byId.get(id);
         if (!entry) throw new Error(`上级地图不存在或无效：${id}`);
