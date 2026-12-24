@@ -21,7 +21,7 @@ import { Tooltip } from "../../components/ui/tooltip";
 import { desktopRpc } from "../../desktop-rpc";
 import { speechPlayer, useSpeech } from "../tts/use-speech";
 import { CharacterCardDialog } from "./CharacterCardDialog";
-import { chatTimeline } from "./chat-timeline";
+import type { ChatTimelineEntry } from "./chat-timeline";
 import { ChatComposer } from "./ChatComposer";
 import { MessageEntry, waitForChatMarkdown } from "./ChatMessageEntry";
 import { ChatMessageList, type ChatMessageListHandle } from "./ChatMessageList";
@@ -120,6 +120,13 @@ function chatMentionTargetIds(
   return ids;
 }
 
+function latestPlayerSequence(messages: readonly ChatMessage[]) {
+  for (let i = messages.length - 1; i >= 0; i--) {
+    if (messages[i].kind === "player") return messages[i].sequence;
+  }
+  return 0;
+}
+
 function findReadyCard(messages: readonly ChatMessage[]) {
   for (const message of messages) {
     if (message.kind === "card" && message.card.type === "ready") return message;
@@ -210,7 +217,7 @@ function RoomChat({
     ),
   );
   const resolveNpcPortrait = createNpcPortraitResolver(npcViews);
-  const timeline = chatTimeline(messages);
+  const timeline = log.timeline;
   const onBottomChange = useCallback(
     (atBottom: boolean) => {
       bottom.current = atBottom;
@@ -218,15 +225,15 @@ function RoomChat({
     },
     [clearUnread],
   );
-  const lastPlayerSequence =
-    messages.filter((message) => message.kind === "player").at(-1)?.sequence ?? 0;
+  const lastPlayerSequence = latestPlayerSequence(messages);
+  const readyCard = findReadyCard(messages);
   const mentionTargets = useQuery({
     queryKey: [
       "chat-mention-targets",
       roomId,
       party.dataUpdatedAt,
       lastPlayerSequence,
-      findReadyCard(messages)?.revision ?? 0,
+      readyCard?.revision ?? 0,
       playerId,
       player?.nickname,
     ],
@@ -298,12 +305,7 @@ function RoomChat({
     </div>
   ) : null;
   const { chatStatus, quickMention, convertingMessageId } = composer;
-  const renderMessage = ({
-    message,
-    key,
-    grouped,
-    detailsMessage,
-  }: ReturnType<typeof chatTimeline>[number]) => {
+  const renderMessage = ({ message, key, grouped, detailsMessage }: ChatTimelineEntry) => {
     if (message.kind === "card")
       return (
         <LaunchCard
@@ -342,7 +344,6 @@ function RoomChat({
     );
   };
   useImperativeHandle(actionsRef, () => ({ mention: quickMention }), [quickMention]);
-  const readyCard = findReadyCard(messages);
   const storyStarted = messages.some(
     (message) =>
       message.kind === "scripted" || (message.kind === "card" && message.card.type !== "ready"),

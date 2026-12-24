@@ -112,6 +112,7 @@ export function useChatLog({
   const clearUnread = useCallback(() => setUnread(false), []);
   return {
     messages: snapshot.messages,
+    timeline: snapshot.timeline,
     submissionMode: snapshot.submissionMode.mode,
     chatActivity,
     steering: snapshot.steering,

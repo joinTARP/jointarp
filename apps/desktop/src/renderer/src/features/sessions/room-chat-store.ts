@@ -1,4 +1,4 @@
-import { applyChatEvent } from "@jointarp/core/shared/agent-message";
+import { applyAgentEvent } from "@jointarp/core/shared/agent-message";
 import type {
   ChatEvent,
   ChatMessage,
@@ -6,10 +6,12 @@ import type {
   SteeringSnapshot,
 } from "@jointarp/core/shared/game";
 
+import { ChatTimeline, type ChatTimelineEntry } from "./chat-timeline";
 import { mergeMessages, type GameClient } from "./game-client";
 
 export interface RoomChatSnapshot {
   messages: ChatMessage[];
+  timeline: ChatTimelineEntry[];
   submissionMode: SubmissionModeSnapshot;
   pendingMessageIds: string[];
   hasMore: boolean;
@@ -20,6 +22,7 @@ export interface RoomChatSnapshot {
 export function emptyRoomChat(): RoomChatSnapshot {
   return {
     messages: [],
+    timeline: [],
     submissionMode: { mode: "auto", revision: 0 },
     pendingMessageIds: [],
     hasMore: false,
@@ -32,6 +35,14 @@ export function emptyRoomChat(): RoomChatSnapshot {
 /** 消息、提交模式和待提交集合的唯一状态归属，统一合并通知、响应和历史。 */
 export class RoomChatStore {
   private state = emptyRoomChat();
+  private positions = new Map<string, number>();
+  private timeline = new ChatTimeline();
+
+  private reindex(messages: ChatMessage[]) {
+    this.positions.clear();
+    for (const [index, message] of messages.entries()) this.positions.set(message.id, index);
+  }
+
   private submissionModeKnown = false;
   private listeners = new Set<() => void>();
   private historyRequest?: Promise<ChatMessage[]>;
@@ -54,11 +65,13 @@ export class RoomChatStore {
     this.state = { ...this.state, ...change };
     for (const listener of this.listeners) listener();
   }
-  initialize(page: Omit<RoomChatSnapshot, "initialized">) {
+  initialize(page: Omit<RoomChatSnapshot, "initialized" | "timeline">) {
+    this.reindex(page.messages);
     this.beforeSequence = page.messages[0]?.sequence;
     const submissionMode = this.acceptSubmissionMode(page.submissionMode);
     this.publish({
       messages: page.messages,
+      timeline: this.timeline.update(page.messages),
       submissionMode,
       pendingMessageIds: page.pendingMessageIds,
       hasMore: page.hasMore,
@@ -74,6 +87,8 @@ export class RoomChatStore {
     this.historyEpoch++;
     this.beforeSequence = undefined;
     this.submissionModeKnown = false;
+    this.positions.clear();
+    this.timeline = new ChatTimeline();
     this.publish(emptyRoomChat());
   }
   async refresh(signal: AbortSignal) {
@@ -137,26 +152,55 @@ export class RoomChatStore {
   private publishMessages(
     messages: ChatMessage[],
     changedIds: readonly string[],
-    change: Partial<Pick<RoomChatSnapshot, "hasMore">> = {},
+    start: number | undefined,
+    hasMore = this.state.hasMore,
   ) {
-    const changed = new Set(changedIds);
     const pending = new Set(this.state.pendingMessageIds);
-    for (const message of messages) {
-      if (!changed.has(message.id)) continue;
-      if (message.pendingAgent) pending.add(message.id);
-      else pending.delete(message.id);
+    for (const id of changedIds) {
+      const message = messages[this.positions.get(id)!];
+      if (message.pendingAgent) pending.add(id);
+      else pending.delete(id);
     }
     const previous = this.state.pendingMessageIds;
     const pendingMessageIds =
       pending.size === previous.length && previous.every((id) => pending.has(id))
         ? previous
         : [...pending];
-    this.publish({ ...change, messages, pendingMessageIds });
+    this.publish({
+      messages,
+      timeline: this.timeline.update(
+        messages,
+        start,
+        start === undefined ? undefined : this.state.messages[start],
+      ),
+      pendingMessageIds,
+      hasMore,
+    });
   }
   acceptMessage(message: ChatMessage) {
-    const previous = this.state.messages.find((item) => item.id === message.id);
+    const current = this.state.messages;
+    const index = this.positions.get(message.id);
+    const previous = index === undefined ? undefined : current[index];
     if (previous && previous.revision >= message.revision) return;
-    this.publishMessages(mergeMessages(this.state.messages, [message]), [message.id]);
+
+    let messages: ChatMessage[];
+    let start: number | undefined = index ?? current.length;
+    if (previous && previous.sequence === message.sequence) {
+      messages = current.slice();
+      messages[start] = message;
+    } else if (
+      !previous &&
+      (!current.length || message.sequence >= current[current.length - 1].sequence)
+    ) {
+      messages = current.concat(message);
+      this.positions.set(message.id, start);
+    } else {
+      // 迟到的旧行动或次序修订可能改变后续所有位置。
+      messages = mergeMessages(current, [message]);
+      this.reindex(messages);
+      start = undefined;
+    }
+    this.publishMessages(messages, [message.id], start);
   }
   applyEvent(event: ChatEvent) {
     if (event.type === "steering") {
@@ -171,8 +215,10 @@ export class RoomChatStore {
       this.acceptMessage(event.message);
       return;
     }
-    const messages = applyChatEvent(this.state.messages, event);
-    if (messages !== this.state.messages) this.publishMessages(messages, [event.messageId]);
+    const index = this.positions.get(event.messageId);
+    const previous = index === undefined ? undefined : this.state.messages[index];
+    const updated = applyAgentEvent(previous, event);
+    if (updated !== previous) this.acceptMessage(updated);
   }
   async loadOlder(signal?: AbortSignal) {
     await this.refreshRequest;
@@ -188,10 +234,13 @@ export class RoomChatStore {
       );
       if (signal?.aborted || epoch !== this.historyEpoch) return [];
       this.beforeSequence = page.messages[0]?.sequence;
+      const messages = mergeMessages(this.state.messages, page.messages);
+      this.reindex(messages);
       this.publishMessages(
-        mergeMessages(this.state.messages, page.messages),
+        messages,
         page.messages.map((message) => message.id),
-        { hasMore: page.hasMore },
+        undefined,
+        page.hasMore,
       );
       return page.messages;
     })();
