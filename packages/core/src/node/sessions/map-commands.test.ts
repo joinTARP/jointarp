@@ -130,14 +130,14 @@ test("移动意图只允许本人角色且不能穿墙，主持说明标注区�
     id: messageId,
     sequence: 1,
     roomId,
-    senderId: player,
-    nickname: "玩家",
     createdAt: new Date().toISOString(),
     status: "complete",
     revision: 0,
-    kind: "player",
+    kind: "message",
+    author: { kind: "player", id: player, label: "玩家" },
     text: "去看看守望者",
-    chatOnly: false,
+    intent: "action",
+    mentions: [],
     movement: intent,
   };
   db.run(

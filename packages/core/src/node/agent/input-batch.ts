@@ -5,7 +5,7 @@ import { hostInputBatchSchema, piMessageReferenceSchema } from "../../shared/gam
 export const inputBatchCustomType = "tarp:host-input";
 export const inputReceiptSchema = z.object({
   batchId: z.string().uuid(),
-  messageId: z.string().uuid(),
+  runId: z.string().uuid(),
 });
 export const receivedInputSchema = inputReceiptSchema.extend({
   reference: piMessageReferenceSchema,

@@ -1,119 +1,266 @@
-import type { ChatMessage } from "@jointarp/core/shared/game";
+import type {
+  AgentRun,
+  ChatMessage,
+  PublicMessage,
+  StreamingMessage,
+} from "@jointarp/core/shared/game";
 
-import { diceSegments, indexDice } from "./dice-timeline";
-
-export interface ChatTimelineEntry {
-  key: string;
-  message: ChatMessage;
-  grouped: boolean;
-  detailsMessage?: ChatMessage;
-}
-
-/** 每个源消息结束时的可见行数和原始前驱。隐藏消息也会打断连续分组。 */
-interface TimelineBoundary {
-  end: number;
-  previous?: ChatMessage;
-}
-
-export class ChatTimeline {
-  private boundaries: TimelineBoundary[] = [];
-  private dice = indexDice([]);
-  private entries: ChatTimelineEntry[] = [];
-
-  /** 只有单条原位更新或尾部追加才能沿用旧索引。 */
-  update(messages: ChatMessage[], changedIndex?: number, previousMessage?: ChatMessage) {
-    const changed = changedIndex === undefined ? undefined : messages[changedIndex];
-    // 重试会解绑旧骰子，迟到的主持消息也可能关联已显示的骰子。
-    const rebuild =
-      !changed ||
-      changed.kind === "dice" ||
-      previousMessage?.kind === "dice" ||
-      (previousMessage && previousMessage.kind !== changed.kind) ||
-      (changed.kind === "assistant" &&
-        (this.dice.missingSources.has(changed.id) ||
-          (previousMessage?.kind === "assistant" &&
-            previousMessage.attemptId !== changed.attemptId)));
-    const start = rebuild ? 0 : (changedIndex ?? 0);
-    if (rebuild) {
-      this.dice = indexDice(messages);
-      this.boundaries = [];
+export type ChatTimelineEntry =
+  | {
+      kind: "message";
+      key: string;
+      message: ChatMessage;
+      grouped: boolean;
+      detailsRun?: AgentRun;
     }
-    const boundary = this.boundaries[start - 1];
-    const entries = rebuild ? [] : this.entries.slice();
-    let end = boundary?.end ?? 0;
-    let previous = boundary?.previous;
-    for (let index = start; index < messages.length; index++) {
-      const original = messages[index];
-      if (!this.dice.embedded.has(original.id)) {
-        const segments = diceSegments(original, this.dice.linked.get(original.id));
-        let showDetails = true;
-        for (const { key, message } of segments) {
-          const prior = previous;
-          previous = message;
-          if (hidden(message)) continue;
-          const detailsMessage = message.kind === "assistant" && showDetails ? original : undefined;
-          if (detailsMessage) showDetails = false;
-          const grouped = groupedWithPrevious(message, prior);
-          const old = this.entries[end];
-          if (
-            old &&
-            old.key === key &&
-            old.message === message &&
-            old.grouped === grouped &&
-            old.detailsMessage === detailsMessage
-          )
-            entries[end++] = old;
-          else entries[end++] = { key, message, grouped, detailsMessage };
-        }
-      }
-      const oldBoundary = this.boundaries[index];
-      // 分组只依赖紧邻的前驱。行数和前驱都恢复原值后，余下的行可直接沿用。
-      if (oldBoundary && oldBoundary.end === end && oldBoundary.previous === previous) {
-        this.entries = entries;
-        return entries;
-      }
-      this.boundaries[index] = { end, previous };
+  | {
+      kind: "stream";
+      key: string;
+      stream: StreamingMessage;
+      grouped: boolean;
+      detailsRun?: AgentRun;
     }
-    entries.length = end;
-    this.entries = entries;
-    return entries;
-  }
+  | {
+      kind: "run";
+      key: string;
+      run: AgentRun;
+      grouped: false;
+      detailsRun?: AgentRun;
+    };
+
+type GroupableItem =
+  | {
+      kind: "public";
+      author: PublicMessage["author"];
+      intent: PublicMessage["intent"];
+      createdAt: string;
+      pendingAgent?: boolean;
+    }
+  | {
+      kind: "scripted";
+      senderId: string;
+      nickname: string;
+      speakerPath?: string;
+      status: ChatMessage["status"];
+      createdAt: string;
+    };
+
+function sameEntry(a: ChatTimelineEntry, b: ChatTimelineEntry): boolean {
+  if (a.kind !== b.kind || a.grouped !== b.grouped || a.detailsRun !== b.detailsRun) return false;
+  if (a.kind === "message" && b.kind === "message") return a.message === b.message;
+  if (a.kind === "stream" && b.kind === "stream") return a.stream === b.stream;
+  if (a.kind === "run" && b.kind === "run") return a.run === b.run;
+  return false;
 }
 
-export function chatTimeline(messages: ChatMessage[]): ChatTimelineEntry[] {
-  return new ChatTimeline().update(messages);
-}
-
-function hidden(message: ChatMessage) {
+function isAbnormalTerminal(run: AgentRun): boolean {
   return (
-    (message.kind === "assistant" &&
-      message.internal &&
-      (message.status === "complete" ||
-        (message.status === "running" && Boolean(message.companionId)))) ||
-    (message.kind === "card" && message.card.type === "ready")
+    !run.internal &&
+    (run.status === "failed" || run.status === "cancelled" || run.status === "interrupted")
   );
 }
 
-function groupedWithPrevious(message: ChatMessage, previous?: ChatMessage) {
-  const continuousNarration =
-    message.kind === "scripted" &&
-    previous?.kind === "scripted" &&
-    message.speakerPath === previous.speakerPath;
-  if (!previous || message.kind === "assistant" || previous.kind !== message.kind) return false;
-  const created = new Date(message.createdAt);
-  const prior = new Date(previous.createdAt);
+function isActiveRun(run: AgentRun): boolean {
+  return !run.internal && (run.status === "running" || run.status === "queued");
+}
+
+function hiddenMessage(message: ChatMessage): boolean {
+  return message.kind === "card" && message.card.type === "ready";
+}
+
+function asGroupable(message: ChatMessage): GroupableItem | undefined {
+  if (message.kind === "message")
+    return {
+      kind: "public",
+      author: message.author,
+      intent: message.intent,
+      createdAt: message.createdAt,
+      pendingAgent: message.pendingAgent,
+    };
+  if (message.kind === "scripted")
+    return {
+      kind: "scripted",
+      senderId: message.senderId,
+      nickname: message.nickname,
+      speakerPath: message.speakerPath,
+      status: message.status,
+      createdAt: message.createdAt,
+    };
+  return undefined;
+}
+
+function streamGroupable(stream: StreamingMessage): GroupableItem {
+  return {
+    kind: "public",
+    author: stream.author,
+    intent: stream.intent,
+    createdAt: stream.createdAt,
+  };
+}
+
+function sameWindow(createdAt: string, priorCreatedAt: string): boolean {
+  const created = new Date(createdAt);
+  const prior = new Date(priorCreatedAt);
   return (
-    previous.senderId === message.senderId &&
-    previous.nickname === message.nickname &&
-    (message.kind !== "player" ||
-      previous.kind !== "player" ||
-      previous.chatOnly === message.chatOnly) &&
-    (message.kind !== "scripted" || continuousNarration) &&
-    (previous.status === "complete" || (continuousNarration && previous.status === "running")) &&
-    (message.status === "complete" || (continuousNarration && message.status === "running")) &&
-    !message.pendingAgent &&
     created.toDateString() === prior.toDateString() &&
     created.getTime() >= prior.getTime() &&
     created.getTime() - prior.getTime() < 5 * 60_000
   );
+}
+
+function groupedWithPrevious(
+  current: GroupableItem | undefined,
+  previous: GroupableItem | undefined,
+  detailsRun: AgentRun | undefined,
+): boolean {
+  if (!current || !previous || detailsRun || current.kind !== previous.kind) return false;
+  if (current.kind === "public" && previous.kind === "public") {
+    return (
+      !current.pendingAgent &&
+      current.author.kind === previous.author.kind &&
+      current.author.id === previous.author.id &&
+      current.author.label === previous.author.label &&
+      current.author.path === previous.author.path &&
+      current.intent === previous.intent &&
+      sameWindow(current.createdAt, previous.createdAt)
+    );
+  }
+  if (current.kind === "scripted" && previous.kind === "scripted") {
+    return (
+      current.senderId === previous.senderId &&
+      current.nickname === previous.nickname &&
+      current.speakerPath === previous.speakerPath &&
+      (previous.status === "complete" || previous.status === "running") &&
+      (current.status === "complete" || current.status === "running") &&
+      sameWindow(current.createdAt, previous.createdAt)
+    );
+  }
+  return false;
+}
+
+export class ChatTimeline {
+  private entries: ChatTimelineEntry[] = [];
+  private previousByKey = new Map<string, ChatTimelineEntry>();
+
+  update(
+    messages: readonly ChatMessage[],
+    runs: readonly AgentRun[] = [],
+    streams: readonly StreamingMessage[] = [],
+  ): ChatTimelineEntry[] {
+    const runById = new Map<string, AgentRun>();
+    const terminalRuns: AgentRun[] = [];
+    const activeCandidates: AgentRun[] = [];
+    for (const run of runs) {
+      runById.set(run.id, run);
+      if (isAbnormalTerminal(run)) terminalRuns.push(run);
+      else if (isActiveRun(run)) activeCandidates.push(run);
+    }
+    terminalRuns.sort((a, b) => a.anchorSequence - b.anchorSequence || a.sequence - b.sequence);
+    activeCandidates.sort((a, b) => a.sequence - b.sequence);
+
+    const messageIds = new Set(messages.map((message) => message.id));
+    const activeStreams = streams.filter((stream) => !messageIds.has(stream.id));
+    const streamingRunIds = new Set(activeStreams.map((stream) => stream.sourceRunId));
+
+    const claimedDetails = new Set<string>();
+    const claimDetails = (sourceRunId: string | undefined): AgentRun | undefined => {
+      if (!sourceRunId || claimedDetails.has(sourceRunId)) return undefined;
+      const run = runById.get(sourceRunId);
+      if (!run) return undefined;
+      claimedDetails.add(sourceRunId);
+      return run;
+    };
+
+    const nextEntries: ChatTimelineEntry[] = [];
+    const push = (entry: ChatTimelineEntry) => {
+      const previous = this.previousByKey.get(entry.key);
+      nextEntries.push(previous && sameEntry(previous, entry) ? previous : entry);
+    };
+
+    let terminalIndex = 0;
+    let previousGroupable: GroupableItem | undefined;
+
+    const flushTerminalRunsBefore = (sequence: number) => {
+      while (
+        terminalIndex < terminalRuns.length &&
+        terminalRuns[terminalIndex]!.anchorSequence < sequence
+      ) {
+        const run = terminalRuns[terminalIndex++]!;
+        push({
+          kind: "run",
+          key: run.id,
+          run,
+          grouped: false,
+          detailsRun: claimDetails(run.id),
+        });
+        previousGroupable = undefined;
+      }
+    };
+
+    for (const message of messages) {
+      flushTerminalRunsBefore(message.sequence);
+      if (hiddenMessage(message)) {
+        // 隐藏消息（如准备卡）仍打断连续分组。
+        previousGroupable = undefined;
+        continue;
+      }
+      const detailsRun = message.kind === "message" ? claimDetails(message.sourceRunId) : undefined;
+      const currentGroupable = asGroupable(message);
+      const grouped = groupedWithPrevious(currentGroupable, previousGroupable, detailsRun);
+      push({
+        kind: "message",
+        key: message.id,
+        message,
+        grouped,
+        detailsRun,
+      });
+      previousGroupable = currentGroupable;
+    }
+
+    flushTerminalRunsBefore(Number.POSITIVE_INFINITY);
+
+    for (const stream of activeStreams) {
+      const detailsRun = claimDetails(stream.sourceRunId);
+      const currentGroupable = streamGroupable(stream);
+      const grouped = groupedWithPrevious(currentGroupable, previousGroupable, detailsRun);
+      push({
+        kind: "stream",
+        key: stream.id,
+        stream,
+        grouped,
+        detailsRun,
+      });
+      previousGroupable = currentGroupable;
+    }
+
+    for (const run of activeCandidates) {
+      // 正在打字的运行由流式消息承接，避免底部再挂一个重复的呼吸点。
+      if (run.status === "running" && streamingRunIds.has(run.id)) continue;
+      push({
+        kind: "run",
+        key: run.id,
+        run,
+        grouped: false,
+        detailsRun: claimDetails(run.id),
+      });
+    }
+
+    if (
+      nextEntries.length === this.entries.length &&
+      nextEntries.every((entry, index) => entry === this.entries[index])
+    )
+      return this.entries;
+
+    this.entries = nextEntries;
+    this.previousByKey = new Map(nextEntries.map((entry) => [entry.key, entry]));
+    return nextEntries;
+  }
+}
+
+export function chatTimeline(
+  messages: readonly ChatMessage[],
+  runs: readonly AgentRun[] = [],
+  streams: readonly StreamingMessage[] = [],
+): ChatTimelineEntry[] {
+  return new ChatTimeline().update(messages, runs, streams);
 }

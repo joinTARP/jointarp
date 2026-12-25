@@ -6,7 +6,8 @@ import { diceDataSchema } from "./dice";
 import { identityIdSchema } from "./identity";
 import { launchActionSchema } from "./launch";
 import { movementIntentInputSchema, movementIntentSchema } from "./map";
-import { mentionTargetSchema, mentionReplyLimitSchema, mentionsSchema } from "./mentions";
+import { mentionTargetSchema, mentionReplyLimitSchema } from "./mentions";
+import { messageContentSchema } from "./public-message";
 import { ROOM_PROTOCOL_VERSION, roomStateFrameSchema, type RoomLaunchState } from "./room-state";
 
 export const playerSchema = z.object({
@@ -65,25 +66,29 @@ export const piMessageReferenceSchema = z.object({
 });
 export type PiMessageReference = z.infer<typeof piMessageReferenceSchema>;
 
-const messageBase = z.object({
+const recordBase = z.object({
   id: z.string().uuid(),
   sequence: z.number().int(),
   roomId: z.string().uuid(),
-  senderId: z.string(),
-  nickname: z.string(),
   createdAt: z.string(),
-  status: z.enum(["queued", "complete", "running", "cancelled", "failed", "interrupted"]),
-  replyToMessageId: z.string().uuid().optional(),
-  /** 已由主机确认的点名目标；省略或为空表示没有点名。 */
-  mentions: mentionsSchema.optional(),
-  attemptId: z.string().uuid().optional(),
-  runId: z.string().uuid().optional(),
   revision: z.number().int().nonnegative().default(0),
   error: z.string().optional(),
-  /** 失败时没有执行工具，可以从原始输入创建新的尝试。 */
-  retryable: z.boolean().optional(),
-  /** 等待主持人处理的真人或 AI 队友行动，内容可以包含动作和台词。 */
+  replyToMessageId: z.string().uuid().optional(),
+  runId: z.string().uuid().optional(),
+});
+export const publicMessageSchema = recordBase.extend({
+  kind: z.literal("message"),
+  status: z.literal("complete"),
+  ...messageContentSchema.shape,
+  sourceRunId: z.string().uuid().optional(),
   pendingAgent: z.boolean().optional(),
+  movement: movementIntentSchema.optional(),
+});
+export type PublicMessage = z.infer<typeof publicMessageSchema>;
+const messageBase = recordBase.extend({
+  senderId: z.string(),
+  nickname: z.string(),
+  status: z.enum(["queued", "complete", "running", "cancelled", "failed", "interrupted"]),
 });
 const cardDataSchema = z.discriminatedUnion("type", [
   z.object({
@@ -139,14 +144,7 @@ export const hostInputBatchSchema = z.object({
 
 export const messageSchema = z.discriminatedUnion("kind", [
   messageBase.extend({ kind: z.literal("dice"), dice: diceDataSchema }),
-  messageBase.extend({
-    kind: z.literal("player"),
-    text: z.string(),
-    /** 仅聊天，不作为行动裁定；合法点名主持时可唤起主持场外回应。 */
-    chatOnly: z.boolean(),
-    /** 随行动提交的移动意图卡；实际结果由主持确认后体现在地图上。 */
-    movement: movementIntentSchema.optional(),
-  }),
+  publicMessageSchema,
   messageBase.extend({ kind: z.literal("card"), card: cardDataSchema }),
   messageBase.extend({
     kind: z.literal("scripted"),
@@ -154,31 +152,44 @@ export const messageSchema = z.discriminatedUnion("kind", [
     speakerPath: z.string().optional(),
     postKey: z.string().optional(),
   }),
-  messageBase.extend({
-    kind: z.literal("assistant"),
-    agentMessages: z.array(publicAssistantSchema),
-    inputBatch: hostInputBatchSchema.pick({ id: true, state: true }).optional(),
-    /** 原生 Pi 历史范围：(beforeEntryId, afterEntryId]。 */
-    pi: piMessageReferenceSchema.optional(),
-    modelInfo: z
-      .object({
-        provider: z.string(),
-        model: z.string(),
-        contextWindow: z.number().positive().optional(),
-        contextTokens: z.number().nonnegative().optional(),
-      })
-      .optional(),
-    /** 不进入玩家可见正文：预写开场的初始化，或队友尚未决定开口的回合。沉默会一直保持此标记。 */
-    internal: z.boolean().optional(),
-    companionId: identityIdSchema.optional(),
-    chatOnly: z.boolean().optional(),
-    /** 队友等待主持人处理的行动，可以包含动作和台词。 */
-    pendingAction: z.string().optional(),
-    /** 队友未调用模型时的可公开业务原因。 */
-  }),
 ]);
 export type ChatMessage = z.infer<typeof messageSchema>;
-export const publicAgentEventSchema = z.discriminatedUnion("type", [
+export const agentRunSchema = messageBase.extend({
+  attemptId: z.string().uuid().optional(),
+  retryable: z.boolean().optional(),
+  agentMessages: z.array(publicAssistantSchema),
+  inputBatch: hostInputBatchSchema.pick({ id: true, state: true }).optional(),
+  /** 原生 Pi 历史范围：(beforeEntryId, afterEntryId]。 */
+  pi: piMessageReferenceSchema.optional(),
+  modelInfo: z
+    .object({
+      provider: z.string(),
+      model: z.string(),
+      contextWindow: z.number().positive().optional(),
+      contextTokens: z.number().nonnegative().optional(),
+    })
+    .optional(),
+  /** 不进入玩家可见时间线：预写开场的初始化，或队友尚未决定开口的回合。沉默会一直保持此标记。 */
+  internal: z.boolean().optional(),
+  companionId: identityIdSchema.optional(),
+  chatOnly: z.boolean().optional(),
+  /** 创建或收尾时对应的最新时间线消息序号，用于失败/中断状态在聊天中的定位。 */
+  anchorSequence: z.number().int().nonnegative().default(0),
+});
+export type AgentRun = z.infer<typeof agentRunSchema>;
+export const streamingMessageSchema = z.object({
+  id: z.string().uuid(),
+  roomId: z.string().uuid(),
+  runId: z.string().uuid(),
+  sourceRunId: z.string().uuid(),
+  author: messageContentSchema.shape.author,
+  text: z.string(),
+  intent: messageContentSchema.shape.intent,
+  replyToMessageId: z.string().uuid().optional(),
+  createdAt: z.string(),
+});
+export type StreamingMessage = z.infer<typeof streamingMessageSchema>;
+export const runEventSchema = z.discriminatedUnion("type", [
   z.object({
     type: z.literal("usage"),
     messageIndex: z.number().int().nonnegative(),
@@ -194,6 +205,10 @@ export const publicAgentEventSchema = z.discriminatedUnion("type", [
     messageIndex: z.number().int().nonnegative(),
     message: publicAssistantSchema,
   }),
+]);
+export type RunEvent = z.infer<typeof runEventSchema>;
+export const publicAgentEventSchema = z.discriminatedUnion("type", [
+  ...runEventSchema.options,
   z.object({
     type: z.literal("text_start"),
     messageIndex: z.number().int().nonnegative(),
@@ -256,6 +271,18 @@ export const submissionModeSnapshotSchema = z.object({
 export type SubmissionModeSnapshot = z.infer<typeof submissionModeSnapshotSchema>;
 export const chatEventSchema = z.discriminatedUnion("type", [
   z.object({ type: z.literal("message"), cursor: z.number().int(), message: messageSchema }),
+  z.object({ type: z.literal("run"), cursor: z.number().int(), run: agentRunSchema }),
+  z.object({
+    type: z.literal("stream"),
+    cursor: z.number().int(),
+    stream: streamingMessageSchema,
+  }),
+  z.object({
+    type: z.literal("stream_end"),
+    cursor: z.number().int(),
+    sourceRunId: z.string().uuid(),
+    streamId: z.string().uuid().optional(),
+  }),
   z.object({
     type: z.literal("mode"),
     cursor: z.number().int(),
@@ -269,10 +296,10 @@ export const chatEventSchema = z.discriminatedUnion("type", [
   z.object({
     type: z.literal("agent"),
     cursor: z.number().int(),
-    messageId: z.string().uuid(),
+    runId: z.string().uuid(),
     attemptId: z.string().uuid(),
     revision: z.number().int(),
-    events: z.array(publicAgentEventSchema),
+    events: z.array(runEventSchema),
   }),
 ]);
 export type ChatEvent = z.infer<typeof chatEventSchema>;
@@ -334,24 +361,25 @@ export const gameContract = {
       .input(room.extend({ limit: mentionReplyLimitSchema }))
       .output(mentionReplyLimitSchema),
     get: oc.input(room.extend({ messageId: z.string().uuid() })).output(messageSchema),
+    getRun: oc.input(room.extend({ runId: z.string().uuid() })).output(agentRunSchema),
     send: oc.input(sendSchema).output(messageSchema),
     convertToChat: oc.input(room.extend({ messageId: z.string().uuid() })).output(messageSchema),
     setSubmissionMode: oc
       .input(room.extend({ mode: submissionModeSchema }))
       .output(submissionModeSnapshotSchema),
-    continue: oc.input(room.extend({ clientRequestId: z.string().uuid() })).output(messageSchema),
+    continue: oc.input(room.extend({ clientRequestId: z.string().uuid() })).output(agentRunSchema),
     resolveInput: oc
       .input(
         room.extend({
-          messageId: z.string().uuid(),
+          runId: z.string().uuid(),
           batchId: z.string().uuid(),
           action: z.enum(["retry", "abandon"]),
         }),
       )
-      .output(messageSchema),
+      .output(agentRunSchema),
     retry: oc
-      .input(room.extend({ messageId: z.string().uuid(), clientRequestId: z.string().uuid() }))
-      .output(messageSchema),
+      .input(room.extend({ runId: z.string().uuid(), clientRequestId: z.string().uuid() }))
+      .output(agentRunSchema),
     history: oc
       .input(
         room.extend({
@@ -362,6 +390,8 @@ export const gameContract = {
       .output(
         z.object({
           messages: z.array(messageSchema),
+          runs: z.array(agentRunSchema),
+          streams: z.array(streamingMessageSchema),
           cursor: z.number().int(),
           streamId: z.string().uuid(),
           hasMore: z.boolean(),
@@ -389,7 +419,7 @@ export const gameContract = {
       .output(steeringSnapshotSchema),
   },
   agent: {
-    cancel: oc.input(room.extend({ messageId: z.string().uuid() })).output(z.void()),
+    cancel: oc.input(room.extend({ runId: z.string().uuid() })).output(z.void()),
   },
 };
 

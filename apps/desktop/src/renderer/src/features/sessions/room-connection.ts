@@ -426,19 +426,24 @@ export class RoomConnection {
             try {
               this.chat.applyEvent(event);
             } catch {
-              const messageId =
-                event.type === "message"
-                  ? event.message.id
-                  : event.type === "agent"
-                    ? event.messageId
-                    : undefined;
-              if (!messageId) throw new Error("无法还原聊天通知");
-              const message = await this.client.chat.get(
-                { roomId: this.roomId, messageId },
-                { signal },
-              );
-              if (signal.aborted) return;
-              this.chat.acceptMessage(message);
+              if (event.type === "agent" || event.type === "run") {
+                const runId = event.type === "agent" ? event.runId : event.run.id;
+                const run = await this.client.chat.getRun(
+                  { roomId: this.roomId, runId },
+                  { signal },
+                );
+                if (signal.aborted) return;
+                this.chat.acceptRun(run);
+              } else if (event.type === "message") {
+                const message = await this.client.chat.get(
+                  { roomId: this.roomId, messageId: event.message.id },
+                  { signal },
+                );
+                if (signal.aborted) return;
+                this.chat.acceptMessage(message);
+              } else {
+                throw new Error("无法还原聊天通知");
+              }
             }
             this.cursor = event.cursor;
             if (this.chat.getSnapshot() !== previousChat)

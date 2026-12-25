@@ -1,6 +1,5 @@
-import { chatText, publicAssistantText } from "@jointarp/core/shared/agent-message";
+import { chatText } from "@jointarp/core/shared/agent-message";
 import type { ChatMessage } from "@jointarp/core/shared/game";
-import { parseNarrative } from "@jointarp/core/shared/narrative";
 
 import type { TtsSpeaker } from "./tts";
 import { ttsTextLimit } from "./tts";
@@ -29,12 +28,7 @@ export function speechText(source: string): string {
 }
 
 function messageSpeechText(message: ChatMessage): string {
-  if (
-    message.kind === "card" ||
-    message.kind === "dice" ||
-    (message.kind === "assistant" && message.internal)
-  )
-    return "";
+  if (message.kind === "card" || message.kind === "dice") return "";
   return speechText(chatText(message));
 }
 
@@ -45,66 +39,35 @@ export interface SpeechPart {
   name?: string;
 }
 
-/** 文本分段和 UI 的叙述分段共用同一解析器，NPC 不会被主持人声音吞并。 */
-function messageSpeechParts(
-  message: ChatMessage,
-  playerCharacterNames: ReadonlySet<string> = new Set(),
-  playerCharacterPaths: ReadonlySet<string> = new Set(),
-): SpeechPart[] {
-  if (message.kind === "scripted") {
-    const text = speechText(message.text);
-    return text
-      ? [
-          {
-            text,
-            key: "0",
-            speaker: {
-              roomId: message.roomId,
-              kind: message.speakerPath ? "npc" : "host",
-              id: message.speakerPath ?? "",
-            },
-          },
-        ]
-      : [];
-  }
-  if (message.kind !== "assistant" || message.internal) return [];
-  if (message.companionId) {
-    const text = messageSpeechText(message);
-    return text
-      ? [
-          {
-            text,
-            key: "0",
-            speaker: {
-              roomId: message.roomId,
-              kind: "companion",
-              id: message.companionId,
-            },
-          },
-        ]
-      : [];
-  }
-  return message.agentMessages.flatMap((item, index) =>
-    parseNarrative(publicAssistantText(item), playerCharacterNames, playerCharacterPaths).flatMap(
-      (part) => {
-        const text = speechText(part.text);
-        return text
-          ? [
-              {
-                text,
-                key: `${index}:${part.key}`,
-                name: part.name,
-                speaker: {
-                  roomId: message.roomId,
-                  kind: part.kind === "npc" ? "npc" : "host",
-                  id: part.kind === "npc" ? part.path! : "",
-                },
-              },
-            ]
-          : [];
+/** 语音使用已提交的作者身份，每条发言独立朗读。 */
+function messageSpeechParts(message: ChatMessage, playerPaths?: ReadonlySet<string>): SpeechPart[] {
+  if (
+    message.kind !== "scripted" &&
+    (message.kind !== "message" || message.author.kind === "player")
+  )
+    return [];
+  const text = messageSpeechText(message);
+  if (!text) return [];
+  const author = message.kind === "message" ? message.author : undefined;
+  const path =
+    message.kind === "scripted"
+      ? message.speakerPath
+      : author?.kind === "npc" && !playerPaths?.has(author.path ?? "")
+        ? author.path
+        : undefined;
+  const companion = author?.kind === "companion" ? author.id : undefined;
+  return [
+    {
+      text,
+      key: "0",
+      ...(path && author ? { name: author.label } : {}),
+      speaker: {
+        roomId: message.roomId,
+        kind: companion ? "companion" : path ? "npc" : "host",
+        id: companion ?? path ?? "",
       },
-    ),
-  );
+    },
+  ];
 }
 
 /** 优先按句断开，超长句按 Unicode 字符切开，并满足 RPC 字符数上限。 */
@@ -136,12 +99,11 @@ export class AutomaticSpeechTracker {
   }
   takeParts(
     message: ChatMessage,
-    playerCharacterNames?: ReadonlySet<string>,
     playerCharacterPaths?: ReadonlySet<string>,
   ): SpeechPart[] | undefined {
     if (message.status !== "complete" || this.seen.has(message.id)) return;
     this.seen.add(message.id);
-    const parts = messageSpeechParts(message, playerCharacterNames, playerCharacterPaths);
+    const parts = messageSpeechParts(message, playerCharacterPaths);
     return parts.length ? parts : undefined;
   }
 }

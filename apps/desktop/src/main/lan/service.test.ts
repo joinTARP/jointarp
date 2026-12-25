@@ -260,7 +260,11 @@ test("完全离线：开局前入房、审批、双向聊天与订阅、私有�
       text: "",
       movement: { map: camp.id, token: guestToken.id, waypoints: [[51, 51]] },
     });
-    assert.equal(move.kind === "player" && move.movement?.token, guestToken.id);
+    assert.equal(move.kind, "message");
+    assert.equal(move.author.kind, "player");
+    assert.equal(move.author.id, guestPlayer.id);
+    assert.equal(move.intent, "action");
+    assert.equal(move.movement?.token, guestToken.id);
     assert.equal(resources.maps[0]?.image, "test.png");
     const terrain = await fetch(
       `${media.base}${encodeURIComponent(`room-module:${room.id}`)}?path=maps/营地.json&image=test.png`,
@@ -277,7 +281,11 @@ test("完全离线：开局前入房、审批、双向聊天与订阅、私有�
       text: "来自离线访客",
       chatOnly: true,
     });
-    assert.equal(message.kind, "player");
+    assert.equal(message.kind, "message");
+    assert.equal(message.author.kind, "player");
+    assert.equal(message.author.id, guestPlayer.id);
+    assert.equal(message.intent, "chat");
+    assert.deepEqual(message.mentions, []);
     const hostHistory = await chat.history({ roomId: room.id, limit: 20 }, hostPlayer, true);
     assert(hostHistory.messages.some((entry) => entry.id === message.id));
     const hostMessage = await chat.send(

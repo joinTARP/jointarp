@@ -169,8 +169,8 @@ export class ChatService {
       this.activity.isConfiguring(state) ||
       this.activity.isHandoff(state) ||
       this.mentions.hasPending(state) ||
-      this.store.firstQueuedMessage(state) ||
-      this.store.runningMessages(state, "dice").length > 0
+      this.store.firstQueuedRun(state) ||
+      this.store.runningDice(state).length > 0
     ) {
       return;
     }
@@ -235,11 +235,12 @@ export class ChatService {
 
   private async recoverMessages(state: RoomState) {
     let sawRunning = false;
-    for (const message of this.store.queuedMessages(state))
-      if (!this.mentions.owns(state, message.id))
+    for (const run of this.store.queuedRuns(state))
+      if (!this.mentions.owns(state, run.id))
         this.store.transaction(state, () =>
-          this.store.save(state, {
-            ...message,
+          this.store.saveRun(state, {
+            ...run,
+            anchorSequence: this.store.latestMessageSequence(state),
             status: "interrupted",
             error: "上次点名响应已中断，请重新点名。",
           }),
@@ -250,31 +251,37 @@ export class ChatService {
     } else {
       await this.steering.recover(state);
       await this.inputs.recover(state);
-      for (const message of this.store.runningMessages(state, "assistant")) {
-        if (message.kind === "assistant" && message.status === "running") {
-          const pi = await this.diagnostics.recover(state, message);
+      for (const run of this.store.runningRuns(state)) {
+        if (run.status === "running") {
+          const pi = await this.diagnostics.recover(state, run);
+          const nextRun = pi ? { ...run, pi } : run;
+          const summary = !run.companionId
+            ? await this.diagnostics.summary(state, nextRun)
+            : undefined;
           if (state.closed || this.activity.running(state)) {
             sawRunning = true;
             break;
           }
           this.store.transaction(state, () =>
-            this.store.save(state, {
-              ...message,
-              ...(pi ? { pi } : {}),
+            this.store.saveRun(state, {
+              ...nextRun,
+              anchorSequence: this.store.latestMessageSequence(state),
               status: "interrupted",
-              ...(message.kind === "assistant" && !message.companionId
+              ...(!run.companionId
                 ? {
                     retryable:
-                      message.retryable ??
-                      (message.inputBatch?.state !== "prepared" &&
-                        message.agentMessages.length > 0 &&
-                        !message.agentMessages.some((item) =>
-                          item.content.some((part) => part.type === "toolCall"),
-                        )),
+                      run.retryable ??
+                      (run.inputBatch?.state !== "prepared" &&
+                        (summary
+                          ? summary.toolCalls === 0
+                          : run.agentMessages.length > 0 &&
+                            !run.agentMessages.some((item) =>
+                              item.content.some((part) => part.type === "toolCall"),
+                            ))),
                   }
                 : {}),
               error:
-                message.inputBatch?.state === "prepared"
+                run.inputBatch?.state === "prepared"
                   ? "行动尚未送达主持，请房主重试或放弃该批次；期间可以仅聊天。"
                   : "上次生成已中断，请发送新消息从当前状态继续。",
             }),
@@ -288,9 +295,14 @@ export class ChatService {
     }
   }
 
-  async details(roomId: string, messageId: string): Promise<AgentDetail[]> {
+  async details(roomId: string, id: string): Promise<AgentDetail[]> {
     const state = await this.state(roomId, true);
-    return this.diagnostics.details(state, this.store.message(state, messageId));
+    const run = this.store.findRun(state, id);
+    if (run) return this.diagnostics.details(state, run);
+    const message = this.store.message(state, id);
+    if (message.kind === "message" && message.sourceRunId)
+      return this.diagnostics.details(state, this.store.run(state, message.sourceRunId));
+    return [];
   }
 
   /** 隔离预演的公开背景；正文进入正常聊天与队友公开上下文。 */
@@ -332,9 +344,10 @@ export class ChatService {
       if (!source) throw new Error("预演缺少背景");
       const character = readCharacters(state.db).find((item) => item.id === companion.characterId);
       const before = source.sequence;
-      const message = this.runs.followup(
+      const companionRun = this.runs.followup(
         state,
-        source,
+        source.roomId,
+        source.id,
         "",
         auth,
         {
@@ -345,25 +358,28 @@ export class ChatService {
       );
       await this.activity.running(state)?.done;
       signal.throwIfAborted();
+      if (this.store.run(state, companionRun.id).status !== "complete")
+        throw new Error("队友生成未完成，请查看预演记录");
       const generated = this.store
         .history(state, undefined, 100)
         .messages.filter((item) => item.sequence > before);
       if (generated.some((item) => ["failed", "cancelled", "interrupted"].includes(item.status)))
         throw new Error("队友生成未完成，请查看预演记录");
       const pending = this.queue.pendingMessages(state);
-      if (!pending.length) return { acted: false, messageId: message.id };
+      if (!pending.length) return { acted: false, messageId: companionRun.id };
       const hostAuth = await this.credentials(roomId);
       signal.throwIfAborted();
       const host = this.runs.followup(
         state,
-        message,
+        roomId,
+        companionRun.id,
         this.queue.hostPrompt(state, this.queue.pendingTurns(state, pending), pending),
         hostAuth,
         { singleTurn: true, consumePending: pending },
       );
       await this.activity.running(state)?.done;
       signal.throwIfAborted();
-      if (this.store.message(state, host.id).status !== "complete")
+      if (this.store.run(state, host.id).status !== "complete")
         throw new Error("主持裁定未完成，请查看预演记录");
       return { acted: true, messageId: host.id };
     } finally {
@@ -403,7 +419,7 @@ export class ChatService {
       await this.runtime.run({
         operation: "compact",
         roomDirectory: roomDirectoryForDatabase(state.db),
-        messageId: randomUUID(),
+        runId: randomUUID(),
         text: "",
         ...auth,
         companion,
@@ -423,6 +439,10 @@ export class ChatService {
     return this.store.message(await this.state(input.roomId, true), input.messageId);
   }
 
+  async getRun(input: { roomId: string; runId: string }) {
+    return this.store.run(await this.state(input.roomId, true), input.runId);
+  }
+
   async history(
     input: { roomId: string; beforeSequence?: number; limit: number },
     player?: Player,
@@ -440,12 +460,12 @@ export class ChatService {
     };
   }
 
-  async cancel(roomId: string, messageId: string) {
+  async cancel(roomId: string, runId: string) {
     const state = await this.state(roomId);
     const running = this.activity.running(state);
-    if (!running || (running.messageId !== messageId && running.runId !== messageId)) {
-      const requested = this.store.message(state, messageId);
-      if (requested.kind !== "assistant" || requested.status !== "queued") return;
+    if (!running || (running.id !== runId && running.runId !== runId)) {
+      const requested = this.store.findRun(state, runId);
+      if (!requested || requested.status !== "queued") return;
     }
     this.mentions.cancel(state);
     // 界面可能还停在排队快照；停止这个队列时一并停止已开始的当前响应。
@@ -479,8 +499,8 @@ export class ChatService {
     if (
       this.activity.running(state) ||
       this.activity.isConfiguring(state) ||
-      this.store.firstQueuedMessage(state) ||
-      this.store.runningMessages(state, "dice").length ||
+      this.store.firstQueuedRun(state) ||
+      this.store.runningDice(state).length ||
       launch?.opening === "running" ||
       launch?.intro === "telling"
     )
@@ -581,16 +601,13 @@ export class ChatService {
   }
 
   async resolveInput(
-    input: { roomId: string; messageId: string; batchId: string; action: "retry" | "abandon" },
+    input: { roomId: string; runId: string; batchId: string; action: "retry" | "abandon" },
     player: Player,
   ) {
     return this.submissions.resolveInput(input, player);
   }
 
-  async retry(
-    input: { roomId: string; messageId: string; clientRequestId: string },
-    player: Player,
-  ) {
+  async retry(input: { roomId: string; runId: string; clientRequestId: string }, player: Player) {
     return this.submissions.retry(input, player);
   }
 
@@ -659,7 +676,7 @@ export class ChatService {
 
   async requestAgentDice(
     input: DiceOptions & { roomId: string; requestId: string },
-    origin?: { sourceMessageId: string; sourceAttemptId?: string; afterMessageIndex: number },
+    origin?: { sourceRunId: string; sourceAttemptId?: string; afterMessageIndex: number },
   ) {
     return this.dice.requestAgentDice(input, origin);
   }

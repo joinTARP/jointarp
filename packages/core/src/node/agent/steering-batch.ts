@@ -1,14 +1,14 @@
 import { z } from "zod";
 
-import { messageSchema, piMessageReferenceSchema, steeringEntrySchema } from "../../shared/game";
+import { agentRunSchema, piMessageReferenceSchema, steeringEntrySchema } from "../../shared/game";
 
 export const steeringCustomType = "tarp:host-steering";
 export const steeringBatchSchema = z.object({
   id: z.string().uuid(),
   runId: z.string().uuid(),
-  previousMessageId: z.string().uuid().nullable(),
+  previousRunId: z.string().uuid().nullable(),
   entries: z.array(steeringEntrySchema).min(1).max(5),
-  nextMessage: messageSchema,
+  nextRun: agentRunSchema,
   prompt: z.string(),
 });
 export type SteeringBatch = z.infer<typeof steeringBatchSchema>;

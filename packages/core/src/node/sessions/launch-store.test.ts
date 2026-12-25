@@ -164,33 +164,17 @@ const credentials = async () => ({
 async function settled(chat: ChatService, roomId: string) {
   for (let i = 0; i < 100; i++) {
     const h = await chat.history({ roomId, limit: 100 });
-    if (!h.messages.some((m) => m.status === "running")) return h;
+    if (
+      !h.runs.some((r) => r.status === "running" || r.status === "queued") &&
+      !h.messages.some((m) => m.status === "running")
+    )
+      return h;
     await new Promise((r) => setTimeout(r, 5));
   }
   throw new Error("未结束");
 }
 function narrate(args: Parameters<Runtime["run"]>[0]) {
-  args.onAgentEvent({
-    type: "message_start",
-    messageIndex: 0,
-    message: {
-      role: "assistant",
-      content: [{ type: "text", text: "晨雾笼罩河面，你站在河边。" }],
-      api: "test",
-      provider: "test",
-      model: "test",
-      stopReason: "stop",
-      timestamp: Date.now(),
-      usage: {
-        input: 0,
-        output: 0,
-        cacheRead: 0,
-        cacheWrite: 0,
-        totalTokens: 0,
-        cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
-      },
-    },
-  });
+  args.submitMessage!({ operationId: randomUUID(), text: "晨雾笼罩河面，你站在河边。" });
 }
 
 test("工作台无模型建卡，生成幂等且返回保留结果，拒绝跳步与伪造确认", async () => {
@@ -319,7 +303,7 @@ test("初始化写入后开场中断，下次从当前文件继续并播放预�
     {
       run: async (a) => {
         calls++;
-        runs.push(a.messageId);
+        runs.push(a.runId);
         texts.push(a.text);
         await withCharacters(f.sessions, f.roomId, async (db) => {
           const c = readCharacters(db).find((c) => c.playerId === f.player.id)!;
@@ -404,7 +388,7 @@ test("AI 开场停止后可从当前状态开启新回合；空叙事不能作�
     f.sessions,
     {
       run: async (a) => {
-        activeRun = a.messageId;
+        activeRun = a.runId;
         runtimeEntered();
         assert.equal(a.rollDice, undefined);
         calls++;
@@ -423,13 +407,13 @@ test("AI 开场停止后可从当前状态开启新回合；空叙事不能作�
     assert(activeRun);
     await chat.cancel(f.roomId, activeRun);
     assert.equal(
-      (await launchState(f.sessions, f.roomId, f.player.id))!.openingMessage?.status,
+      (await launchState(f.sessions, f.roomId, f.player.id))!.openingRun?.status,
       "cancelled",
     );
     await chat.openLaunch(f.roomId, f.player);
     await settled(chat, f.roomId);
     assert.equal(
-      (await launchState(f.sessions, f.roomId, f.player.id))!.openingMessage?.status,
+      (await launchState(f.sessions, f.roomId, f.player.id))!.openingRun?.status,
       "failed",
     );
     await chat.close();
@@ -437,7 +421,7 @@ test("AI 开场停止后可从当前状态开启新回合；空叙事不能作�
       f.sessions,
       {
         run: async (a) => {
-          assert.notEqual(a.messageId, activeRun);
+          assert.notEqual(a.runId, activeRun);
           narrate(a);
         },
       },

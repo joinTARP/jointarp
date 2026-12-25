@@ -2,7 +2,7 @@ import { test } from "bun:test";
 import { strict as assert } from "node:assert";
 import { randomUUID } from "node:crypto";
 
-import type { ChatMessage, RoomNotification } from "@jointarp/core/shared/game";
+import type { AgentRun, ChatMessage, RoomNotification } from "@jointarp/core/shared/game";
 import {
   createRoomReplica,
   createRoomBaseline,
@@ -50,6 +50,8 @@ function fixture() {
         histories++;
         return {
           messages: [],
+          runs: [],
+          streams: [],
           cursor: 0,
           streamId,
           submissionMode: { mode: "auto", revision: 0 },
@@ -185,19 +187,22 @@ test("新冒险初始手动模式可读取，新通知不被迟到响应、重�
   }
 });
 
-function playerMessage(roomId: string, sequence: number): Extract<ChatMessage, { kind: "player" }> {
+function playerMessage(
+  roomId: string,
+  sequence: number,
+): Extract<ChatMessage, { kind: "message" }> {
   return {
     id: randomUUID(),
     roomId,
     sequence,
     revision: 1,
-    senderId: "player",
-    nickname: "玩家",
     createdAt: new Date().toISOString(),
-    kind: "player",
+    kind: "message",
+    author: { kind: "player", id: "player", label: "玩家" },
     text: `消息 ${sequence}`,
+    intent: "action",
+    mentions: [],
     status: "complete",
-    chatOnly: false,
     ...(sequence === 1 ? { pendingAgent: true } : {}),
   };
 }
@@ -218,7 +223,12 @@ test("未加载的旧行动转为聊天时，向前翻页仍能读到中间全�
   chat.applyEvent({
     type: "message",
     cursor: 1,
-    message: { ...action, revision: 2, chatOnly: true, pendingAgent: undefined },
+    message: {
+      ...action,
+      revision: 2,
+      intent: "chat",
+      pendingAgent: undefined,
+    },
   });
   f.client.chat.history = async ({ beforeSequence }) => {
     const older = messages.filter((item) => item.sequence < beforeSequence!);
@@ -231,6 +241,9 @@ test("未加载的旧行动转为聊天时，向前翻页仍能读到中间全�
     snapshot.messages.map((item) => item.sequence),
     [1, 2, 3, 4],
   );
+  const converted = snapshot.messages[0];
+  assert.equal(converted.kind, "message");
+  assert.equal(converted.intent, "chat");
   assert.deepEqual(snapshot.pendingMessageIds, []);
   assert.equal(snapshot.hasMore, false);
 });
@@ -299,6 +312,8 @@ test("事件流过期后刷新已加载旧消息和离线新增消息，分页�
     const limit = input.limit ?? 50;
     return {
       messages: rows.slice(0, limit).reverse(),
+      runs: [],
+      streams: [],
       cursor,
       streamId,
       hasMore: rows.length > limit,
@@ -330,14 +345,14 @@ test("事件流过期后刷新已加载旧消息和离线新增消息，分页�
       const last = snapshot.messages.at(-1);
       return (
         snapshot.messages.length === 225 &&
-        last?.kind === "player" &&
+        last?.kind === "message" &&
         last.text === "分页期间到达的新内容" &&
         snapshot.connected &&
         f.acknowledgments.length >= 4
       );
     });
     const first = connection.getSnapshot().messages[0];
-    assert.equal(first.kind === "player" && first.text, "旧消息已经更新");
+    assert.equal(first.kind === "message" ? first.text : undefined, "旧消息已经更新");
     assert.deepEqual(connection.getSnapshot().pendingMessageIds, []);
     assert.equal(connection.getSnapshot().hasMore, false);
     assert.equal(refreshPages, 3);
@@ -826,6 +841,93 @@ test("同步模组后显式重新加载资源，已打开的连接显示新模�
     );
     assert.equal(f.counts.resources, 2);
     assert.equal(f.counts.active, 1);
+  } finally {
+    release();
+  }
+});
+
+test("agent 增量事件还原失败时回源 chat.getRun 并派发 run 与流式通知", async () => {
+  const f = fixture();
+  const roomId = f.state.sections.room.id;
+  const runId = randomUUID();
+  const attemptId = randomUUID();
+  const fetchedRun: AgentRun = {
+    id: runId,
+    roomId,
+    sequence: 1,
+    revision: 2,
+    anchorSequence: 0,
+    createdAt: new Date().toISOString(),
+    senderId: "agent",
+    nickname: "主持人",
+    status: "running",
+    attemptId,
+    agentMessages: [],
+  };
+  const finishedRun: AgentRun = {
+    ...fetchedRun,
+    revision: 3,
+    status: "complete",
+    internal: true,
+  };
+  const streamId = randomUUID();
+  const getRunCalls: string[] = [];
+  f.client.chat.getRun = async (input) => {
+    getRunCalls.push(input.runId);
+    return fetchedRun;
+  };
+  f.enqueue([
+    {
+      type: "chat",
+      event: {
+        type: "agent",
+        cursor: 1,
+        runId,
+        attemptId,
+        revision: 2,
+        events: [],
+      },
+      delivery: { id: randomUUID(), seq: 2 },
+    },
+    {
+      type: "chat",
+      event: {
+        type: "stream",
+        cursor: 2,
+        stream: {
+          id: streamId,
+          roomId,
+          runId,
+          sourceRunId: runId,
+          author: { kind: "host", id: "agent", label: "主持人" },
+          text: "正在讲述…",
+          intent: "chat",
+          createdAt: new Date().toISOString(),
+        },
+      },
+      delivery: { id: randomUUID(), seq: 3 },
+    },
+    {
+      type: "chat",
+      event: {
+        type: "run",
+        cursor: 3,
+        run: finishedRun,
+      },
+      delivery: { id: randomUUID(), seq: 4 },
+    },
+  ]);
+
+  const seenEvents: string[] = [];
+  const connection = new RoomConnection(f.client, roomId, f.localModule);
+  connection.onChat((event) => seenEvents.push(event.type));
+  const release = connection.retain();
+  try {
+    await until(() => f.acknowledgments.length === 4);
+    assert.deepEqual(getRunCalls, [runId]);
+    assert.deepEqual(seenEvents, ["agent", "stream", "run"]);
+    assert.equal(connection.getSnapshot().runs[0]?.status, "complete");
+    assert.deepEqual(connection.getSnapshot().streams, []);
   } finally {
     release();
   }

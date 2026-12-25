@@ -3,8 +3,9 @@ import { randomUUID } from "node:crypto";
 import { ORPCError } from "@orpc/server";
 
 import {
+  agentRunSchema,
   steeringEntrySchema,
-  type ChatMessage,
+  type AgentRun,
   type Player,
   type SteeringSnapshot,
 } from "../../../shared/game";
@@ -55,6 +56,7 @@ export class ChatSteering {
         ),
     };
   }
+
   private changed(state: RoomState) {
     state.db.run(
       state.db.query
@@ -64,6 +66,7 @@ export class ChatSteering {
     );
     this.context.store.event(state, { type: "steering", snapshot: this.snapshot(state) });
   }
+
   private hasClaim(state: RoomState) {
     return Boolean(
       state.db.get(
@@ -75,6 +78,7 @@ export class ChatSteering {
       ),
     );
   }
+
   async get(roomId: string) {
     return this.snapshot(await this.context.state(roomId, true));
   }
@@ -125,11 +129,11 @@ export class ChatSteering {
       }
       const snapshot = this.snapshot(state);
       const running = this.context.activity.running(state);
-      const active = running && this.context.store.message(state, running.messageId);
+      const active = running && this.context.store.run(state, running.id);
       if (
         !snapshot.enabled ||
         !running ||
-        active?.kind !== "assistant" ||
+        !active ||
         active.companionId ||
         active.chatOnly ||
         running.abort.signal.aborted ||
@@ -213,8 +217,8 @@ export class ChatSteering {
   claim(
     state: RoomState,
     runId: string,
-    previous: ChatMessage | null,
-    next: ChatMessage,
+    previous: AgentRun | null,
+    next: AgentRun,
     requestKey?: string,
   ): SteeringBatch | undefined {
     if (state.closed || this.context.isClosing() || this.hasClaim(state)) return;
@@ -238,9 +242,9 @@ export class ChatSteering {
     const batch: SteeringBatch = {
       id: randomUUID(),
       runId,
-      previousMessageId: previous?.id ?? null,
+      previousRunId: previous?.id ?? null,
       entries: selected,
-      nextMessage: next,
+      nextRun: next,
       prompt: `玩家在主持生成期间补充了以下行动或问题，请结合已发生的结果继续，不重复结算：\n${playerTurnPrompt(selected.map((entry) => ({ playerId: entry.playerId, text: entry.text, characterName: characters.find((c) => c.playerId === entry.playerId)?.name })))}`,
     };
     this.context.store.transaction(state, () => {
@@ -268,16 +272,21 @@ export class ChatSteering {
   }
 
   /** Pi 标记是接收凭据；聊天投影与队列终态在一个 SQLite 事务中补齐。 */
-  receive(state: RoomState, received: ReceivedSteering, live = true): ChatMessage {
+  receive(state: RoomState, received: ReceivedSteering, live = true): AgentRun {
     const { batch, reference } = received;
     const record = state.db.get(
       state.db.query.selectFrom("steering_batches").selectAll().where("id", "=", batch.id),
     );
-    if (record?.received) return this.context.store.message(state, batch.nextMessage.id);
+    if (record?.received) return this.context.store.run(state, batch.nextRun.id);
     return this.context.store.transaction(state, () => {
-      if (batch.previousMessageId) {
-        const previous = this.context.store.message(state, batch.previousMessageId);
-        this.context.store.save(state, { ...previous, status: "complete", error: undefined });
+      if (batch.previousRunId) {
+        const previous = this.context.store.run(state, batch.previousRunId);
+        this.context.store.saveRun(state, {
+          ...previous,
+          internal: true,
+          status: "complete",
+          error: undefined,
+        });
       }
       for (const entry of batch.entries) {
         if (
@@ -285,38 +294,27 @@ export class ChatSteering {
             state.db.query.selectFrom("chat_messages").select("id").where("id", "=", entry.id),
           )
         )
-          this.context.store.save(state, {
+          this.context.store.submitPublicMessage(state, {
             id: entry.id,
-            sequence: 0,
-            revision: 0,
-            roomId: batch.nextMessage.roomId,
-            senderId: entry.playerId,
-            nickname: entry.nickname,
+            roomId: batch.nextRun.roomId,
             createdAt: entry.createdAt,
-            kind: "player",
-            text: entry.text,
-            chatOnly: false,
-            status: "complete",
+            author: { kind: "player", id: entry.playerId, label: entry.nickname },
+            draft: { text: entry.text, intent: "action", mentions: [] },
           });
       }
       const placeholder = state.db.get(
-        state.db.query
-          .selectFrom("chat_messages")
-          .select("data")
-          .where("id", "=", batch.nextMessage.id),
+        state.db.query.selectFrom("chat_runs").select("data").where("id", "=", batch.nextRun.id),
       );
-      const next = placeholder ? (JSON.parse(placeholder.data) as ChatMessage) : batch.nextMessage;
-      // 手动提交的内部占位消息要排在玩家消息之后；id 与 revision 保持稳定。
-      if (placeholder)
-        state.db.run(state.db.query.deleteFrom("chat_messages").where("id", "=", next.id));
-      const message = this.context.store.save(state, {
+      const next = placeholder ? agentRunSchema.parse(JSON.parse(placeholder.data)) : batch.nextRun;
+      const anchorSequence = this.context.store.latestMessageSequence(state);
+      const run = this.context.store.saveRun(state, {
         ...next,
-        sequence: 0,
+        anchorSequence,
         internal: false,
         pi: reference,
         status: live ? "running" : "interrupted",
         ...(live ? {} : { error: "上次生成已中断，请从当前状态继续。" }),
-      } as ChatMessage);
+      });
       state.db.run(
         state.db.query
           .updateTable("steering_requests")
@@ -341,7 +339,7 @@ export class ChatSteering {
             .values({ id: batch.id, request_key: null, data: JSON.stringify(batch), received: 1 }),
         );
       this.changed(state);
-      return message;
+      return run;
     });
   }
 
@@ -413,11 +411,8 @@ export class ChatSteering {
     if (!this.snapshot(state).entries.length)
       throw new ORPCError("PRECONDITION_FAILED", { message: "没有待提交的插话" });
     const running = this.context.activity.running(state);
-    if (
-      running &&
-      (!input.interrupt ||
-        this.context.store.message(state, running.messageId).senderId !== "agent")
-    )
+    const active = running && this.context.store.run(state, running.id);
+    if (active && (!input.interrupt || active.companionId))
       throw new ORPCError("CONFLICT", { message: "请等待主持生成结束，或选择直接打断" });
     if (this.hasClaim(state) || this.context.activity.isConfiguring(state))
       throw new ORPCError("CONFLICT", { message: "正在交接插话，请稍后重试" });
@@ -432,26 +427,26 @@ export class ChatSteering {
         throw new ORPCError("UNAVAILABLE", { message: "冒险正在关闭" });
       await this.recover(state);
       const id = randomUUID();
-      const message: ChatMessage = {
+      const nextRun: AgentRun = {
         id,
         runId: id,
         attemptId: randomUUID(),
         sequence: 0,
         revision: 0,
+        anchorSequence: 0,
         roomId: input.roomId,
         senderId: "agent",
         nickname: "主持人",
-        kind: "assistant",
         agentMessages: [],
         internal: true,
         createdAt: new Date().toISOString(),
         status: "running",
       };
-      const batch = this.claim(state, id, null, message, requestKey);
+      const batch = this.claim(state, id, null, nextRun, requestKey);
       if (!batch) throw new ORPCError("CONFLICT", { message: "队列已变化，请重新查看" });
-      // 内部占位不出现在正文中；接收成功后才移动到玩家消息后并公开。
+      // 内部占位在 Pi 接收确认后更新 anchorSequence 并公开。
       const saved = this.context.store.transaction(state, () =>
-        this.context.store.save(state, message),
+        this.context.store.saveRun(state, nextRun),
       );
       this.runs!.start(state, saved, "请处理刚刚接收的玩家补充。", auth, {
         steeringBatch: batch,

@@ -1,13 +1,12 @@
-import { messageSchema, type ChatMessage } from "../../shared/game";
+import { agentRunSchema, type AgentRun } from "../../shared/game";
 import type { SessionActorMetrics, SessionMetrics } from "../../shared/session-metrics";
 import type { PiHistory, PiMessageSummary } from "../agent/pi-history";
-import { chatField } from "../storage/session-database";
 import type { SessionDatabase } from "../storage/session-database";
 import { chatEvents } from "./chat/events";
 import { companionCharacters, readCompanions } from "./companion";
 
 type Totals = { -readonly [K in keyof SessionActorMetrics["totals"]]: number };
-type Assistant = Extract<ChatMessage, { kind: "assistant" }>;
+type Assistant = AgentRun;
 interface MessageMetrics {
   usageTimestamp?: number;
   id: string;
@@ -121,25 +120,22 @@ export class RoomMetrics {
     private room: string,
     private history: PiHistory,
   ) {
-    this.release = chatEvents(db).onMessage((id) => this.changedMessages.add(id));
+    this.release = chatEvents(db).onRun((id) => this.changedMessages.add(id));
   }
   close() {
     this.release();
   }
 
-  start(message: ChatMessage, provider: string, model: string) {
-    if (message.kind !== "assistant") return;
-    this.metadata.set(message.companionId ?? "host", { messageId: message.id, provider, model });
+  start(run: AgentRun, provider: string, model: string) {
+    this.metadata.set(run.companionId ?? "host", { messageId: run.id, provider, model });
   }
-  contextWindow(message: ChatMessage, tokens: number) {
-    if (message.kind !== "assistant") return;
-    const metadata = this.metadata.get(message.companionId ?? "host");
-    if (metadata && metadata.messageId === message.id) metadata.contextWindow = tokens;
+  contextWindow(run: AgentRun, tokens: number) {
+    const metadata = this.metadata.get(run.companionId ?? "host");
+    if (metadata && metadata.messageId === run.id) metadata.contextWindow = tokens;
   }
-  contextTokens(message: ChatMessage, tokens: number) {
-    if (message.kind !== "assistant") return;
-    const metadata = this.metadata.get(message.companionId ?? "host");
-    if (metadata && metadata.messageId === message.id) metadata.contextTokens = tokens;
+  contextTokens(run: AgentRun, tokens: number) {
+    const metadata = this.metadata.get(run.companionId ?? "host");
+    if (metadata && metadata.messageId === run.id) metadata.contextTokens = tokens;
   }
   recordTool(messageId: string) {
     this.liveToolCalls.set(messageId, (this.liveToolCalls.get(messageId) ?? 0) + 1);
@@ -178,22 +174,16 @@ export class RoomMetrics {
     const messages: Assistant[] = [];
     if (!this.initialized) {
       for (const row of this.db.all(
-        this.db.query
-          .selectFrom("chat_messages")
-          .select("data")
-          .where(chatField("kind"), "=", "assistant")
-          .orderBy("sequence", "asc"),
+        this.db.query.selectFrom("chat_runs").select("data").orderBy("sequence", "asc"),
       )) {
-        const message = messageSchema.parse(JSON.parse(String(row.data)));
-        if (message.kind === "assistant") messages.push(message);
+        messages.push(agentRunSchema.parse(JSON.parse(String(row.data))));
       }
     } else if (ids.size) {
-      const query = this.db.query.selectFrom("chat_messages").select("data");
+      const query = this.db.query.selectFrom("chat_runs").select("data");
       for (const id of ids) {
         const row = this.db.get(query.where("id", "=", id));
         if (!row) continue;
-        const message = messageSchema.parse(JSON.parse(String(row.data)));
-        if (message.kind === "assistant") messages.push(message);
+        messages.push(agentRunSchema.parse(JSON.parse(String(row.data))));
       }
     }
     try {

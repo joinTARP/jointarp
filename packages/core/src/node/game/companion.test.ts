@@ -7,7 +7,6 @@ import { join } from "node:path";
 
 import type { TranscriptContext } from "@earendil-works/pi-ai";
 import {
-  advanceTimersByTime,
   advanceTimersByTimeAsync,
   useFakeTimers,
   useRealTimers,
@@ -16,10 +15,9 @@ import {
 import { writeTestFile as writeFile } from "@jointarp/module/testing/files";
 import { createWorldStateDefinition } from "@jointarp/module/testing/world-state";
 
-import { chatText, companionDisplayText } from "../../shared/agent-message";
-import { parseCompanionOutput } from "../../shared/companion";
+import { chatText } from "../../shared/agent-message";
 import { companionRoleplayInstructions } from "../../shared/companion-roleplay";
-import type { ChatMessage } from "../../shared/game";
+import type { ChatMessage, PublicMessage } from "../../shared/game";
 import type { MentionTarget } from "../../shared/mentions";
 import { HOST_MENTION_ID } from "../../shared/mentions";
 import { ContextSubscriptions } from "../agent/context-subscriptions";
@@ -65,10 +63,23 @@ function selectedMessage(text: string, targets: readonly MentionTarget[], names 
     }),
   };
 }
-function emit(args: Args, text: string, chatFirst?: string, messageIndex = 0) {
-  const message = {
+type Submission = Parameters<NonNullable<Args["submitMessage"]>>[0];
+type Draft = Omit<Submission, "operationId">;
+
+function chat(text: string, ...ids: string[]): Draft {
+  return { text, intent: "chat", mentions: ids.map((id) => ({ id })) };
+}
+
+function action(text: string, ...ids: string[]): Draft {
+  return { ...chat(text, ...ids), intent: "action" };
+}
+
+const guard = { kind: "npc", path: "人物/守卫", name: "守卫" } as const;
+
+function modelMessage(text = "", stopReason: "stop" | "error" | "pending" = "stop") {
+  return {
     role: "assistant" as const,
-    content: [{ type: "text" as const, text }],
+    content: text ? [{ type: "text" as const, text }] : [],
     api: "test",
     provider: "test",
     model: "test",
@@ -80,63 +91,55 @@ function emit(args: Args, text: string, chatFirst?: string, messageIndex = 0) {
       totalTokens: 15,
       cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
     },
-    stopReason: "stop" as const,
+    stopReason,
     timestamp: Date.now(),
   };
-  if (args.companion) {
-    const metadata = { ...message, content: [] };
-    args.onAgentEvent({ type: "message_start", messageIndex, message: metadata });
-    if (text === "SILENT") {
-      const silentText = "<message silent>\n</message>";
-      args.onAgentEvent({ type: "text_start", messageIndex, contentIndex: 0 });
-      args.onAgentEvent({ type: "text_delta", messageIndex, contentIndex: 0, delta: silentText });
-      args.onAgentEvent({ type: "text_end", messageIndex, contentIndex: 0, content: silentText });
-      args.onAgentEvent({
-        type: "message_end",
-        messageIndex,
-        message: { ...message, content: [{ type: "text", text: silentText }], stopReason: "stop" },
-      });
-      return;
-    }
-    const submitting = text.startsWith("TURN\n");
-    const selected = selectedMessage(text.slice(submitting ? 5 : 4), args.mentionTargets ?? []);
-    const blocks: string[] = [];
-    if (chatFirst) {
-      const first = selectedMessage(chatFirst, args.mentionTargets ?? []);
-      blocks.push(`<message chat>\n${first.text}\n</message>`);
-    }
-    blocks.push(`<message ${submitting ? "action" : "chat"}>\n${selected.text}\n</message>`);
-    const body = blocks.join("\n");
-    args.onAgentEvent({ type: "text_start", messageIndex, contentIndex: 0 });
-    args.onAgentEvent({ type: "text_delta", messageIndex, contentIndex: 0, delta: body });
-    args.onAgentEvent({ type: "text_end", messageIndex, contentIndex: 0, content: body });
-    args.onAgentEvent({
-      type: "message_end",
-      messageIndex,
-      message: { ...message, content: [{ type: "text", text: body }], stopReason: "stop" },
-    });
-    return;
-  }
+}
+
+function emitModel(args: Args, text = "", stopReason: "stop" | "error" = "stop", messageIndex = 0) {
+  const message = modelMessage(text, stopReason);
   args.onAgentEvent({
     type: "message_start",
     messageIndex,
-    message,
+    message: { ...message, content: [], stopReason: "pending" },
   });
+  args.onAgentEvent({ type: "message_end", messageIndex, message });
 }
-function emitFailed(args: Args, text: string) {
-  emit(
-    {
-      ...args,
-      onAgentEvent: (event) =>
-        args.onAgentEvent(
-          event.type === "message_end"
-            ? { ...event, message: { ...event.message, stopReason: "error" } }
-            : event,
-        ),
-    },
-    text,
+
+function emit(args: Args, ...drafts: (Draft | string | null)[]) {
+  emitModel(args);
+  for (const draft of drafts) {
+    if (draft !== null) {
+      args.submitMessage!({
+        operationId: randomUUID(),
+        ...(typeof draft === "string" ? { text: draft, intent: "chat" } : draft),
+      });
+    }
+  }
+}
+
+function isPlayerMessage(message: ChatMessage): message is PublicMessage {
+  return message.kind === "message" && message.author.kind === "player";
+}
+
+function isAiMessage(message: ChatMessage): message is PublicMessage {
+  return message.kind === "message" && message.author.kind !== "player";
+}
+
+function isHostOrNpcMessage(message: ChatMessage): message is PublicMessage {
+  return (
+    message.kind === "message" && (message.author.kind === "host" || message.author.kind === "npc")
   );
 }
+
+function isCompanionMessage(message: ChatMessage): message is PublicMessage {
+  return message.kind === "message" && message.author.kind === "companion";
+}
+
+function messageContent({ author, text, intent, mentions }: PublicMessage) {
+  return { author, text, intent, mentions };
+}
+
 async function fixture(
   run: Runtime["run"],
   withScenes = false,
@@ -275,7 +278,7 @@ async function fixture(
         if (args.inputBatch)
           args.onInputReceived?.({
             batchId: args.inputBatch.id,
-            messageId: args.messageId,
+            runId: args.runId,
             reference: { sessionId: randomUUID(), beforeEntryId: null, afterEntryId: "mock-input" },
           });
         return run(args);
@@ -299,10 +302,16 @@ async function fixture(
   const idle = async () => {
     for (let i = 0; i < 500; i++) {
       const result = await history();
-      if (!result.messages.some((message) => ["running", "queued"].includes(message.status))) {
+      if (
+        !result.runs.some((run) => ["running", "queued"].includes(run.status)) &&
+        !result.messages.some((message) => ["running", "queued"].includes(message.status))
+      ) {
         await new Promise((resolve) => setTimeout(resolve, 5));
         const settled = await history();
-        if (!settled.messages.some((message) => ["running", "queued"].includes(message.status)))
+        if (
+          !settled.runs.some((run) => ["running", "queued"].includes(run.status)) &&
+          !settled.messages.some((message) => ["running", "queued"].includes(message.status))
+        )
           return settled.messages;
       }
       await new Promise((resolve) => setTimeout(resolve, 2));
@@ -332,6 +341,37 @@ async function fixture(
   };
 }
 
+test("AI 队友通过 submit_message 提交的行动保留在手动队列中", async () => {
+  const text = "我检查门锁。";
+  let messageId: string | undefined;
+  const f = await fixture(async ({ companion, requireResponse, submitMessage }) => {
+    assert.ok(companion);
+    assert.equal(requireResponse, true);
+    assert.ok(submitMessage);
+    messageId = submitMessage({ operationId: randomUUID(), text, intent: "action" }).messageId;
+  });
+  try {
+    const { companion } = await f.enable();
+    assert.ok(companion);
+    await f.service.setSubmissionMode(f.roomId, "manual");
+    await f.send("@阿洛 看看门口");
+    await f.idle();
+    assert.ok(messageId);
+    const history = await f.history();
+    const message = history.messages.find((item) => item.id === messageId);
+    assert(message?.kind === "message");
+    assert.deepEqual(messageContent(message), {
+      author: { kind: "companion", id: companion.id, label: "阿洛" },
+      text,
+      intent: "action",
+      mentions: [],
+    });
+    assert.deepEqual(history.pendingMessageIds, [messageId]);
+  } finally {
+    await f.close();
+  }
+});
+
 test.each(["auto", "manual"] as const)(
   "%s 模式点名主持只进行场外聊天，保留待提交行动且请求重试不重复回应",
   async (mode) => {
@@ -354,7 +394,7 @@ test.each(["auto", "manual"] as const)(
         chatOnly: false,
       };
       const sent = await f.service.send(input, player);
-      assert(sent.kind === "player" && sent.chatOnly);
+      assert(isPlayerMessage(sent) && sent.intent === "chat");
       assert.equal(sent.pendingAgent, undefined);
       const messages = await f.idle();
       assert.equal(calls.length, 1);
@@ -365,10 +405,24 @@ test.each(["auto", "manual"] as const)(
       assert.equal(calls[0].takeSteering, undefined);
       assert.match(calls[0].text, /开门前需要检定吗/);
       assert.doesNotMatch(calls[0].text, /我去开门/);
-      const reply = messages.find((message) => message.replyToMessageId === sent.id);
-      assert(reply?.kind === "assistant" && reply.chatOnly && !reply.companionId);
+      const reply = messages.find(
+        (message) => isAiMessage(message) && message.replyToMessageId === sent.id,
+      );
+      assert(reply?.kind === "message" && reply.author.kind === "host");
+      assert.deepEqual(messageContent(reply), {
+        author: { kind: "host", id: HOST_MENTION_ID, label: "主持人" },
+        text: `规则是这样的。点名格式示例：\`[@阿洛](#mention/${companionId})\``,
+        intent: "chat",
+        mentions: [],
+      });
+      const currentHistory = await f.history();
+      const record = currentHistory.runs.find((run) => run.id === calls[0]!.runId);
+      assert(record && record.internal && record.status === "complete");
+      assert.equal(record.replyToMessageId, sent.id);
+      assert.ok(!("text" in record));
+      assert.equal(reply.sourceRunId, record.id);
       assert.equal(reply.status, "complete");
-      assert.deepEqual((await f.history()).pendingMessageIds, pending ? [pending.id] : []);
+      assert.deepEqual(currentHistory.pendingMessageIds, pending ? [pending.id] : []);
       assert.equal((await f.service.send(input, player)).id, sent.id);
       await f.idle();
       assert.equal(calls.length, 1);
@@ -389,8 +443,8 @@ test.each(["auto", "manual"] as const)(
       emit(
         args,
         args.companion
-          ? `SAY\n@${HOST_MENTION_ID} 还有什么需要澄清？`
-          : `<message narrator>\n[@阿洛](#mention/${companionId})，请说明刚才的意思。\n</message>`,
+          ? chat(`[@主持人](#mention/${HOST_MENTION_ID}) 还有什么需要澄清？`, HOST_MENTION_ID)
+          : chat(`[@阿洛](#mention/${companionId})，请说明刚才的意思。`, companionId),
       );
     });
     try {
@@ -431,14 +485,17 @@ test.each(["auto", "manual"] as const)(
         [player.id, companionId].sort(),
       );
       assert(roster.every((entry) => !("kind" in entry) && !("aiConfigured" in entry)));
-      const replies = messages.filter((message) => message.kind === "assistant");
+      const replies = messages.filter(isAiMessage);
+      const limited = (await f.history()).runs.find((run) => run.status === "cancelled");
       assert.deepEqual(
         replies.map((reply) => reply.replyToMessageId),
-        [sent.id, replies[0]!.id, replies[1]!.id, replies[2]!.id],
+        [sent.id, replies[0]!.id, replies[1]!.id],
       );
       assert.deepEqual(replies[0]!.mentions, [{ id: companionId, label: "阿洛" }]);
-      assert(replies[3]!.status === "cancelled" && replies[3]!.error?.includes("上限"));
-      assert(replies.slice(0, 3).every((reply) => reply.kind === "assistant" && reply.chatOnly));
+      assert.ok(limited);
+      assert.match(limited.error ?? "", /上限/);
+      assert.equal(limited.replyToMessageId, replies[2]!.id);
+      assert(replies.every((reply) => reply.intent === "chat"));
       assert.deepEqual((await f.history()).pendingMessageIds, pending ? [pending.id] : []);
       assert.equal((await f.service.send(input, player)).id, sent.id);
       await f.idle();
@@ -479,13 +536,10 @@ test("主持聊天期间新的点名排队，停止后取消全部回应且旧�
     assert.equal(activity.running?.chatOnly, true);
     assert.equal(activity.queued?.chatOnly, true);
     assert.equal(calls.length, 1);
-    await f.service.cancel(f.roomId, activity.queued!.messageId);
-    const messages = await f.idle();
-    assert(
-      messages
-        .filter((message) => message.kind === "assistant")
-        .every((message) => message.status === "cancelled"),
-    );
+    await f.service.cancel(f.roomId, activity.queued!.id);
+    await f.idle();
+    const runs = (await f.history()).runs;
+    assert(runs.length >= 2 && runs.every((run) => run.status === "cancelled"));
     assert.equal((await f.service.send(queued, player)).id, source.id);
     await f.idle();
     assert.equal(calls.length, 1);
@@ -499,7 +553,10 @@ test("结构化点名只聊天，模型明确玩家身份，历史标签不随�
   const f = await fixture(
     async (args) => {
       calls.push(args);
-      emit(args, `TURN\n@${player.id} 先别急，我们讨论一下。`);
+      emit(
+        args,
+        action(`[@玩家角色（玩家）](#mention/${player.id}) 先别急，我们讨论一下。`, player.id),
+      );
     },
     true,
     false,
@@ -543,18 +600,18 @@ test("结构化点名只聊天，模型明确玩家身份，历史标签不随�
           text: "我在门边守着。",
           speakerPath: "人物/守卫",
           status: "complete",
-        }),
+        } satisfies ChatMessage),
         id,
       );
     } finally {
       db.close();
     }
     const sent = await f.send("@阿洛 帮我开门", true);
-    assert(sent.kind === "player" && sent.chatOnly);
+    assert(isPlayerMessage(sent) && sent.intent === "chat");
     assert.equal(sent.pendingAgent, undefined);
     const messages = await f.idle();
-    const reply = messages.find((message) => message.kind === "assistant")!;
-    assert(reply.kind === "assistant" && reply.chatOnly);
+    const reply = messages.find(isAiMessage)!;
+    assert.equal(reply.intent, "chat");
     assert.equal(reply.pendingAgent, undefined);
     assert.equal(calls.length, 1);
     const input = JSON.parse(calls[0]!.text.split("\n")[0]!);
@@ -566,6 +623,9 @@ test("结构化点名只聊天，模型明确玩家身份，历史标签不随�
     assert.equal(input.trigger.text, sent.text);
     assert.deepEqual(input.trigger.mentions, sent.mentions);
     assert.equal(input.character.playerId, companion!.id);
+    assert.match(input.identityGuidance, /submit_message.*mentions.*id/u);
+    assert.doesNotMatch(input.identityGuidance, /#mention\//);
+    assert.match(input.identityGuidance, /正文中的普通 @名字 或链接不会触发点名调度/);
     assert.equal(
       input.events.find((event: { speaker: string }) => event.speaker === "守卫").author.kind,
       "npc",
@@ -577,13 +637,12 @@ test("结构化点名只聊天，模型明确玩家身份，历史标签不随�
       ),
     );
     assert(!calls[0]!.text.includes("幕后密谋"));
-    const original = chatText(reply);
-    assert(original.includes("@玩家角色（玩家）"));
+    const original = messageContent(reply);
+    assert.deepEqual(original.mentions, [{ id: player.id, label: "玩家角色（玩家）" }]);
     await f.service.mentionTargets(f.roomId, { ...player, nickname: "新昵称" });
-    assert.equal(
-      chatText((await f.history()).messages.find((message) => message.id === reply.id)!),
-      original,
-    );
+    const savedReply = (await f.history()).messages.find((message) => message.id === reply.id);
+    assert(savedReply?.kind === "message");
+    assert.deepEqual(messageContent(savedReply), original);
     for (const text of [
       "@阿洛 手打名字",
       `@${companion!.id} 手打 ID`,
@@ -593,8 +652,8 @@ test("结构化点名只聊天，模型明确玩家身份，历史标签不随�
         { roomId: f.roomId, clientMessageId: randomUUID(), text: text, chatOnly: false },
         player,
       );
+      assert(isPlayerMessage(ordinary) && ordinary.intent === "action");
       assert.equal(ordinary.pendingAgent, true);
-      assert(ordinary.kind === "player" && !ordinary.chatOnly);
     }
     const selfMention = await f.service.send(
       {
@@ -605,9 +664,9 @@ test("结构化点名只聊天，模型明确玩家身份，历史标签不随�
       },
       player,
     );
-    assert(selfMention.kind === "player" && !selfMention.chatOnly);
+    assert(isPlayerMessage(selfMention) && selfMention.intent === "action");
     assert.equal(selfMention.pendingAgent, true);
-    assert.equal(selfMention.mentions, undefined);
+    assert.deepEqual(selfMention.mentions, []);
     const humanMention = await f.service.send(
       {
         roomId: f.roomId,
@@ -617,7 +676,7 @@ test("结构化点名只聊天，模型明确玩家身份，历史标签不随�
       },
       player,
     );
-    assert(humanMention.kind === "player" && humanMention.chatOnly);
+    assert(isPlayerMessage(humanMention) && humanMention.intent === "chat");
     assert.equal(humanMention.pendingAgent, undefined);
     assert.deepEqual(humanMention.mentions, [{ id: other.id, label: other.nickname }]);
     const invalidId = randomUUID();
@@ -631,8 +690,8 @@ test("结构化点名只聊天，模型明确玩家身份，历史标签不随�
       player,
     );
     assert(
-      fallback.kind === "player" &&
-        !fallback.chatOnly &&
+      isPlayerMessage(fallback) &&
+        fallback.intent === "action" &&
         chatText(fallback) === `[@旧昵称](#mention/${invalidId}) 老朋友`,
     );
     await assert.rejects(
@@ -653,7 +712,7 @@ test("结构化点名只聊天，模型明确玩家身份，历史标签不随�
 });
 
 test.each(["narrator", "npc"] as const)(
-  "%s 身份链接优先唤起克制队友，其他队友照常判断且不重复唤起点名者",
+  "%s 工具点名优先唤起克制队友，其他队友照常判断且不重复唤起点名者",
   async (speaker) => {
     const calls: Args[] = [];
     let firstId = "",
@@ -662,11 +721,15 @@ test.each(["narrator", "npc"] as const)(
       async (args) => {
         calls.push(args);
         if (!args.companion) {
-          emit(
-            args,
-            `<message ${speaker === "npc" ? 'npc path="人物/守卫" name="守卫"' : "narrator"}>\n[@阿洛](#mention/${firstId})，你怎么看？[@阿洛](#mention/${firstId})，说说你的发现。\n</message>`,
-          );
-        } else emit(args, "SAY\n门外有脚印。");
+          emit(args, {
+            ...chat(
+              `[@阿洛](#mention/${firstId})，你怎么看？[@阿洛](#mention/${firstId})，说说你的发现。`,
+              firstId,
+              firstId,
+            ),
+            speaker: speaker === "npc" ? guard : { kind: "narrator" },
+          });
+        } else emit(args, chat("门外有脚印。"));
       },
       false,
       true,
@@ -688,13 +751,23 @@ test.each(["narrator", "npc"] as const)(
       );
       assert.equal(calls[1].requireResponse, true);
       assert.equal(calls[2].requireResponse, false);
-      const host = messages.find((m) => m.kind === "assistant" && !m.companionId)!;
+      const host = messages.find(isHostOrNpcMessage)!;
       assert.deepEqual(host.mentions, [{ id: firstId, label: "阿洛" }]);
       const trigger = JSON.parse(calls[1].text.split("\n")[0]).trigger;
       assert.equal(trigger.id, host.id);
-      assert.equal(trigger.authorKind, "host");
-      assert.equal(trigger.text.includes("守卫："), speaker === "npc");
-      const reply = messages.find((m) => m.kind === "assistant" && m.companionId === firstId)!;
+      assert.equal(trigger.authorKind, host.author.kind);
+      assert.equal(trigger.authorId, host.author.id);
+      assert.equal(trigger.text, host.text);
+      assert.equal(host.author.kind, speaker === "npc" ? "npc" : "host");
+      if (speaker === "npc") {
+        assert.deepEqual(host.author, {
+          kind: "npc",
+          id: guard.path,
+          label: guard.name,
+          path: guard.path,
+        });
+      }
+      const reply = messages.find((m) => isCompanionMessage(m) && m.author.id === firstId)!;
       assert.equal(reply.replyToMessageId, host.id);
     } finally {
       await f.close();
@@ -712,8 +785,12 @@ test("主持多目标点名保存失败整批回滚，新一轮才重新发起�
       emit(
         args,
         args.companion
-          ? "SAY\n我在听。"
-          : `<message narrator>\n[@阿洛](#mention/${firstId}) [@艾琳](#mention/${secondId})，你们怎么看？\n</message>`,
+          ? chat("我在听。")
+          : chat(
+              `[@阿洛](#mention/${firstId}) [@艾琳](#mention/${secondId})，你们怎么看？`,
+              firstId,
+              secondId,
+            ),
       );
     },
     false,
@@ -728,18 +805,19 @@ test("主持多目标点名保存失败整批回滚，新一轮才重新发起�
     await f.service.saveCompanion(f.roomId, secondId, { characterId: elin.id }, player);
     const db = new SessionDatabase(join(f.sessions, f.roomId, "session.sqlite"));
     try {
-      db.sqlite.exec(`CREATE TRIGGER fail_host_mention BEFORE UPDATE ON chat_messages
+      db.sqlite.exec(`CREATE TRIGGER fail_host_mention BEFORE UPDATE ON chat_runs
         WHEN json_extract(new.data, '$.status') = 'queued'
           AND json_extract(new.data, '$.companionId') = '${secondId}'
         BEGIN SELECT RAISE(FAIL, 'host mention failure'); END;`);
       const requestId = randomUUID();
       await f.send("先问问队友", false, requestId);
       const failed = await f.idle();
+      const failedRuns = (await f.history()).runs;
       assert.equal(calls.length, 1);
-      assert.ok(!failed.some((m) => m.kind === "assistant" && m.companionId));
-      const host = failed.find((m) => m.kind === "assistant")!;
+      assert.ok(!failedRuns.some((r) => r.companionId));
+      const host = failedRuns.find((r) => !r.companionId)!;
       assert.equal(host.status, "failed");
-      assert.equal(host.mentions, undefined);
+      assert.ok(!failed.some(isAiMessage));
       db.sqlite.exec("DROP TRIGGER fail_host_mention");
       await f.send("先问问队友", false, requestId);
       await f.idle();
@@ -750,7 +828,7 @@ test("主持多目标点名保存失败整批回滚，新一轮才重新发起�
         calls.map((args) => args.companion?.id),
         [undefined, undefined, firstId, secondId],
       );
-      const replies = completed.filter((m) => m.kind === "assistant" && m.companionId);
+      const replies = completed.filter(isCompanionMessage);
       assert.equal(replies.length, 2);
       assert.equal(replies[0].replyToMessageId, replies[1].replyToMessageId);
       assert.notEqual(replies[0].replyToMessageId, host.id);
@@ -769,10 +847,10 @@ test("主持插话切换后点名仍关联原发言，不将目标串到后续�
   const barrier = new Promise<void>((resolve) => (release = resolve));
   const f = await fixture(async (args) => {
     if (args.companion) {
-      emit(args, "SAY\n我来检查。");
+      emit(args, chat("我来检查。"));
       return;
     }
-    emit(args, `<message npc path="人物/守卫">\n[@阿洛](#mention/${id})，检查门外。\n</message>`);
+    emit(args, { ...chat(`[@阿洛](#mention/${id})，检查门外。`, id), speaker: guard });
     enter();
     await barrier;
     const batch = args.takeSteering!()!;
@@ -781,7 +859,7 @@ test("主持插话切换后点名仍关联原发言，不将目标串到后续�
       batch,
       reference: { sessionId: randomUUID(), beforeEntryId: null, afterEntryId: "mock-steering" },
     });
-    emit(args, "<message narrator>\n你仍留在门边。\n</message>");
+    emit(args, "你仍留在门边。");
   });
   try {
     id = (await f.enable()).companion!.id;
@@ -794,11 +872,11 @@ test("主持插话切换后点名仍关联原发言，不将目标串到后续�
     );
     release();
     const messages = await f.idle();
-    const hosts = messages.filter((m) => m.kind === "assistant" && !m.companionId);
+    const hosts = messages.filter(isHostOrNpcMessage);
     assert.equal(hosts.length, 2);
     assert.deepEqual(hosts[0].mentions, [{ id, label: "阿洛" }]);
-    assert.equal(hosts[1].mentions, undefined);
-    const replies = messages.filter((m) => m.kind === "assistant" && m.companionId);
+    assert.deepEqual(hosts[1].mentions, []);
+    const replies = messages.filter(isCompanionMessage);
     assert.equal(replies.length, 1);
     assert.equal(replies[0].replyToMessageId, hosts[0].id);
   } finally {
@@ -814,34 +892,34 @@ test("主持与队友跨裁定继续点名共用上限，不因主持生成新�
     calls.push(args);
     emit(
       args,
-      args.companion
-        ? "TURN\n我检查门外。"
-        : `<message narrator>\n[@阿洛](#mention/${id})，请继续调查。\n</message>`,
+      args.companion ? action("我检查门外。") : chat(`[@阿洛](#mention/${id})，请继续调查。`, id),
     );
   });
   try {
     id = (await f.enable()).companion!.id;
     await f.service.setMentionReplyLimit(f.roomId, 2);
     await f.send("看看周围");
-    const messages = await f.idle();
+    await f.idle();
     assert.deepEqual(
       calls.map((args) => args.companion?.id),
       [undefined, id, undefined, id, undefined],
     );
-    assert.ok(messages.some((m) => m.status === "cancelled" && m.error?.includes("上限")));
+    assert.ok(
+      (await f.history()).runs.some((r) => r.status === "cancelled" && r.error?.includes("上限")),
+    );
   } finally {
     await f.close();
   }
 });
 
-test.each(["failed", "cancelled"] as const)("主持点名正文流出后 %s 不唤起队友", async (outcome) => {
+test.each(["failed", "cancelled"] as const)("主持点名草稿生成后 %s 不唤起队友", async (outcome) => {
   let entered!: () => void;
   const ready = new Promise<void>((resolve) => (entered = resolve));
   const calls: Args[] = [];
   let id = "";
   const f = await fixture(async (args) => {
     calls.push(args);
-    emit(args, `<message npc path="人物/守卫">\n[@阿洛](#mention/${id})，你怎么看？\n</message>`);
+    emitModel(args, `[@阿洛](#mention/${id})，你怎么看？`);
     entered();
     if (outcome === "failed") throw new Error("主持生成失败");
     await new Promise<void>((resolve) =>
@@ -853,17 +931,15 @@ test.each(["failed", "cancelled"] as const)("主持点名正文流出后 %s 不�
     const source = await f.send("看看门口");
     await ready;
     if (outcome === "cancelled") {
-      const running = (await f.history()).messages.find((m) => m.status === "running")!;
+      const running = (await f.history()).runs.find((r) => r.status === "running")!;
       await f.service.cancel(f.roomId, running.id);
     }
     const messages = await f.idle();
+    const runs = (await f.history()).runs;
     assert.equal(calls.length, 1);
-    assert.ok(
-      messages.some(
-        (m) => m.kind === "assistant" && m.status === outcome && chatText(m).includes("你怎么看"),
-      ),
-    );
-    assert.ok(!messages.some((m) => m.status === "queued" || m.replyToMessageId === source.id));
+    assert.ok(runs.some((r) => r.status === outcome && !("text" in r)));
+    assert.ok(!runs.some((r) => r.status === "queued" || r.replyToMessageId === source.id));
+    assert.ok(!messages.some((m) => m.replyToMessageId === source.id));
   } finally {
     await f.close();
   }
@@ -877,7 +953,8 @@ test("AI 互相点名按总上限停止，行动工具里的合法点名仍是�
     async (args) => {
       calls.push(args);
       assert(args.companion);
-      emit(args, `TURN\n@${args.companion.id === firstId ? secondId : firstId} 继续讨论。`);
+      const targetId = args.companion.id === firstId ? secondId : firstId;
+      emit(args, action("继续讨论。", targetId, targetId));
     },
     false,
     true,
@@ -895,13 +972,19 @@ test("AI 互相点名按总上限停止，行动工具里的合法点名仍是�
       calls.map((args) => args.companion?.id),
       [firstId, secondId, firstId],
     );
-    assert.equal(
-      messages.filter((message) => message.status === "complete" && message.kind === "assistant")
-        .length,
-      3,
+    const replies = messages.filter(isAiMessage);
+    assert.deepEqual(
+      replies.map((reply) => [reply.intent, reply.mentions]),
+      [
+        ["chat", [{ id: secondId, label: "艾琳" }]],
+        ["chat", [{ id: firstId, label: "阿洛" }]],
+        ["chat", [{ id: secondId, label: "艾琳" }]],
+      ],
     );
     assert(
-      messages.some((message) => message.status === "cancelled" && message.error?.includes("上限")),
+      (await f.history()).runs.some(
+        (run) => run.status === "cancelled" && run.error?.includes("上限"),
+      ),
     );
     assert.deepEqual((await f.history()).pendingMessageIds, []);
     await f.send(`@${secondId} 新的一轮`);
@@ -926,9 +1009,13 @@ test("生成期间点名先保存后排队，真人新点名优先于 AI 自动�
       if (calls.length === 1) {
         started();
         await barrier;
-        emitFailed(args, `SAY\n@${secondId} 失败草稿`);
-        emit(args, `SAY\n@${secondId} 自动提问`, undefined, 1);
-      } else emit(args, "SAY\n我来回答。");
+        emitModel(args, "失败草稿", "error");
+        args.submitMessage!({
+          operationId: randomUUID(),
+          ...chat(`[@艾琳](#mention/${secondId}) 自动提问`, secondId),
+        });
+        emitModel(args, "", "stop", 1);
+      } else emit(args, chat("我来回答。"));
     },
     false,
     true,
@@ -943,8 +1030,9 @@ test("生成期间点名先保存后排队，真人新点名优先于 AI 自动�
     await f.send("@阿洛 先考虑一下");
     await ready;
     const sent = await f.send(`@${secondId} 真人优先`);
+    assert(isPlayerMessage(sent));
     assert.equal(sent.pendingAgent, undefined);
-    assert((await f.history()).messages.some((message) => message.status === "queued"));
+    assert((await f.history()).runs.some((run) => run.status === "queued"));
     assert.equal(calls.length, 1);
     release();
     await f.idle();
@@ -971,7 +1059,7 @@ test("分页隐藏运行与排队消息后仍可停止，旧点名重试不恢�
       await new Promise<void>((resolve) =>
         args.signal.addEventListener("abort", () => resolve(), { once: true }),
       );
-    } else emit(args, `SAY\n@${args.companion!.id} 我已回复，不会唤起自己。`);
+    } else emit(args, chat("我已回复，不会唤起自己。", args.companion!.id));
   });
   try {
     await f.enable();
@@ -979,17 +1067,17 @@ test("分页隐藏运行与排队消息后仍可停止，旧点名重试不恢�
     await ready;
     const requestId = randomUUID();
     const source = await f.send("@阿洛 第二条", true, requestId);
-    const queued = (await f.history()).messages.find((message) => message.status === "queued")!;
+    const queued = (await f.history()).runs.find((run) => run.status === "queued")!;
     for (let i = 0; i < 55; i++) await f.send(`闲聊 ${i}`, true);
     const page = await f.service.history({ roomId: f.roomId, limit: 50 });
-    assert.ok(page.messages.every((message) => message.kind === "player"));
+    assert.ok(page.messages.every(isPlayerMessage));
     const activity = (await f.service.roomProjection(f.roomId, player)).sections.chatActivity;
     assert.equal(
       activity.running?.companionId,
       (await f.service.companionSettings(f.roomId)).seats[0]!.id,
     );
-    assert.equal(activity.queued?.messageId, queued.id);
-    await f.service.cancel(f.roomId, activity.queued!.messageId);
+    assert.equal(activity.queued?.id, queued.id);
+    await f.service.cancel(f.roomId, activity.queued!.id);
     const messages = await f.idle();
     assert.deepEqual((await f.service.roomProjection(f.roomId, player)).sections.chatActivity, {
       running: null,
@@ -997,13 +1085,9 @@ test("分页隐藏运行与排队消息后仍可停止，旧点名重试不恢�
     });
     assert.equal((await f.send("@阿洛 第二条", true, requestId)).id, source.id);
     assert.equal(attempts, 1);
-    assert.equal(attempts, 1);
-    assert(
-      messages
-        .filter((message) => message.kind === "assistant")
-        .every((message) => message.status === "cancelled"),
-    );
-    assert.equal(messages.filter((message) => message.kind === "player").length, 57);
+    const runs = (await f.history()).runs;
+    assert(runs.length >= 2 && runs.every((run) => run.status === "cancelled"));
+    assert.equal(messages.filter(isPlayerMessage).length, 57);
     await f.send("@阿洛 新点名");
     await f.idle();
     assert.equal(attempts, 2);
@@ -1038,10 +1122,22 @@ test("队友请求恢复与空回复补问不重复发言，主动沉默不显�
     models: [{ id: "companion", contextWindow: 100_000, maxTokens: 4096 }],
   });
   let runtime: Runtime | undefined;
+  let runMessageId = "";
+  const submissions: Submission[] = [];
+  const submit = (...drafts: Draft[]) =>
+    fauxAssistantMessage(
+      drafts.map((draft) => fauxToolCall("submit_message", draft, { id: randomUUID() })),
+      { stopReason: "toolUse" },
+    );
   const f = await fixture(async (args) => {
     if (!args.companion) return emit(args, "场景暂时平静。");
+    runMessageId = args.runId;
     return runtime!.run({
       ...args,
+      submitMessage(input) {
+        submissions.push(input);
+        return args.submitMessage!(input);
+      },
       config: { provider: provider.provider.id, model: "companion" },
     });
   });
@@ -1061,75 +1157,116 @@ test("队友请求恢复与空回复补问不重复发言，主动沉默不显�
   patchRoomSettings(join(f.sessions, f.roomId), {
     companionRoleplayPrompt: "用角色台词交流，不写长篇内心独白。",
   });
+  let lastRunId = "";
+  async function waitForRun(status: "complete" | "failed" = "complete") {
+    await waitFor(async () => {
+      assert.notEqual(runMessageId, lastRunId);
+      const record = await f.service.getRun({ roomId: f.roomId, runId: runMessageId });
+      assert.equal(record.status, status);
+      assert.ok(!("text" in record));
+      if (status === "complete") assert.equal(record.internal, true);
+    });
+    lastRunId = runMessageId;
+  }
+
+  const callId = randomUUID();
+  const firstText = "门边有痕迹，先别急。";
   provider.setResponses([
     (context) => {
       const system = getCurrentSystemPrompt(context.messages);
       assert.ok(system.includes("用角色台词交流，不写长篇内心独白。"));
       assert.ok(!system.includes(companionRoleplayInstructions));
-      assert.deepEqual(toolNames(context), ["companion_withdraw_action"]);
+      assert.deepEqual(toolNames(context), ["companion_withdraw_action", "submit_message"]);
+      const tool = context.messages
+        .flatMap((message) => (message.role === "system" ? (message.toolsAdded ?? []) : []))
+        .find((tool) => tool.name === "submit_message");
+      assert.ok(tool);
+      assert.doesNotMatch(JSON.stringify(tool.parameters), /operationId/);
+      assert.ok("required" in tool.parameters);
+      assert.deepEqual(tool.parameters.required, ["intent", "text"]);
       return fauxAssistantMessage("", { stopReason: "error", errorMessage: "fetch failed" });
     },
     fauxAssistantMessage(
-      `<message action>\n[@玩家角色（玩家）](#mention/${player.id}) 门边有痕迹，先别急。\n</message>`,
+      fauxToolCall(
+        "submit_message",
+        {
+          text: firstText,
+          intent: "action",
+          mentions: [{ id: player.id }],
+        },
+        { id: callId },
+      ),
+      { stopReason: "toolUse" },
     ),
+    fauxAssistantMessage("未提交的模型正文"),
   ]);
-  await f.enable();
+  const { companion } = await f.enable();
+  const id = companion!.id;
   await f.service.setSubmissionMode(f.roomId, "manual");
   useFakeTimers();
   try {
-    await f.send("@阿洛 看看门边");
+    const source = await f.send("@阿洛 看看门边");
     await waitFor(async () => {
-      const companion = (await f.history()).messages.find(
-        (message) => message.kind === "assistant" && message.companionId,
-      );
-      assert(companion?.kind === "assistant");
-      assert.equal(companion.agentMessages.at(-1)?.stopReason, "error");
-      assert.equal(companion.status, "running");
+      const record = (await f.history()).runs.find((run) => run.id === runMessageId);
+      assert(record);
+      assert.equal(record.agentMessages.at(-1)?.stopReason, "error");
+      assert.equal(record.status, "running", record.error ?? "");
     });
     await advanceTimersByTimeAsync(2000);
-    await waitFor(async () => {
-      assert.equal(
-        (await f.history()).messages.find((message) => message.kind === "assistant")?.status,
-        "complete",
-      );
+    await waitForRun();
+    assert.equal(provider.state.callCount, 3);
+    assert.equal(submissions.length, 1);
+    assert.ok(submissions[0]!.operationId.endsWith(callId));
+    const first = (await f.history()).messages.filter(isAiMessage);
+    assert.equal(first.length, 1);
+    assert.deepEqual(messageContent(first[0]!), {
+      text: firstText,
+      intent: "chat",
+      author: { kind: "companion", id, label: "阿洛" },
+      mentions: [{ id: player.id, label: "玩家" }],
     });
-    const companions = (await f.history()).messages.filter(
-      (message) => message.kind === "assistant" && message.companionId,
-    );
-    assert.equal(provider.state.callCount, 2);
-    assert.equal(companions.length, 1);
-    const companion = companions[0]!;
-    assert(companion.kind === "assistant");
-    assert.equal(companion.error, undefined);
-    assert.equal(
-      companionDisplayText(companion).trim(),
-      `[@玩家角色（玩家）](#mention/${player.id}) 门边有痕迹，先别急。`,
-    );
-    assert.equal(companion.chatOnly, true);
-    assert.equal(companion.pendingAgent, undefined);
-    assert.deepEqual(
-      companion.mentions?.map(({ id }) => id),
-      [player.id],
-    );
+    assert.equal(first[0]!.replyToMessageId, source.id);
+    assert.ok(!("agentMessages" in first[0]!));
+    assert.deepEqual((await f.history()).pendingMessageIds, []);
+    assert.doesNotMatch(JSON.stringify((await f.history()).messages), /未提交的模型正文/);
+
     provider.setResponses([
+      fauxAssistantMessage("先想一想"),
+      submit(chat("补问后回应。")),
       fauxAssistantMessage(""),
-      fauxAssistantMessage("<message chat>\n补问后回应。\n</message>"),
     ]);
     await f.send("@阿洛 再回应一次");
-    await waitFor(async () =>
-      assert.equal((await f.history()).messages.at(-1)?.status, "complete"),
+    await waitForRun();
+    assert.equal(provider.state.callCount, 6);
+    assert.equal(
+      chatText((await f.history()).messages.filter(isAiMessage).at(-1)!),
+      "补问后回应。",
     );
-    assert.equal(provider.state.callCount, 4);
-    assert.equal(chatText((await f.history()).messages.at(-1)!).trim(), "补问后回应。");
+    assert(
+      (await f.service.details(f.roomId, runMessageId)).some(
+        (detail) => detail.id === "companion_decision_retry",
+      ),
+    );
+    const recovered = await f.service.getRun({ roomId: f.roomId, runId: runMessageId });
+    assert(
+      (await runtime!.history!.details(join(f.sessions, f.roomId), recovered)).some(
+        (detail) => detail.id === "companion_decision_retry",
+      ),
+    );
+
     provider.setResponses([fauxAssistantMessage(""), fauxAssistantMessage("")]);
     await f.send("@阿洛 不要保持沉默");
-    await waitFor(async () => assert.equal((await f.history()).messages.at(-1)?.status, "failed"));
-    assert.equal(provider.state.callCount, 6);
-    const id = (await f.service.companionSettings(f.roomId)).seats[0].companion!.id;
+    await waitForRun("failed");
+    assert.equal(provider.state.callCount, 8);
     await f.service.setCompanionDocumentAccess(f.roomId, id, true);
     provider.setResponses([
       (context) => {
-        assert.deepEqual(toolNames(context), ["companion_withdraw_action", "find", "read"]);
+        assert.deepEqual(toolNames(context), [
+          "companion_withdraw_action",
+          "submit_message",
+          "find",
+          "read",
+        ]);
         return fauxAssistantMessage(fauxToolCall("find", { query: "阿洛" }), {
           stopReason: "toolUse",
         });
@@ -1153,15 +1290,14 @@ test("队友请求恢复与空回复补问不重复发言，主动沉默不显�
         assert(content.type === "text");
         assert.equal(JSON.parse(content.text).title, "阿洛");
         assert.doesNotMatch(content.text, /gmSecret|秘密|\.json/);
-        return fauxAssistantMessage("<message chat>\n查过角色资料，我来探路。\n</message>");
+        return submit(chat("查过角色资料，我来探路。"));
       },
+      fauxAssistantMessage(""),
     ]);
     await f.send("@阿洛 查一下资料");
-    await waitFor(async () =>
-      assert.equal((await f.history()).messages.at(-1)?.status, "complete"),
-    );
-    assert.equal(provider.state.callCount, 9);
-    const researched = (await f.history()).messages.at(-1)!;
+    await waitForRun();
+    assert.equal(provider.state.callCount, 12);
+    const researched = (await f.history()).messages.filter(isAiMessage).at(-1)!;
     assert.equal(chatText(researched).trim(), "查过角色资料，我来探路。");
     assert.doesNotMatch(JSON.stringify(researched), /"name":"find"|"name":"read"|#document/);
     await f.service.setCompanionDocumentAccess(f.roomId, id, false);
@@ -1171,113 +1307,58 @@ test("队友请求恢复与空回复补问不重复发言，主动沉默不显�
         const system = getCurrentSystemPrompt(context.messages);
         assert.ok(system.includes(companionRoleplayInstructions));
         assert.ok(!system.includes("用角色台词交流，不写长篇内心独白。"));
-        assert.deepEqual(toolNames(context), ["companion_withdraw_action"]);
-        return fauxAssistantMessage("<message chat>\n继续讨论。\n</message>");
+        assert.deepEqual(toolNames(context), ["companion_withdraw_action", "submit_message"]);
+        return submit(chat("继续讨论。"));
       },
+      fauxAssistantMessage(""),
     ]);
     await f.send("@阿洛 继续讨论");
-    await waitFor(async () =>
-      assert.equal((await f.history()).messages.at(-1)?.status, "complete"),
-    );
-    assert.equal(provider.state.callCount, 10);
+    await waitForRun();
+    assert.equal(provider.state.callCount, 14);
 
-    // 自动参与必须明确选择沉默；空输出补问一次，明确沉默不补问。
+    // 未被点名时，只输出正文也视为沉默。
     await f.service.setSubmissionMode(f.roomId, "auto");
-    const silent = () => fauxAssistantMessage("<message silent>\n</message>");
-    provider.setResponses([silent()]);
+    provider.setResponses([fauxAssistantMessage("未提交的自动判断")]);
     await f.send("先等等");
-    await waitFor(async () => {
-      const last = (await f.history()).messages.at(-1)!;
-      assert(last.kind === "assistant" && last.companionId && last.status === "complete");
-      assert.equal(last.internal, true);
-      assert.equal(chatText(last), "");
-      assert.doesNotMatch(JSON.stringify(last), /等待玩家决定/);
-    });
-    assert.equal(provider.state.callCount, 11);
-
-    provider.setResponses([
-      fauxAssistantMessage(""),
-      fauxAssistantMessage("<message chat>\n我帮你照着脚下。\n</message>"),
-    ]);
-    await f.send("我准备继续走");
-    await waitFor(async () => {
-      const last = (await f.history()).messages.at(-1)!;
-      assert(last.kind === "assistant" && last.companionId && last.status === "complete");
-      assert.equal(chatText(last), "我帮你照着脚下。");
-      assert.equal(last.internal, false);
-      assert(
-        (await f.service.details(f.roomId, last.id)).some(
-          (detail) => detail.id === "companion_decision_retry",
-        ),
-      );
-    });
-    assert.equal(provider.state.callCount, 13);
-    const recovered = (await f.history()).messages.at(-1)!;
-    assert(recovered.kind === "assistant");
-    assert(
-      (await runtime!.history!.details(join(f.sessions, f.roomId), recovered)).some(
+    await waitForRun();
+    assert.equal(provider.state.callCount, 15);
+    const quiet = await f.service.getRun({ roomId: f.roomId, runId: runMessageId });
+    assert.equal(quiet.error, undefined);
+    assert.doesNotMatch(JSON.stringify(quiet), /未提交的自动判断|等待玩家决定/);
+    assert.equal(
+      (await f.service.details(f.roomId, quiet.id)).some(
         (detail) => detail.id === "companion_decision_retry",
       ),
+      false,
     );
 
-    provider.setResponses([fauxAssistantMessage(""), silent()]);
-    await f.send("再等一会");
-    await waitFor(async () => {
-      const last = (await f.history()).messages.at(-1)!;
-      assert(last.kind === "assistant" && last.companionId && last.status === "complete");
-      assert.equal(last.internal, true);
-    });
-    assert.equal(provider.state.callCount, 15);
-
-    provider.setResponses([fauxAssistantMessage(""), fauxAssistantMessage("")]);
-    await f.send("继续观察");
-    await waitFor(async () => {
-      const last = (await f.history()).messages.at(-1)!;
-      assert(last.kind === "assistant" && last.companionId && last.status === "complete");
-      assert.equal(last.internal, true);
-      assert.equal(last.error, undefined);
-      assert.equal(chatText(last), "");
-    });
-    assert.equal(provider.state.callCount, 17);
-
-    // 被点名不能通过沉默标签绕过回应要求。
-    provider.setResponses([silent(), fauxAssistantMessage("")]);
-    await f.send("@阿洛 你怎么看？");
-    await waitFor(async () => {
-      const last = (await f.history()).messages.at(-1)!;
-      assert(last.kind === "assistant" && last.companionId && last.status === "failed");
-    });
-    assert.equal(provider.state.callCount, 19);
-
-    // 同轮先定向聊天再行动：单次输出按分段拆成聊天和行动，点名只属于聊天。
     await f.service.setSubmissionMode(f.roomId, "manual");
     provider.setResponses([
-      fauxAssistantMessage(
-        `<message chat>\n[@玩家](#mention/${player.id}) 你帮我照明。\n</message>\n<message action>\n我侧身进入门缝。\n</message>`,
-      ),
+      submit(chat("你帮我照明。", player.id), action("我侧身进入门缝。")),
+      fauxAssistantMessage(""),
     ]);
-    await f.send("@阿洛 进去看看");
-    await waitFor(async () => {
-      const messages = (await f.history()).messages;
-      const action = messages.at(-1)!;
-      assert(action.kind === "assistant" && action.status === "complete");
-      assert.equal(action.pendingAction, "我侧身进入门缝。");
-      assert.equal(action.chatOnly, false);
-      assert.equal(action.mentions, undefined);
-      assert.equal(chatText(action), "我侧身进入门缝。");
-      const chat = messages.at(-2)!;
-      assert(chat.kind === "assistant" && chat.status === "complete");
-      assert.equal(chat.chatOnly, true);
-      assert.equal(chat.pendingAgent, undefined);
-      assert.equal(chatText(chat), `[@玩家](#mention/${player.id}) 你帮我照明。`);
-      assert.deepEqual(
-        chat.mentions?.map(({ id }) => id),
-        [player.id],
-      );
-      assert.equal(action.runId, chat.runId);
-      assert.notEqual(action.id, chat.id);
-    });
-    assert.equal(provider.state.callCount, 20);
+    const mixedSource = await f.send("@阿洛 进去看看");
+    await waitForRun();
+    const replies = (await f.history()).messages
+      .filter(isCompanionMessage)
+      .filter((message) => message.replyToMessageId === mixedSource.id);
+    assert.deepEqual(replies.map(messageContent), [
+      {
+        author: { kind: "companion", id, label: "阿洛" },
+        text: "你帮我照明。",
+        intent: "chat",
+        mentions: [{ id: player.id, label: "玩家" }],
+      },
+      {
+        author: { kind: "companion", id, label: "阿洛" },
+        text: "我侧身进入门缝。",
+        intent: "action",
+        mentions: [],
+      },
+    ]);
+    assert.equal(replies[0]!.runId, replies[1]!.runId);
+    assert.deepEqual((await f.history()).pendingMessageIds, [replies[1]!.id]);
+    assert.equal(provider.state.callCount, 17);
   } finally {
     useRealTimers();
   }
@@ -1330,7 +1411,7 @@ test("队友接收加入后的未点名聊天，但聊天不唤起 AI；不继�
   const calls: Args[] = [];
   const f = await fixture(async (args) => {
     calls.push(args);
-    emit(args, args.companion ? "SAY\n门边有痕迹，先别急。" : "门边有一道新鲜刮痕。");
+    emit(args, args.companion ? chat("门边有痕迹，先别急。") : "门边有一道新鲜刮痕。");
   });
   try {
     await f.send("加入前的秘密闲聊", true);
@@ -1352,7 +1433,10 @@ test("队友接收加入后的未点名聊天，但聊天不唤起 AI；不继�
     assert.equal(context.character.values, undefined);
     assert.deepEqual(
       context.events
-        .filter((event: { chatOnly?: boolean }) => event.chatOnly)
+        .filter(
+          (event: { chatOnly?: boolean; author: { kind: string } }) =>
+            event.chatOnly && event.author.kind === "player",
+        )
         .map((event: { text: string; pendingAgent: boolean }) => [event.text, event.pendingAgent]),
       [
         ["游戏外讨论", false],
@@ -1373,10 +1457,8 @@ test("队友接收加入后的未点名聊天，但聊天不唤起 AI；不继�
       "game/",
     ])
       assert.ok(!calls[1].text.includes(secret), secret);
-    const companion = messages.find(
-      (message) => message.kind === "assistant" && message.companionId,
-    );
-    assert.equal(companion?.nickname, "阿洛");
+    const companion = messages.find(isCompanionMessage);
+    assert.equal(companion?.author.label, "阿洛");
     assert.equal(chatText(companion!), "门边有痕迹，先别急。");
     assert.ok(!JSON.stringify(messages).includes('\\"kind\\":\\"say\\"'));
   } finally {
@@ -1397,7 +1479,10 @@ test("队友行动只交给主持裁定一次，不形成 AI 自循环；重复�
       assert.ok(dice.kind === "dice" && dice.status === "complete");
       assert.equal(dice.dice.targetPlayerId, undefined);
     }
-    emit(args, args.companion ? "TURN\n我举盾守在门口，对同伴说：大家退后。" : "你们听见脚步声。");
+    emit(
+      args,
+      args.companion ? action("我举盾守在门口，对同伴说：大家退后。") : "你们听见脚步声。",
+    );
   });
   try {
     await f.enable();
@@ -1426,7 +1511,7 @@ test("队友主动撤回自己的指定行动，原文转为聊天并在后续�
     calls.push(args);
     assert.ok(args.companion);
     const context = JSON.parse(args.text.split("\n")[0]);
-    if (calls.length === 1) return emit(args, "TURN\n我去推门。");
+    if (calls.length === 1) return emit(args, action("我去推门。"));
     if (calls.length === 2) {
       assert.equal(context.pendingAction.id, oldId);
       assert.equal(context.pendingAction.text, "我去推门。");
@@ -1438,21 +1523,26 @@ test("队友主动撤回自己的指定行动，原文转为聊天并在后续�
     const old = context.events.find((event: { id: string }) => event.id === oldId);
     assert.equal(old.chatOnly, true);
     assert.equal(old.pendingAgent, false);
-    emit(args, "SAY\n先一起商量。");
+    emit(args, chat("先一起商量。"));
   });
   try {
     await f.enable();
     await f.service.setSubmissionMode(f.roomId, "manual");
     await f.send("@阿洛 看看门口");
-    oldId = (await f.idle()).find((message) => message.pendingAgent)!.id;
+    oldId = (await f.idle()).find(
+      (message) => message.kind === "message" && message.pendingAgent,
+    )!.id;
     const source = await f.send("@阿洛 先别行动，我们再商量");
-    const messages = await f.idle();
+    await f.idle();
     const old = await f.service.get({ roomId: f.roomId, messageId: oldId });
-    assert(old.kind === "assistant" && old.chatOnly && !old.pendingAgent && !old.pendingAction);
+    assert(isCompanionMessage(old) && !old.pendingAgent);
     assert.equal(chatText(old), "我去推门。");
-    const withdrawal = messages.find((message) => message.replyToMessageId === source.id)!;
+    assert.equal(old.intent, "chat");
+    const withdrawal = await f.service.getRun({ roomId: f.roomId, runId: calls[1]!.runId });
     assert(
-      withdrawal.kind === "assistant" && withdrawal.internal && withdrawal.status === "complete",
+      withdrawal.replyToMessageId === source.id &&
+        withdrawal.internal &&
+        withdrawal.status === "complete",
     );
     assert.deepEqual((await f.history()).pendingMessageIds, []);
     await f.send("@阿洛 继续讨论");
@@ -1467,15 +1557,15 @@ test("手动提交只保留同一队友最新行动，纯聊天不替换行动",
   const calls: Args[] = [];
   let responseIndex = 0;
   const responses = [
-    "TURN\n尝试打开第一道门",
-    "SAY\n我觉得暂时先别急。",
-    "TURN\n我停下手，问守卫：第二道门怎么开？",
+    action("尝试打开第一道门"),
+    chat("我觉得暂时先别急。"),
+    action("我停下手，问守卫：第二道门怎么开？"),
   ];
   let hostSeen = false;
   const f = await fixture(async (args) => {
     calls.push(args);
     if (args.companion) {
-      if (hostSeen) return emit(args, "SILENT");
+      if (hostSeen) return emit(args, null);
       emit(args, responses[responseIndex++]);
     } else {
       hostSeen = true;
@@ -1488,33 +1578,30 @@ test("手动提交只保留同一队友最新行动，纯聊天不替换行动",
     await f.send("@阿洛 看看第一道门");
     let messages = await f.idle();
     assert.equal(calls.filter((args) => !args.companion).length, 0);
-    assert.equal(messages.filter((message) => message.pendingAgent).length, 1);
+    assert.equal(
+      messages.filter((message) => message.kind === "message" && message.pendingAgent).length,
+      1,
+    );
     await f.send("@阿洛 你怎么看");
     messages = await f.idle();
-    const firstAction = messages.find(
-      (message) => message.kind === "assistant" && chatText(message) === "尝试打开第一道门",
-    )!;
-    const chat = messages.find(
-      (message) => message.kind === "assistant" && chatText(message) === "我觉得暂时先别急。",
-    )!;
-    assert.equal(firstAction.pendingAgent, true);
+    const companionMessages = messages.filter(isCompanionMessage);
+    const firstAction = companionMessages.find((message) => message.text === "尝试打开第一道门");
+    const chat = companionMessages.find((message) => message.text === "我觉得暂时先别急。");
+    assert.equal(firstAction?.pendingAgent, true);
+    assert.ok(chat);
     assert.equal(chat.pendingAgent, undefined);
-    assert.equal(chat.kind === "assistant" && chat.pendingAction, undefined);
+    assert.equal(chat.intent, "chat");
     assert.equal((await f.history()).pendingMessageIds.length, 1);
     await f.send("@阿洛 改问第二道门");
     messages = await f.idle();
-    const actions = messages.filter(
-      (message): message is Extract<ChatMessage, { kind: "assistant" }> =>
-        message.kind === "assistant" && Boolean(message.companionId),
-    );
+    const actions = messages.filter(isCompanionMessage);
     assert.equal(actions.length, 3);
     assert.equal(actions[0].pendingAgent, undefined);
-    assert.equal(actions[0].chatOnly, true);
-    assert.equal(actions[0].pendingAction, undefined);
+    assert.equal(actions[0].intent, "chat");
     assert.equal(actions[1].pendingAgent, undefined);
-    assert.equal(actions[1].chatOnly, true);
+    assert.equal(actions[1].intent, "chat");
     assert.equal(actions[2].pendingAgent, true);
-    assert.equal(actions[2].pendingAction, "我停下手，问守卫：第二道门怎么开？");
+    assert.equal(actions[2].text, "我停下手，问守卫：第二道门怎么开？");
     assert.equal((await f.history()).pendingMessageIds.length, 1);
     const request = { roomId: f.roomId, clientRequestId: randomUUID() };
     const host = await f.service.continue(request, player);
@@ -1546,11 +1633,11 @@ test("一名队友更新待提交行动时不覆盖其他队友", async () => {
         hostSeen = true;
         return emit(args, "主持回应。");
       }
-      if (hostSeen) return emit(args, "SILENT");
+      if (hostSeen) return emit(args, null);
       const id = args.companion.id;
       const count = (counts.get(id) ?? 0) + 1;
       counts.set(id, count);
-      emit(args, `TURN\n${id === firstId ? "阿洛" : "艾琳"}第${count}条发言`);
+      emit(args, action(`${id === firstId ? "阿洛" : "艾琳"}第${count}条发言`));
     },
     false,
     true,
@@ -1568,27 +1655,16 @@ test("一名队友更新待提交行动时不覆盖其他队友", async () => {
     await f.idle();
     await f.send("@阿洛 再说一次");
     const messages = await f.idle();
-    const pending = messages.filter(
-      (message): message is Extract<ChatMessage, { kind: "assistant" }> =>
-        message.kind === "assistant" &&
-        Boolean(message.companionId) &&
-        message.pendingAgent === true,
-    );
+    const pending = messages
+      .filter(isCompanionMessage)
+      .filter((message) => message.intent === "action" && message.pendingAgent === true);
     assert.equal(pending.length, 2);
-    assert.equal(
-      pending.find((message) => message.companionId === firstId)?.pendingAction,
-      "阿洛第2条发言",
-    );
-    assert.equal(
-      pending.find((message) => message.companionId === second.id)?.pendingAction,
-      "艾琳第1条发言",
-    );
+    assert.equal(pending.find((message) => message.author.id === firstId)?.text, "阿洛第2条发言");
+    assert.equal(pending.find((message) => message.author.id === second.id)?.text, "艾琳第1条发言");
     assert.ok(
       messages.some(
         (message) =>
-          message.kind === "assistant" &&
-          message.companionId === firstId &&
-          message.chatOnly === true,
+          isCompanionMessage(message) && message.author.id === firstId && message.intent === "chat",
       ),
     );
     assert.equal((await f.history()).pendingMessageIds.length, 2);
@@ -1616,9 +1692,9 @@ test("队友先聊天再行动时拆成两条消息，仅新行动替换待提�
       hostSeen = true;
       return emit(args, "主持回应。");
     }
-    if (hostSeen) return emit(args, "SILENT");
-    if (responseIndex++ === 0) return emit(args, "TURN\n我检查门锁。");
-    emit(args, "TURN\n我推开窗户。", "先休息一会儿吧。");
+    if (hostSeen) return emit(args, null);
+    if (responseIndex++ === 0) return emit(args, action("我检查门锁。"));
+    emit(args, chat("先休息一会儿吧。"), action("我推开窗户。"));
   });
   try {
     await f.enable();
@@ -1627,21 +1703,17 @@ test("队友先聊天再行动时拆成两条消息，仅新行动替换待提�
     await f.idle();
     await f.send("@阿洛 再看看窗户");
     const messages = await f.idle();
-    const replies = messages.filter(
-      (message): message is Extract<ChatMessage, { kind: "assistant" }> =>
-        message.kind === "assistant" && Boolean(message.companionId),
-    );
+    const replies = messages.filter(isCompanionMessage);
     assert.equal(replies.length, 3);
     assert.equal(replies[0].pendingAgent, undefined);
-    assert.equal(replies[0].chatOnly, true);
+    assert.equal(replies[0].intent, "chat");
     assert.equal(replies[1].status, "complete");
-    assert.equal(replies[1].chatOnly, true);
-    assert.equal(companionDisplayText(replies[1]), "先休息一会儿吧。");
+    assert.equal(replies[1].intent, "chat");
+    assert.equal(chatText(replies[1]), "先休息一会儿吧。");
     assert.equal(replies[1].pendingAgent, undefined);
     assert.equal(replies[2].status, "complete");
-    assert.equal(replies[2].chatOnly, false);
-    assert.equal(companionDisplayText(replies[2]), "我推开窗户。");
-    assert.equal(replies[2].pendingAction, "我推开窗户。");
+    assert.equal(replies[2].intent, "action");
+    assert.equal(replies[2].text, "我推开窗户。");
     assert.equal(replies[2].pendingAgent, true);
     assert.equal((await f.history()).pendingMessageIds.length, 1);
     await f.service.continue({ roomId: f.roomId, clientRequestId: randomUUID() }, player);
@@ -1663,9 +1735,9 @@ test("手动提交按对话顺序把队友向 NPC 说的话交给主持", async 
   const f = await fixture(async (args) => {
     calls.push(args);
     if (args.companion) {
-      if (addressed) return emit(args, "SILENT");
+      if (addressed) return emit(args, null);
       addressed = true;
-      return emit(args, `TURN\n${speech}`);
+      return emit(args, action(speech));
     }
     emit(args, "石泽说明了报道中的疑点。");
   });
@@ -1675,14 +1747,10 @@ test("手动提交按对话顺序把队友向 NPC 说的话交给主持", async 
     await f.send("可以啊");
     await f.send("@阿洛 你有什么想法");
     const messages = await f.idle();
-    const teammate = messages.find(
-      (message): message is Extract<ChatMessage, { kind: "assistant" }> =>
-        message.kind === "assistant" && Boolean(message.companionId),
-    );
+    const teammate = messages.find(isCompanionMessage);
     assert.ok(teammate);
-    assert.equal(teammate.pendingAction, speech);
+    assert.equal(teammate.intent, "action");
     assert.equal(teammate.pendingAgent, true);
-    assert.equal(companionDisplayText(teammate), speech);
     assert.equal(chatText(teammate), speech);
     assert.equal((await f.history()).pendingMessageIds.length, 2);
     await f.service.continue({ roomId: f.roomId, clientRequestId: randomUUID() }, player);
@@ -1702,7 +1770,7 @@ test("自动提交时队友向 NPC 提问会触发主持回应一次", async () 
   const calls: Args[] = [];
   const f = await fixture(async (args) => {
     calls.push(args);
-    emit(args, args.companion ? "TURN\n守卫，门后有什么动静？" : "守卫说门后有脚步声。");
+    emit(args, args.companion ? action("守卫，门后有什么动静？") : "守卫说门后有脚步声。");
   });
   try {
     await f.enable();
@@ -1723,32 +1791,30 @@ test("队友重试后沉默不公开失败草稿；被点名后沉默明确失�
   const f = await fixture(async (args) => {
     calls.push(args);
     if (args.companion && !args.requireResponse) {
-      emitFailed(args, "SAY\n这段草稿未确认。");
-      emit(args, "SILENT", undefined, 1);
-    } else emit(args, args.companion ? "SILENT" : "场景暂时平静。");
+      emitModel(args, "这段草稿未确认。", "error");
+      emitModel(args, "", "stop", 1);
+    } else emit(args, args.companion ? null : "场景暂时平静。");
   });
   try {
     await f.enable();
     await f.send("看看周围");
-    const messages = await f.idle();
-    const quiet = messages.find((message) => message.kind === "assistant" && message.companionId);
-    assert.ok(quiet?.kind === "assistant" && quiet.internal);
-    assert.equal(chatText(quiet!), "");
-    await f.send("@阿洛 你有什么想法？");
-    const mentioned = (await f.idle()).filter(
-      (message): message is Extract<ChatMessage, { kind: "assistant" }> =>
-        message.kind === "assistant" && Boolean(message.companionId),
-    );
+    await f.idle();
+    const quiet = await f.service.getRun({ roomId: f.roomId, runId: calls[1]!.runId });
+    assert.ok(quiet.companionId && quiet.internal && quiet.status === "complete");
+    assert.ok(!("text" in quiet));
+    const source = await f.send("@阿洛 你有什么想法？");
+    await f.idle();
+    const mentioned = (await f.history()).runs.filter((run) => run.replyToMessageId === source.id);
     assert.equal(calls.length, 3);
     assert.ok(calls[2].companion);
     assert.equal(mentioned.at(-1)?.status, "failed");
-    assert.equal(chatText(mentioned.at(-1)!), "");
+    assert.ok(!("text" in mentioned.at(-1)!));
   } finally {
     await f.close();
   }
 });
 
-test("直接点名队友时立即公开思考状态", async () => {
+test("直接点名队友时立即公开思考状态，运行期间可读取实时幕后详情", async () => {
   let notifyEntered!: () => void;
   let release!: () => void;
   const entered = new Promise<void>((resolve) => {
@@ -1757,25 +1823,39 @@ test("直接点名队友时立即公开思考状态", async () => {
   const waiting = new Promise<void>((resolve) => {
     release = resolve;
   });
+  let companionRunId = "";
   const f = await fixture(async (args) => {
     if (args.companion) {
+      companionRunId = args.runId;
+      assert.equal(typeof args.onDetail, "function");
+      args.onDetail!({
+        id: "thinking:live",
+        kind: "thinking",
+        text: "先观察门口动静",
+        status: "running",
+      });
       notifyEntered();
       await waiting;
-      emit(args, "SAY\n我在听。");
+      emit(args, chat("我在听。"));
     } else emit(args, "主持回应。");
   });
   try {
     await f.enable();
     await f.send("@阿洛 你怎么看？");
     await entered;
-    const thinking = (await f.history()).messages.find(
-      (message) =>
-        message.kind === "assistant" &&
-        message.companionId &&
-        ["running", "queued"].includes(message.status),
+    const thinking = (await f.history()).runs.find(
+      (run) => run.companionId && ["running", "queued"].includes(run.status),
     );
-    assert.ok(thinking?.kind === "assistant");
+    assert.ok(thinking);
     assert.equal(thinking.internal, undefined);
+    assert.deepEqual(await f.service.details(f.roomId, companionRunId), [
+      {
+        id: "thinking:live",
+        kind: "thinking",
+        text: "先观察门口动静",
+        status: "running",
+      },
+    ]);
     release();
     const messages = await f.idle();
     assert.ok(messages.some((message) => chatText(message) === "我在听。"));
@@ -1785,182 +1865,126 @@ test("直接点名队友时立即公开思考状态", async () => {
   }
 });
 
-test("队友工具参数在调用完成前作为正文持续可见", async () => {
-  let notifyDraft!: () => void;
-  let release!: () => void;
-  const drafted = new Promise<void>((resolve) => {
-    notifyDraft = resolve;
-  });
-  const waiting = new Promise<void>((resolve) => {
-    release = resolve;
-  });
-  const f = await fixture(async (args) => {
-    if (!args.companion) return emit(args, "主持回应。");
-    const message = {
-      role: "assistant" as const,
-      content: [],
-      api: "test",
-      provider: "test",
-      model: "test",
-      usage: {
-        input: 10,
-        output: 5,
-        cacheRead: 0,
-        cacheWrite: 0,
-        totalTokens: 15,
-        cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
-      },
-      stopReason: "pending" as const,
-      timestamp: Date.now(),
-    };
-    args.onAgentEvent({ type: "message_start", messageIndex: 0, message });
-    args.onAgentEvent({ type: "text_start", messageIndex: 0, contentIndex: 0 });
-    args.onAgentEvent({
-      type: "text_delta",
-      messageIndex: 0,
-      contentIndex: 0,
-      delta: "<message chat>\n我在",
+test.each(["chat", "action"] as const)(
+  "队友的 %s 草稿保持私有，工具提交后立即公开完整消息",
+  async (intent) => {
+    const text = intent === "chat" ? "我在，跟紧我。" : "推开石门并迈进去";
+    let draftReady!: () => void;
+    let allowSubmit!: () => void;
+    let submitted!: () => void;
+    let allowFinish!: () => void;
+    const drafted = new Promise<void>((resolve) => (draftReady = resolve));
+    const beforeSubmit = new Promise<void>((resolve) => (allowSubmit = resolve));
+    const committed = new Promise<void>((resolve) => (submitted = resolve));
+    const beforeFinish = new Promise<void>((resolve) => (allowFinish = resolve));
+    let runMessageId = "";
+    let publicMessageId = "";
+    const calls: Args[] = [];
+    const f = await fixture(async (args) => {
+      calls.push(args);
+      if (!args.companion) return emit(args, "主持完成裁定。");
+      runMessageId = args.runId;
+      const message = modelMessage("", "pending");
+      args.onAgentEvent({ type: "message_start", messageIndex: 0, message });
+      args.onAgentEvent({ type: "text_start", messageIndex: 0, contentIndex: 0 });
+      args.onAgentEvent({
+        type: "text_delta",
+        messageIndex: 0,
+        contentIndex: 0,
+        delta: "尚未确认的草稿",
+      });
+      const draft = { operationId: randomUUID(), text, intent };
+      const toolCall = { type: "toolCall" as const, id: draft.operationId, name: "submit_message" };
+      args.onAgentEvent({
+        type: "toolcall_start",
+        messageIndex: 0,
+        contentIndex: 1,
+        toolCall: { ...toolCall, arguments: {} },
+      });
+      args.onAgentEvent({
+        type: "toolcall_delta",
+        messageIndex: 0,
+        contentIndex: 1,
+        toolCall: { ...toolCall, arguments: { text: "尚未确认的参数", intent } },
+      });
+      draftReady();
+      await beforeSubmit;
+      args.onAgentEvent({
+        type: "toolcall_end",
+        messageIndex: 0,
+        contentIndex: 1,
+        toolCall: { ...toolCall, arguments: { text, intent } },
+      });
+      publicMessageId = args.submitMessage!(draft).messageId;
+      assert.equal(args.submitMessage!(draft).messageId, publicMessageId);
+      submitted();
+      await beforeFinish;
+      args.onAgentEvent({
+        type: "message_end",
+        messageIndex: 0,
+        message: modelMessage("尚未确认的草稿"),
+      });
     });
-    notifyDraft();
-    await waiting;
-    const completedText = "<message chat>\n我在，跟紧我。\n</message>";
-    args.onAgentEvent({
-      type: "text_delta",
-      messageIndex: 0,
-      contentIndex: 0,
-      delta: "，跟紧我。\n</message>",
-    });
-    args.onAgentEvent({
-      type: "text_end",
-      messageIndex: 0,
-      contentIndex: 0,
-      content: completedText,
-    });
-    args.onAgentEvent({
-      type: "message_end",
-      messageIndex: 0,
-      message: { ...message, content: [{ type: "text", text: completedText }], stopReason: "stop" },
-    });
-  });
-  try {
-    await f.enable();
-    useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
-    await f.send("@阿洛 跟上来");
-    await drafted;
-    advanceTimersByTime(100);
-    const running = (await f.history()).messages.find(
-      (message) =>
-        message.kind === "assistant" &&
-        message.companionId &&
-        ["running", "queued"].includes(message.status),
-    );
-    assert.ok(running);
-    assert.equal(chatText(running), "我在");
-    useRealTimers();
-    release();
-    const completed = await f.idle();
-    assert.ok(completed.some((message) => chatText(message) === "我在，跟紧我。"));
-  } finally {
-    useRealTimers();
-    release();
-    await f.close();
-  }
-});
+    try {
+      const { companion } = await f.enable();
+      if (intent === "action") {
+        await f.service.setCompanionInitiative(f.roomId, companion!.id, {
+          level: "active",
+          prompt: "",
+        });
+      }
+      const source = await f.send(intent === "chat" ? "@阿洛 跟上来" : "试试把门推开");
+      await drafted;
+      const running = (await f.history()).runs.find((run) => run.id === runMessageId);
+      assert(running && running.status === "running");
+      assert.ok(!("text" in running));
+      if (intent === "chat") assert.equal(running.replyToMessageId, source.id);
+      assert.doesNotMatch(JSON.stringify(running), /尚未确认的草稿|尚未确认的参数/);
 
-test("队友可直接提交完整发言，intent 在完成前流式可见", async () => {
-  let notifyDraft!: () => void;
-  let release!: () => void;
-  const drafted = new Promise<void>((resolve) => {
-    notifyDraft = resolve;
-  });
-  const waiting = new Promise<void>((resolve) => {
-    release = resolve;
-  });
-  const calls: Args[] = [];
-  const f = await fixture(async (args) => {
-    calls.push(args);
-    if (!args.companion) return emit(args, "主持完成裁定。");
-    const message = {
-      role: "assistant" as const,
-      content: [],
-      api: "test",
-      provider: "test",
-      model: "test",
-      usage: {
-        input: 10,
-        output: 5,
-        cacheRead: 0,
-        cacheWrite: 0,
-        totalTokens: 15,
-        cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
-      },
-      stopReason: "pending" as const,
-      timestamp: Date.now(),
-    };
-    args.onAgentEvent({ type: "message_start", messageIndex: 0, message });
-    args.onAgentEvent({ type: "text_start", messageIndex: 0, contentIndex: 0 });
-    args.onAgentEvent({
-      type: "text_delta",
-      messageIndex: 0,
-      contentIndex: 0,
-      delta: "<message action>\n推开石门",
-    });
-    notifyDraft();
-    await waiting;
-    const completedText = "<message action>\n推开石门并迈进去\n</message>";
-    args.onAgentEvent({
-      type: "text_delta",
-      messageIndex: 0,
-      contentIndex: 0,
-      delta: "并迈进去\n</message>",
-    });
-    args.onAgentEvent({
-      type: "text_end",
-      messageIndex: 0,
-      contentIndex: 0,
-      content: completedText,
-    });
-    args.onAgentEvent({
-      type: "message_end",
-      messageIndex: 0,
-      message: { ...message, content: [{ type: "text", text: completedText }], stopReason: "stop" },
-    });
-  });
-  try {
-    await f.enable();
-    useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
-    await f.send("试试把门推开");
-    await drafted;
-    advanceTimersByTime(100);
-    const running = (await f.history()).messages.find(
-      (message): message is Extract<ChatMessage, { kind: "assistant" }> =>
-        message.kind === "assistant" && Boolean(message.companionId),
-    );
-    assert.ok(running);
-    assert.equal(running.internal, false);
-    assert.equal(companionDisplayText(running), "推开石门");
-    useRealTimers();
-    release();
-    const completed = await f.idle();
-    const reply = completed.find(
-      (message): message is Extract<ChatMessage, { kind: "assistant" }> =>
-        message.kind === "assistant" && Boolean(message.companionId),
-    );
-    assert.equal(companionDisplayText(reply!), "推开石门并迈进去");
-    assert.ok(calls.at(-1)?.text.includes("推开石门并迈进去"));
-  } finally {
-    useRealTimers();
-    release();
-    await f.close();
-  }
-});
+      allowSubmit();
+      await committed;
+      const afterSubmit = await f.history();
+      const reply = afterSubmit.messages.find((message) => message.id === publicMessageId);
+      assert(reply?.kind === "message" && reply.status === "complete");
+      assert.deepEqual(messageContent(reply), {
+        author: { kind: "companion", id: companion!.id, label: "阿洛" },
+        text,
+        intent,
+        mentions: [],
+      });
+      assert.equal(reply.replyToMessageId, running.replyToMessageId);
+      assert.equal(reply.sourceRunId, runMessageId);
+      assert.ok(!("agentMessages" in reply));
+      assert.equal(afterSubmit.runs.find((run) => run.id === runMessageId)?.status, "running");
+
+      allowFinish();
+      const completed = await f.idle();
+      const record = (await f.history()).runs.find((run) => run.id === runMessageId);
+      assert(record && record.status === "complete");
+      assert.equal(record.internal, true);
+      assert.ok(!("text" in record));
+      assert.equal(record.replyToMessageId, running.replyToMessageId);
+      assert.doesNotMatch(JSON.stringify(record), /尚未确认的草稿|尚未确认的参数/);
+      assert.equal(record.agentMessages[0]?.usage?.totalTokens, 15);
+      assert.equal(
+        completed.filter((message) => message.kind === "message" && message.text === text).length,
+        1,
+      );
+      if (intent === "action") assert.ok(calls.at(-1)?.text.includes(text));
+    } finally {
+      allowSubmit();
+      allowFinish();
+      await f.close();
+    }
+  },
+);
 
 test("多目标点名保存失败整条回滚，同请求重试后每名队友只回应一次", async () => {
   const calls: Args[] = [];
   const f = await fixture(
     async (args) => {
       calls.push(args);
-      emit(args, "SAY\n我听到了。");
+      emit(args, chat("我听到了。"));
     },
     false,
     true,
@@ -1975,7 +1999,7 @@ test("多目标点名保存失败整条回滚，同请求重试后每名队友�
     const requestId = randomUUID();
     const db = new SessionDatabase(join(f.sessions, f.roomId, "session.sqlite"));
     try {
-      db.sqlite.exec(`CREATE TRIGGER fail_second_reply BEFORE UPDATE ON chat_messages
+      db.sqlite.exec(`CREATE TRIGGER fail_second_reply BEFORE UPDATE ON chat_runs
         WHEN json_extract(new.data, '$.status') = 'queued'
           AND json_extract(new.data, '$.companionId') = '${second.id}'
         BEGIN SELECT RAISE(FAIL, 'second reply failure'); END;`);
@@ -1985,6 +2009,7 @@ test("多目标点名保存失败整条回滚，同请求重试后每名队友�
       );
       const rolledBack = await f.history();
       assert.deepEqual(rolledBack.messages, before.messages);
+      assert.deepEqual(rolledBack.runs, before.runs);
       assert.equal(rolledBack.cursor, before.cursor);
       assert.equal(calls.length, 0);
       assert.equal(db.all(db.query.selectFrom("chat_requests").selectAll()).length, 0);
@@ -1998,12 +2023,9 @@ test("多目标点名保存失败整条回滚，同请求重试后每名队友�
     assert.equal(calls.length, 2);
     assert.ok(calls.every((args) => args.companion));
     assert.ok(calls.every((args) => args.requireResponse));
-    const replies = messages.filter(
-      (message): message is Extract<ChatMessage, { kind: "assistant" }> =>
-        message.kind === "assistant" && Boolean(message.companionId),
-    );
+    const replies = messages.filter(isCompanionMessage);
     assert.equal(replies.length, 2);
-    assert.ok(replies.every((message) => !message.internal));
+    assert.ok(replies.every((message) => !("internal" in message)));
     assert.ok(replies.every((message) => message.replyToMessageId === source.id));
     assert.deepEqual((await f.history()).pendingMessageIds, []);
   } finally {
@@ -2022,7 +2044,9 @@ test("AI 自动点名保存失败不留下回应，旧请求不重跑，新消�
       if (calls.length === 1) await barrier;
       emit(
         args,
-        args.companion?.id === secondId ? "SAY\n我听到了。" : `SAY\n@${secondId} 你怎么看？`,
+        args.companion?.id === secondId
+          ? chat("我听到了。")
+          : chat(`[@艾琳](#mention/${secondId}) 你怎么看？`, secondId),
       );
     },
     false,
@@ -2039,15 +2063,16 @@ test("AI 自动点名保存失败不留下回应，旧请求不重跑，新消�
     const source = await f.send("@阿洛 开始讨论", true, requestId);
     const db = new SessionDatabase(join(f.sessions, f.roomId, "session.sqlite"));
     try {
-      db.sqlite.exec(`CREATE TRIGGER fail_automatic_reply BEFORE UPDATE ON chat_messages
+      db.sqlite.exec(`CREATE TRIGGER fail_automatic_reply BEFORE UPDATE ON chat_runs
         WHEN json_extract(new.data, '$.status') = 'queued'
           AND json_extract(new.data, '$.companionId') = '${secondId}'
         BEGIN SELECT RAISE(FAIL, 'automatic reply failure'); END;`);
       release();
       const messages = await f.idle();
-      const replies = messages.filter((message) => message.kind === "assistant");
-      assert.equal(replies.length, 1);
-      assert.equal(replies[0]!.status, "failed");
+      const runs = (await f.history()).runs;
+      assert.equal(runs.length, 1);
+      assert.equal(runs[0]!.status, "failed");
+      assert.ok(!messages.some(isAiMessage));
       assert.equal(calls.length, 1);
       db.sqlite.exec("DROP TRIGGER fail_automatic_reply");
       assert.equal((await f.send("@阿洛 开始讨论", true, requestId)).id, source.id);
@@ -2077,29 +2102,22 @@ test("真人发送新消息会中断队友思考，中断后不会自动提交�
       await new Promise<void>((resolve) =>
         args.signal.addEventListener("abort", () => resolve(), { once: true }),
       );
-      emit(args, "TURN\n不应该执行的行动");
-    } else emit(args, args.companion ? "SILENT" : "主持回应。");
+      emit(args, action("不应该执行的行动"));
+    } else emit(args, args.companion ? null : "主持回应。");
   });
   try {
     await f.enable();
     await f.send("向前走");
     await entered;
-    const thinking = (await f.history()).messages.find(
-      (message) =>
-        message.kind === "assistant" &&
-        message.companionId &&
-        ["running", "queued"].includes(message.status),
+    const thinking = (await f.history()).runs.find(
+      (run) => run.companionId && ["running", "queued"].includes(run.status),
     );
-    assert.ok(thinking?.kind === "assistant" && thinking.internal);
+    assert.ok(thinking && thinking.internal);
     await f.send("等一下，我先停步");
     const messages = await f.idle();
+    const runs = (await f.history()).runs;
     assert.equal(count, 4);
-    assert.ok(
-      messages.some(
-        (message) =>
-          message.kind === "assistant" && message.companionId && message.status === "cancelled",
-      ),
-    );
+    assert.ok(runs.some((run) => run.companionId && run.status === "cancelled"));
     assert.ok(!messages.some((message) => chatText(message).includes("不应该执行")));
   } finally {
     await f.close();
@@ -2132,12 +2150,12 @@ test.each([
           );
           onAbort();
           await abortBarrier;
-          emit(args, "TURN\n被中断的行动不应提交");
+          emit(args, action("被中断的行动不应提交"));
         } else if (!args.companion) {
           enterHost();
           emit(args, "主持处理玩家指令。");
           await hostBarrier;
-        } else emit(args, "SAY\n我继续回应原来的点名。");
+        } else emit(args, chat("我继续回应原来的点名。"));
       },
       false,
       true,
@@ -2155,18 +2173,18 @@ test.each([
     await f.service.setSubmissionMode(f.roomId, initial);
     const source = await f.send("@阿洛 @艾琳 先讨论一下", true);
     await entered;
-    const queued = (await f.history()).messages.find(
-      (message) => message.status === "queued" && message.replyToMessageId === source.id,
+    const queued = (await f.history()).runs.find(
+      (run) => run.status === "queued" && run.replyToMessageId === source.id,
     )!;
-    assert.equal(queued.kind === "assistant" && queued.companionId, second.id);
+    assert.equal(queued.companionId, second.id);
     const requestId = randomUUID();
     const sending = f.send("等一下，我先检查门锁", false, requestId);
     await aborted;
     if (initial !== mode) await f.service.setSubmissionMode(f.roomId, mode);
     releaseAbort();
     const command = await sending;
-    assert(command.kind === "player");
-    assert.equal(command.chatOnly, false);
+    assert(isPlayerMessage(command));
+    assert.equal(command.intent, "action");
     assert.equal(command.pendingAgent, mode === "manual" ? true : undefined);
     assert.equal((await f.send("等一下，我先检查门锁", false, requestId)).id, command.id);
     if (mode === "auto") {
@@ -2175,22 +2193,24 @@ test.each([
       assert.equal(calls[1]!.companion, undefined);
       assert(calls[1]!.text.includes(command.text));
       assert.equal(
-        (await f.service.get({ roomId: f.roomId, messageId: queued.id })).status,
+        (await f.service.getRun({ roomId: f.roomId, runId: queued.id })).status,
         "queued",
       );
       releaseHost();
     }
     const messages = await f.idle();
-    const interrupted = messages.find(
-      (message) => message.kind === "assistant" && message.companionId === first.id,
-    )!;
+    const runs = (await f.history()).runs;
+    const interrupted = runs.find((run) => run.companionId === first.id)!;
     assert.equal(interrupted.status, "cancelled");
-    assert.equal(messages.find((message) => message.id === queued.id)?.status, "complete");
+    assert.equal(
+      (await f.service.getRun({ roomId: f.roomId, runId: queued.id })).status,
+      "complete",
+    );
     assert(!messages.some((message) => chatText(message).includes("被中断的行动")));
     assert.equal(calls.filter((args) => !args.companion).length, mode === "auto" ? 1 : 0);
     assert.equal(calls[mode === "auto" ? 2 : 1]!.companion?.id, second.id);
     assert.equal(
-      messages.filter((message) => message.kind === "player" && message.text === command.text)
+      messages.filter((message) => isPlayerMessage(message) && message.text === command.text)
         .length,
       1,
     );
@@ -2210,7 +2230,7 @@ test("真人接管队友时保存失败会释放交接，原点名继续且同�
         await new Promise<void>((resolve) =>
           args.signal.addEventListener("abort", () => resolve(), { once: true }),
         );
-      } else emit(args, args.companion ? "SAY\n我继续回应点名。" : "主持处理玩家指令。");
+      } else emit(args, args.companion ? chat("我继续回应点名。") : "主持处理玩家指令。");
     },
     false,
     true,
@@ -2234,18 +2254,15 @@ test("真人接管队友时保存失败会释放交接，原点名继续且同�
       /player takeover failure/,
     );
     const messages = await f.idle();
+    const runs = (await f.history()).runs;
     assert(
       !messages.some(
-        (message) => message.kind === "player" && message.text === "等一下，我先检查门锁",
+        (message) => isPlayerMessage(message) && message.text === "等一下，我先检查门锁",
       ),
     );
     assert.equal(
-      messages.find(
-        (message) =>
-          message.kind === "assistant" &&
-          message.companionId === second.id &&
-          message.replyToMessageId === source.id,
-      )?.status,
+      runs.find((run) => run.companionId === second.id && run.replyToMessageId === source.id)
+        ?.status,
       "complete",
     );
     assert.equal(calls.length, 2);
@@ -2294,16 +2311,12 @@ test("真人接管等待队友停止时关闭冒险会释放交接，不保存�
   await assert.rejects(f.service.roomProjection(f.roomId, player), /冒险正在关闭/);
   release();
   await Promise.all([rejected, closing]);
-  const messages = (await f.history()).messages;
+  const settled = await f.history();
   assert.deepEqual(
-    messages.filter((message) => message.kind === "player").map((message) => message.id),
+    settled.messages.filter(isPlayerMessage).map((message) => message.id),
     [source.id],
   );
-  assert(
-    messages
-      .filter((message) => message.kind === "assistant")
-      .every((message) => message.status === "cancelled"),
-  );
+  assert(settled.runs.length > 0 && settled.runs.every((run) => run.status === "cancelled"));
 });
 
 test("队友启动准备失败留下明确终态，房间重开后的旧请求不自动重跑", async () => {
@@ -2312,7 +2325,7 @@ test("队友启动准备失败留下明确终态，房间重开后的旧请求�
   const f = await fixture(
     async (args) => {
       calls++;
-      emit(args, "SAY\n我在听。");
+      emit(args, chat("我在听。"));
     },
     false,
     false,
@@ -2325,7 +2338,8 @@ test("队友启动准备失败留下明确终态，房间重开后的旧请求�
     await f.enable();
     const requestId = randomUUID();
     const source = await f.send("@阿洛 在吗", true, requestId);
-    const failed = (await f.idle()).find((message) => message.kind === "assistant")!;
+    await f.idle();
+    const failed = (await f.history()).runs[0]!;
     assert.equal(failed.status, "failed");
     assert.ok(failed.error?.includes("无法启动队友响应"));
     assert.ok(!failed.error?.includes("private"));
@@ -2333,10 +2347,7 @@ test("队友启动准备失败留下明确终态，房间重开后的旧请求�
     modelReady = true;
     await f.service.closeRoom(f.roomId);
     assert.equal((await f.send("@阿洛 在吗", true, requestId)).id, source.id);
-    assert.equal(
-      (await f.service.get({ roomId: f.roomId, messageId: failed.id })).status,
-      "failed",
-    );
+    assert.equal((await f.service.getRun({ roomId: f.roomId, runId: failed.id })).status, "failed");
     assert.equal(calls, 0);
     await f.send("@阿洛 重新回应", true);
     await f.idle();
@@ -2354,27 +2365,25 @@ test("队友失败不公开内部内容，下一条消息启动独立新回合",
     if (args.companion && !valid) {
       throw new Error("模型输出不合法");
     }
-    emit(args, args.companion ? "SAY\n我在听。" : "主持回应。");
+    emit(args, args.companion ? chat("我在听。") : "主持回应。");
   });
   try {
     const settings = await f.enable();
     await f.send("@阿洛 在吗");
-    let messages = await f.idle();
-    const failed = messages.find((message) => message.kind === "assistant")!;
+    await f.idle();
+    const failed = (await f.history()).runs[0]!;
     assert.equal(failed.status, "failed");
-    assert.equal(chatText(failed), "");
+    assert.ok(!("text" in failed));
     valid = true;
     await f.send("@阿洛 再说说");
-    messages = await f.idle();
+    const messages = await f.idle();
     assert.equal(calls[1].companion?.id, settings.companion?.id);
     assert.equal(calls[1].companion?.personality, "谨慎，主动提醒同伴");
-    assert.equal(chatText(messages.find((message) => message.id === failed.id)!), "");
+    assert.ok(!("text" in (await f.service.getRun({ roomId: f.roomId, runId: failed.id }))));
     assert.ok(
       messages.some(
         (message) =>
-          message.kind === "assistant" &&
-          message.id !== failed.id &&
-          chatText(message) === "我在听。",
+          isCompanionMessage(message) && message.id !== failed.id && message.text === "我在听。",
       ),
     );
     await f.service.saveCompanion(f.roomId, settings.companion!.id, null, player);
@@ -2412,32 +2421,6 @@ test("保存的队友身份跨重开保持；不能接管真人角色", async ()
   }
 });
 
-test("按队友分段标签解析聊天、行动与沉默，忽略标签外文本", () => {
-  assert.deepEqual(
-    parseCompanionOutput(
-      "内部思考不公开\n<message chat>\n先别急\n</message>\n<message action>\n拉起陆川\n</message>",
-    ),
-    {
-      segments: [
-        { kind: "chat", text: "先别急" },
-        { kind: "action", text: "拉起陆川" },
-      ],
-      silent: false,
-      hasValidTag: true,
-    },
-  );
-  assert.deepEqual(parseCompanionOutput("<message silent>\n</message>"), {
-    segments: [],
-    silent: true,
-    hasValidTag: true,
-  });
-  assert.deepEqual(parseCompanionOutput("没有标签的自言自语"), {
-    segments: [],
-    silent: false,
-    hasValidTag: false,
-  });
-});
-
 test("队友上下文不注入平台推断的场景，也不附带幕后状态", async () => {
   const f = await fixture(async () => {}, true);
   try {
@@ -2465,10 +2448,10 @@ test.each(["player", "host", "automatic"] as const)(
       emit(
         args,
         args.companion
-          ? "SAY\n我在门口，只能先和你讨论。"
+          ? chat("我在门口，只能先和你讨论。")
           : source === "automatic"
             ? "你检查了眼前的房门。"
-            : `<message narrator>\n[@阿洛](#mention/${id})，门口情况如何？\n</message>`,
+            : chat(`[@阿洛](#mention/${id})，门口情况如何？`, id),
       );
     }, true);
     try {
@@ -2492,10 +2475,7 @@ test.each(["player", "host", "automatic"] as const)(
       assert.equal(calls.length, 0, "未点名的聊天不额外启动模型");
       await f.send(source === "player" ? "@阿洛 跟上来" : "询问门口的队友");
       const messages = await f.idle();
-      const reply = messages.find(
-        (message): message is Extract<ChatMessage, { kind: "assistant" }> =>
-          message.kind === "assistant" && Boolean(message.companionId),
-      );
+      const reply = messages.find(isCompanionMessage);
       assert.equal(calls.length, source === "player" ? 1 : 2);
       const args = calls.find((args) => args.companion)!;
       const input = JSON.parse(args.text.split("\n")[0]!);
@@ -2504,7 +2484,7 @@ test.each(["player", "host", "automatic"] as const)(
       assert.match(input.knowledgeGuidance, /玩家读到的其他场景描述不自动成为角色亲历/);
       assert.ok(!args.text.includes("另一队才知道的密室"));
       assert.equal(reply?.status, "complete");
-      assert.equal(reply?.internal, false);
+      assert.ok(reply?.text);
     } finally {
       await f.close();
     }
@@ -2531,7 +2511,7 @@ test("主持修改模组位置后队友依据公开叙事响应，不注入固�
         db.close();
       }
     }
-    emit(args, args.companion ? "SAY\n这里的空气不太对劲。" : "你们走进了密室。");
+    emit(args, args.companion ? chat("这里的空气不太对劲。") : "你们走进了密室。");
   }, true);
   try {
     await f.enable();
@@ -2657,7 +2637,7 @@ test("多名队友每轮各回应一次，行动逐个交主持裁定；移除�
   const f = await fixture(
     async (args) => {
       calls.push(args);
-      emit(args, args.companion ? "TURN\n我留意身后的动静。" : "主持裁定完成。");
+      emit(args, args.companion ? action("我留意身后的动静。") : "主持裁定完成。");
     },
     false,
     true,
@@ -2720,7 +2700,7 @@ test("停止一名队友会停止本轮剩余队友，不在后台继续自动�
     await f.service.saveCompanion(f.roomId, seat.id, { characterId: elin.id }, player);
     await f.send("看看前面");
     await entered;
-    const active = (await f.history()).messages.find((item) => item.status === "running")!;
+    const active = (await f.history()).runs.find((item) => item.status === "running")!;
     await f.service.cancel(f.roomId, active.id);
     await f.idle();
     assert.equal(calls.length, 2);
@@ -2793,7 +2773,7 @@ test("会话统计隔离主持与队友上下文，并汇总包括沉默队友�
           } else args.onAgentEvent(event);
         },
       },
-      args.companion ? "SILENT" : "门边有一道刮痕。",
+      args.companion ? null : "门边有一道刮痕。",
     );
   });
   try {
@@ -2830,7 +2810,7 @@ test("主持人与队友调用读取各自的压缩阈值，修改后下次调�
       role: args.companion ? "companion" : "host",
       threshold: args.compaction?.thresholdTokens,
     });
-    emit(args, args.companion ? "SILENT" : "门边有一道刮痕。");
+    emit(args, args.companion ? null : "门边有一道刮痕。");
   });
   try {
     await f.enable();
@@ -2859,7 +2839,7 @@ test("互动主动性保存在对应队友上，从下一次发言起生效", as
   const calls: Args[] = [];
   const f = await fixture(async (args) => {
     calls.push(args);
-    emit(args, args.companion ? "SAY\n我跟上。" : "主持回应。");
+    emit(args, args.companion ? chat("我跟上。") : "主持回应。");
   });
   try {
     const settings = await f.enable();
@@ -3015,9 +2995,9 @@ test("真人与队友混合批次准备失败后保留顺序和原始意图，�
   const f = await fixture(async (args) => {
     calls.push(args);
     if (args.companion) {
-      if (declared) return emit(args, "SILENT");
+      if (declared) return emit(args, null);
       declared = true;
-      return emit(args, "TURN\n队友检查门锁");
+      return emit(args, action("队友检查门锁"));
     }
     emit(args, "主持处理两个行动");
   });
@@ -3036,19 +3016,17 @@ test("真人与队友混合批次准备失败后保留顺序和原始意图，�
       /准备失败/,
     );
     start.mockRestore();
-    const failed = (await f.history()).messages
-      .filter((message) => message.kind === "assistant" && !message.companionId)
-      .at(-1)!;
-    assert(failed.kind === "assistant" && failed.inputBatch);
+    const failed = (await f.history()).runs.filter((run) => !run.companionId).at(-1)!;
+    assert(failed && failed.inputBatch);
     assert.equal(calls.filter((args) => !args.companion).length, 0);
     await assert.rejects(f.send("新的行动"), /先重试或放弃/);
     await f.service.resolveInput(
-      { roomId: f.roomId, messageId: failed.id, batchId: failed.inputBatch.id, action: "retry" },
+      { roomId: f.roomId, runId: failed.id, batchId: failed.inputBatch.id, action: "retry" },
       player,
     );
     await f.idle();
     await f.service.resolveInput(
-      { roomId: f.roomId, messageId: failed.id, batchId: failed.inputBatch.id, action: "retry" },
+      { roomId: f.roomId, runId: failed.id, batchId: failed.inputBatch.id, action: "retry" },
       player,
     );
     const hosts = calls.filter((args) => !args.companion);
@@ -3071,7 +3049,7 @@ for (const mode of ["manual", "auto"] as const) {
     const calls: Args[] = [];
     const f = await fixture(async (args) => {
       calls.push(args);
-      emit(args, args.companion ? "TURN\n我点燃火把并跟上。" : "你们进入洞口。");
+      emit(args, args.companion ? action("我点燃火把并跟上。") : "你们进入洞口。");
     });
     try {
       const { companion } = await f.enable();
@@ -3123,8 +3101,8 @@ test("活跃队友可以在连续裁定后主动推进，直到自己沉默", as
       args,
       args.companion
         ? ++turns <= 3
-          ? `TURN\n主动探索第 ${turns} 处线索`
-          : "SILENT"
+          ? action(`主动探索第 ${turns} 处线索`)
+          : null
         : "主持完成裁定。",
     );
   });
@@ -3144,13 +3122,13 @@ test("活跃队友可以在连续裁定后主动推进，直到自己沉默", as
   }
 });
 
-for (const response of ["SILENT", "error"] as const) {
+for (const response of ["silent", "error"] as const) {
   test(`积极队友${response === "error" ? "生成失败" : "沉默"}后仍将玩家行动交主持`, async () => {
     const calls: Args[] = [];
     const f = await fixture(async (args) => {
       calls.push(args);
       if (args.companion && response === "error") throw new Error("测试生成失败");
-      emit(args, args.companion ? response : "主持裁定。");
+      emit(args, args.companion ? null : "主持裁定。");
     });
     try {
       const { companion } = await f.enable();
@@ -3179,7 +3157,7 @@ test("多名积极队友补充完毕才统一裁定，单名凭据失败不丢�
   const f = await fixture(
     async (args) => {
       calls.push(args);
-      emit(args, args.companion ? `TURN\n${args.companion.id}准备照明` : "主持统一裁定。");
+      emit(args, args.companion ? action(`${args.companion.id}准备照明`) : "主持统一裁定。");
     },
     false,
     true,
@@ -3248,7 +3226,7 @@ test("停止玩家行动后的队友判断，保留待提交且不启动主持",
     await f.service.setSubmissionMode(f.roomId, "auto");
     const source = await f.send("侧身进入");
     await entered;
-    const active = (await f.history()).messages.find((item) => item.status === "running")!;
+    const active = (await f.history()).runs.find((item) => item.status === "running")!;
     await f.service.cancel(f.roomId, active.id);
     await f.idle();
     assert.equal(calls.length, 1);
@@ -3262,7 +3240,7 @@ test("模组分队不阻止积极队友参与公开行动交流", async () => {
   const calls: Args[] = [];
   const f = await fixture(async (args) => {
     calls.push(args);
-    emit(args, args.companion ? "SAY\n我留在这里，可以先商量怎么配合。" : "主持裁定。");
+    emit(args, args.companion ? chat("我留在这里，可以先商量怎么配合。") : "主持裁定。");
   }, true);
   try {
     const { companion } = await f.enable();
@@ -3294,7 +3272,7 @@ test("模组分队不阻止积极队友参与公开行动交流", async () => {
     assert.equal(context.scene, undefined);
     assert.ok(context.events.some((event: { id: string }) => event.id === source.id));
     const reply = messages.find(
-      (message) => message.kind === "assistant" && message.companionId === companion!.id,
+      (message) => isCompanionMessage(message) && message.author.id === companion!.id,
     )!;
     assert.match(chatText(reply), /可以先商量/);
   } finally {
@@ -3314,7 +3292,7 @@ test("自动提交模式下队友行动结束后转交主持期间保持 handoff
   let companionFinished = false;
   const f = await fixture(
     async (args) => {
-      emit(args, args.companion ? "TURN\n我先推开门观察情况。" : "主持完成裁定。");
+      emit(args, args.companion ? action("我先推开门观察情况。") : "主持完成裁定。");
       if (args.companion) companionFinished = true;
     },
     false,

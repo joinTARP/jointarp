@@ -2,12 +2,12 @@ import type { SessionEntry, SessionManager } from "@earendil-works/pi-coding-age
 
 import type { AgentContext, AgentContextBlock } from "../../shared/agent-context";
 import type { AgentDetail } from "../../shared/agent-details";
-import type { ChatMessage, PiMessageReference } from "../../shared/game";
+import type { AgentRun, PiMessageReference } from "../../shared/game";
 import { inputBatchCustomType, inputReceiptSchema, type ReceivedInput } from "./input-batch";
 import { PiSessionCache } from "./pi-session-cache";
 import { steeringBatchSchema, steeringCustomType, type ReceivedSteering } from "./steering-batch";
 
-type Assistant = Extract<ChatMessage, { kind: "assistant" }>;
+type Assistant = AgentRun;
 export const companionDecisionRetryType = "companion_decision_retry";
 export const companionDecisionRetryDetail: AgentDetail = {
   id: companionDecisionRetryType,

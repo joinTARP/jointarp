@@ -91,6 +91,7 @@ export async function createGameTools(
     () => withDatabase(room, async (db) => gameReadableFiles(db)),
   );
   const tools = filesystem.filter((tool) => tool.name !== "read");
+
   const grep = tools.find((tool) => tool.name === "grep")!;
   const search = grep.execute;
   grep.execute = async (id, params, ...rest) =>
@@ -232,4 +233,79 @@ export async function createGameTools(
   if (await withDatabase(room, async (db) => frozenModule(db).maps.length > 0))
     tools.push(...createMapTools((fn) => withDatabase(room, fn), signal));
   return tools;
+}
+
+type RunArgs = Parameters<import("../game/chat/types").Runtime["run"]>[0];
+export function createSubmitMessageTool(
+  args: RunArgs,
+  onSuccess?: (text: string) => void,
+): ToolDefinition<any, any, any> {
+  const common = {
+    text: Type.String({ minLength: 1, maxLength: 20000 }),
+    mentions: Type.Optional(Type.Array(Type.Object({ id: Type.String() }), { maxItems: 256 })),
+  };
+  const fields = {
+    text: z.string().trim().min(1).max(20000),
+    mentions: z
+      .array(z.object({ id: z.string().min(1) }))
+      .max(256)
+      .optional(),
+  };
+  const schema = args.companion
+    ? z.strictObject({ ...fields, intent: z.enum(["chat", "action"]) })
+    : z.strictObject({
+        ...fields,
+        speaker: z
+          .discriminatedUnion("kind", [
+            z.strictObject({ kind: z.literal("narrator") }),
+            z.strictObject({
+              kind: z.literal("npc"),
+              path: z.string().trim().min(1).max(1000),
+              name: z.string().trim().min(1).max(200).optional(),
+            }),
+          ])
+          .optional(),
+      });
+  return {
+    name: "submit_message",
+    exposure: "model-only",
+    label: "提交聊天消息",
+    executionMode: "sequential",
+    description:
+      "唯一公开发言入口。每次提交一条完整 Markdown 消息。点名用 mentions 数组，每项只填参与者 id。成功后不要重复发送。" +
+      (args.companion
+        ? "intent 必填，chat 交流，action 声明行动，点名视为交流。"
+        : "默认旁白。NPC 台词填写 speaker.kind=npc、角色文档 path 和可选公开 name。"),
+    parameters: Type.Object(
+      args.companion
+        ? {
+            intent: Type.Union([Type.Literal("chat"), Type.Literal("action")]),
+            mentions: common.mentions,
+            text: common.text,
+          }
+        : {
+            speaker: Type.Optional(
+              Type.Union([
+                Type.Object({ kind: Type.Literal("narrator") }),
+                Type.Object({
+                  kind: Type.Literal("npc"),
+                  path: Type.String(),
+                  name: Type.Optional(Type.String()),
+                }),
+              ]),
+            ),
+            mentions: common.mentions,
+            text: common.text,
+          },
+      { additionalProperties: false },
+    ),
+    execute: async (id, params) => {
+      args.signal.throwIfAborted();
+      if (!args.submitMessage || !id) throw new Error("当前无法提交消息");
+      const draft = schema.parse(params);
+      const result = args.submitMessage({ ...draft, operationId: args.runId + ":" + id });
+      onSuccess?.(draft.text);
+      return output({ committed: true, ...result });
+    },
+  };
 }

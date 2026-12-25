@@ -1,7 +1,8 @@
 import type {
+  AgentRun,
   ChatMessage,
-  SubmissionModeSnapshot,
   SteeringSnapshot,
+  SubmissionModeSnapshot,
 } from "@jointarp/core/shared/game";
 import { AutomaticSpeechTracker, type SpeechPart } from "@shared/speech-text";
 import {
@@ -20,6 +21,7 @@ import { roomConnection } from "./room-connection";
 
 export interface ChatLogActions {
   acceptMessage(message: ChatMessage): void;
+  acceptRun(run: AgentRun): void;
   acceptSteering(snapshot: SteeringSnapshot): void;
   confirmSubmissionMode(snapshot: SubmissionModeSnapshot): void;
   reportError(message: string): void;
@@ -32,7 +34,6 @@ interface ChatLogOptions {
   bottom: { current: boolean };
   onAssistantSettled?: () => void;
   onSpeechMessage?: (id: string, parts: SpeechPart[]) => void;
-  playerCharacterNames?: ReadonlySet<string>;
   playerCharacterPaths?: ReadonlySet<string>;
 }
 
@@ -43,7 +44,6 @@ export function useChatLog({
   bottom,
   onAssistantSettled,
   onSpeechMessage,
-  playerCharacterNames,
   playerCharacterPaths,
 }: ChatLogOptions) {
   const shared = roomConnection(client, roomId, localRoomModuleLoader);
@@ -56,9 +56,11 @@ export function useChatLog({
   const lifecycle = useRef<AbortController | null>(null);
   const historyLock = useRef(false);
   const handleMessage = useEffectEvent((tracker: AutomaticSpeechTracker, message: ChatMessage) => {
-    const spoken = tracker.takeParts(message, playerCharacterNames, playerCharacterPaths);
+    const spoken = tracker.takeParts(message, playerCharacterPaths);
     if (spoken) onSpeechMessage?.(message.id, spoken);
-    if (message.kind === "assistant" && message.status !== "running") onAssistantSettled?.();
+  });
+  const handleRun = useEffectEvent((run: AgentRun) => {
+    if (run.status !== "running") onAssistantSettled?.();
   });
 
   useEffect(() => {
@@ -74,9 +76,12 @@ export function useChatLog({
     };
     const off = shared.chat.subscribe(seed);
     const offChat = shared.onChat((event) => {
-      if (event.type !== "message") return;
-      if (!bottom.current) setUnread(true);
-      handleMessage(speechTracker, event.message);
+      if (event.type === "message") {
+        if (!bottom.current) setUnread(true);
+        handleMessage(speechTracker, event.message);
+      } else if (event.type === "run") {
+        handleRun(event.run);
+      }
     });
     seed();
     const release = shared.retain();
@@ -112,6 +117,8 @@ export function useChatLog({
   const clearUnread = useCallback(() => setUnread(false), []);
   return {
     messages: chatSnapshot.messages,
+    runs: chatSnapshot.runs,
+    streams: chatSnapshot.streams,
     timeline: chatSnapshot.timeline,
     submissionMode: chatSnapshot.submissionMode,
     chatActivity,
@@ -144,6 +151,7 @@ function useChatLogActions(
   "use memo";
   return {
     acceptMessage: (message) => shared.chat.acceptMessage(message),
+    acceptRun: (run) => shared.chat.acceptRun(run),
     acceptSteering: (snapshot) => shared.chat.acceptSteering(snapshot),
     confirmSubmissionMode: (mode) => shared.chat.confirmSubmissionMode(mode),
     reportError,
@@ -153,6 +161,8 @@ function useChatLogActions(
 
 function useChatSnapshot(shared: ReturnType<typeof roomConnection>) {
   const messages = useSyncExternalStore(shared.chat.subscribe, shared.chat.getMessagesSnapshot);
+  const runs = useSyncExternalStore(shared.chat.subscribe, shared.chat.getRunsSnapshot);
+  const streams = useSyncExternalStore(shared.chat.subscribe, shared.chat.getStreamsSnapshot);
   const timeline = useSyncExternalStore(shared.chat.subscribe, shared.chat.getTimelineSnapshot);
   const pendingMessageIds = useSyncExternalStore(
     shared.chat.subscribe,
@@ -181,6 +191,8 @@ function useChatSnapshot(shared: ReturnType<typeof roomConnection>) {
   const pendingIds = new Set(pendingMessageIds);
   return {
     messages,
+    runs,
+    streams,
     timeline,
     pendingIds,
     submissionMode,

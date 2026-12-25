@@ -14,26 +14,36 @@ const portrait: ModuleDocument = {
   valid: true,
 };
 
-const scripted: ChatMessage = {
-  id: "scripted",
+const messageBase = {
   roomId: "room",
   sequence: 1,
   revision: 0,
+  createdAt: "2026-10-06T00:00:00Z",
+  status: "complete" as const,
+};
+
+const scripted: Extract<ChatMessage, { kind: "scripted" }> = {
+  ...messageBase,
+  id: "scripted",
   kind: "scripted",
   senderId: "host",
   nickname: "陌生人",
-  createdAt: "2026-10-06T00:00:00Z",
-  status: "complete",
   text: "跟我走。",
   speakerPath: "人物/石启明",
 };
 
-function ai(text: string): ChatMessage {
+type PublicMessage = Extract<ChatMessage, { kind: "message" }>;
+
+function ai(author: PublicMessage["author"]): PublicMessage {
   return {
-    ...scripted,
-    kind: "assistant",
-    agentMessages: [{ role: "assistant", content: [{ type: "text", text }], stopReason: "stop" }],
-  } as unknown as ChatMessage;
+    ...messageBase,
+    id: "submitted",
+    kind: "message",
+    author,
+    text: scripted.text,
+    intent: "chat",
+    mentions: [],
+  };
 }
 
 test("AI 与预写发言按相同文档身份定位，别名和同名资料不影响关联", () => {
@@ -43,8 +53,25 @@ test("AI 与预写发言按相同文档身份定位，别名和同名资料不�
   assert.equal(resolve("人物/石启明.toml"), portrait);
   assert.equal(resolve("斗篷人"), undefined);
   assert.equal(resolve("人物/不存在"), undefined);
-  const message = ai('<message npc path="人物/石启明" name="陌生人">\n跟我走。');
+  const message = ai({ kind: "npc", id: "人物/石启明", label: "陌生人", path: "人物/石启明" });
+  assert.deepEqual(npcPortraitDocuments([message], [portrait, other]), [portrait]);
+  assert.deepEqual(npcPortraitDocuments([scripted], [portrait, other]), [portrait]);
   assert.deepEqual(npcPortraitDocuments([message, scripted], [portrait, other]), [portrait]);
+  assert.deepEqual(
+    npcPortraitDocuments([], [portrait, other], new Set(), [
+      {
+        id: "stream-npc",
+        roomId: "room",
+        runId: "run",
+        sourceRunId: "run",
+        author: { kind: "npc", id: "人物/石启明", label: "陌生人", path: "人物/石启明" },
+        text: "等等。",
+        intent: "chat",
+        createdAt: "2026-10-06T00:00:00Z",
+      },
+    ]),
+    [portrait],
+  );
 });
 
 test("只读取发言路径的公开投影，隐藏、无效和身份冲突的资料不能成为头像或入口", () => {
@@ -63,14 +90,18 @@ test("只读取发言路径的公开投影，隐藏、无效和身份冲突的�
   assert.deepEqual(npcPortraitDocuments([scripted], [hidden]), [hidden]);
   assert.deepEqual(npcPortraitDocuments([{ ...scripted, speakerPath: undefined }], [portrait]), []);
   assert.deepEqual(
-    npcPortraitDocuments([ai('<message npc name="斗篷人">\n跟我走。')], [portrait]),
+    npcPortraitDocuments([ai({ kind: "npc", id: "stranger", label: "斗篷人" })], [portrait]),
+    [],
+  );
+  assert.deepEqual(
+    npcPortraitDocuments([ai({ kind: "host", id: "agent", label: "斗篷人" })], [portrait]),
     [],
   );
   assert.deepEqual(
     npcPortraitDocuments(
-      [ai('<message npc path="人物/石启明" name="玩家">\n跟我走。')],
+      [ai({ kind: "npc", id: "人物/石启明", label: "玩家", path: "人物/石启明" })],
       [portrait],
-      new Set(["玩家"]),
+      new Set(["人物/石启明"]),
     ),
     [],
   );

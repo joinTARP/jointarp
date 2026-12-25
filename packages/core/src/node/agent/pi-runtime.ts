@@ -22,13 +22,9 @@ import {
 import { loadModuleMetadata } from "@jointarp/module/node/module-metadata";
 import { Type } from "typebox";
 
-import { chatText, publicAssistantText } from "../../shared/agent-message";
+import { chatText } from "../../shared/agent-message";
 import { resolveCompaction, type CompactionRole } from "../../shared/compaction-settings";
-import {
-  companionInstructions,
-  companionWithdrawalSchema,
-  parseCompanionOutput,
-} from "../../shared/companion";
+import { companionInstructions, companionWithdrawalSchema } from "../../shared/companion";
 import { diceOptionsSchema } from "../../shared/dice";
 import { messageSchema } from "../../shared/game";
 import {
@@ -40,7 +36,6 @@ import {
   resolveHostSystemPrompt,
 } from "../../shared/host-system-prompt";
 import { identityIdSchema } from "../../shared/identity";
-import { narrativeInstructions } from "../../shared/narrative";
 import type { Runtime } from "../game/chat/types";
 import { NoCompanionResponseError } from "../game/chat/types";
 import { gameFolderIndex } from "../sessions/game-state";
@@ -54,7 +49,7 @@ import { prepareCompanionInput } from "./companion-input";
 import { ContextSubscriptions } from "./context-subscriptions";
 import { AgentDetailsStream } from "./details-stream";
 import { createGameCompactionExtension } from "./game-compaction";
-import { createGameTools } from "./game-tools";
+import { createGameTools, createSubmitMessageTool } from "./game-tools";
 import { inputBatchCustomType, inputReceiptSchema } from "./input-batch";
 import { companionDecisionRetryDetail, companionDecisionRetryType, PiHistory } from "./pi-history";
 import { PiSessionCache } from "./pi-session-cache";
@@ -182,6 +177,7 @@ export async function readOpeningBackground(room: string): Promise<string> {
           .orderBy("sequence", "asc"),
       )
       .map((row) => messageSchema.parse(JSON.parse(row.data)))
+      .filter((message) => message.kind === "scripted")
       .map((message) => ({ speaker: message.nickname, text: chatText(message) }));
     return `## 已发生的开局背景\n以下内容仅用于理解冒险缘起，不代表当前位置或当前状态，不得重新播放或初始化。\n${JSON.stringify({ name: start.name, description: start.description, scripted })}`;
   } finally {
@@ -216,7 +212,6 @@ export function roomResources(
       `${resolveHostSystemPrompt(systemPrompt)}\n\n本局游戏工作区：${gameDirectory}。工具能力与使用要求见各工具定义。${folderIndex ? `\n\n${folderIndex}` : ""}`,
     getSystemPromptSource: () => undefined,
     getAppendSystemPrompt: () => [
-      narrativeInstructions,
       hostInputInstructions,
       ...(role === "host" ? [hostMentionInstructions] : []),
       ...(codemode ? [hostStateInstructions, hostPlayerControlInstructions] : []),
@@ -346,6 +341,7 @@ export function createPiRuntime(options: PiRuntimeOptions): Runtime {
           : (await createGameTools(room, signal)).filter(
               (tool) => !args.hostChat || ["read", "find", "grep", "ls"].includes(tool.name),
             );
+        if (args.submitMessage) moduleTools.push(createSubmitMessageTool(args));
         const subscriptions = new ContextSubscriptions(room, signal, args.companion?.id);
         if (subscriptions.enabled() && !args.hostChat) moduleTools.push(subscriptions.tool());
         const withSubscriptions = async (text: string) => {
@@ -501,11 +497,14 @@ export function createPiRuntime(options: PiRuntimeOptions): Runtime {
           retained = true;
           return;
         }
-        let publicStream = new PublicAgentStream(args.onAgentEvent);
+        const publicStreamOptions = {
+          text: false,
+          ...(args.submitMessage ? { toolNames: new Set(["submit_message"]) } : {}),
+        };
+        let publicStream = new PublicAgentStream(args.onAgentEvent, publicStreamOptions);
         let detailsStream = args.onDetail ? new AgentDetailsStream(args.onDetail) : null;
         let modelFailure: Error | undefined;
         let companionResponded = false;
-        let companionSilent = false;
         let abortTask: Promise<void> | undefined;
         const abort = () => {
           abortTask ??= session.abort();
@@ -516,7 +515,7 @@ export function createPiRuntime(options: PiRuntimeOptions): Runtime {
           if (
             event.type === "tool_execution_end" &&
             !event.isError &&
-            event.toolName === "companion_withdraw_action"
+            (event.toolName === "companion_withdraw_action" || event.toolName === "submit_message")
           )
             companionResponded = true;
           if (event.type === "message_end" && event.message.role === "assistant") {
@@ -526,11 +525,6 @@ export function createPiRuntime(options: PiRuntimeOptions): Runtime {
             modelFailure = failed
               ? new Error(event.message.errorMessage || "模型运行中断")
               : undefined;
-            if (args.companion && !failed) {
-              const parsed = parseCompanionOutput(publicAssistantText(event.message));
-              if (parsed.segments.length) companionResponded = true;
-              else if (parsed.silent) companionSilent = true;
-            }
           }
         });
         let reference = {
@@ -590,7 +584,7 @@ export function createPiRuntime(options: PiRuntimeOptions): Runtime {
             };
             // 原生写入已成功，才移动聊天投影并切换流的消息编号。
             args.onSteering?.({ batch, reference });
-            publicStream = new PublicAgentStream(args.onAgentEvent);
+            publicStream = new PublicAgentStream(args.onAgentEvent, publicStreamOptions);
             detailsStream = args.onDetail ? new AgentDetailsStream(args.onDetail) : null;
           }
           return id;
@@ -618,7 +612,7 @@ export function createPiRuntime(options: PiRuntimeOptions): Runtime {
                 customType: inputBatchCustomType,
                 content: await appendTurnContext(args.text, true),
                 display: false,
-                details: { batchId: args.inputBatch.id, messageId: args.messageId },
+                details: { batchId: args.inputBatch.id, runId: args.runId },
               },
               { triggerTurn: true },
             );
@@ -633,16 +627,14 @@ export function createPiRuntime(options: PiRuntimeOptions): Runtime {
           signal.throwIfAborted();
           if (failure) throw failure;
           if (modelFailure) throw modelFailure;
-          if (args.companion && !companionResponded && (args.requireResponse || !companionSilent)) {
-            // 空输出、无标签文本或被点名时沉默不是有效决定；在原会话补问一次，不重跑已完成的工具。
+          if (args.companion && args.requireResponse && !companionResponded) {
+            // 没有提交消息时补问一次，不重跑已完成的工具。
             manager.appendCustomEntry(companionDecisionRetryType);
             args.onHistory?.({ ...reference, afterEntryId: manager.getLeafId() });
             args.onDetail?.({ ...companionDecisionRetryDetail });
             await session.prompt(
               await withSubscriptions(
-                args.requireResponse
-                  ? "你被明确点名了。请按分段协议输出 <message chat> 或 <message action> 回应刚才 trigger 中的消息，或在确需撤回自己待提交行动时调用 companion_withdraw_action；不要保持沉默。"
-                  : "本轮尚未收到有效决定。需要发言或行动时按分段协议输出 <message chat> 或 <message action>；需要撤回自己待提交的行动时调用 companion_withdraw_action；没有新的贡献时输出 <message silent>，无需说明原因。",
+                "你被明确点名了。请调用 submit_message 回应 trigger，或按需调用 companion_withdraw_action。",
               ),
               { expandPromptTemplates: false },
             );

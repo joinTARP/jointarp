@@ -1,14 +1,12 @@
 import type { AssistantMessage } from "@earendil-works/pi-ai";
 
-import { companionPlainText, parseCompanionOutput, type CompanionSegment } from "./companion";
 import {
   publicAssistantSchema,
+  type AgentRun,
   type ChatEvent,
   type ChatMessage,
   type PublicAgentEvent,
 } from "./game";
-import { parseMentionRefs } from "./mentions";
-import { parseNarrative } from "./narrative";
 
 /** 严格公开投影：只传递正文和显式允许的工具，不传递思考、签名或供应商私有字段。 */
 export function publicAssistant(
@@ -41,40 +39,9 @@ export function publicAssistantText(message: AssistantMessage): string {
   return text;
 }
 
-export function companionSegments(messages: readonly AssistantMessage[]): CompanionSegment[] {
-  return messages.flatMap((message) => parseCompanionOutput(publicAssistantText(message)).segments);
-}
-
-/** 按正文分段解析身份链接，保持聊天与行动各自的点名边界。 */
-export function companionMentionRefs(messages: readonly AssistantMessage[]): unknown[] {
-  return companionSegments(messages).flatMap((segment) =>
-    parseMentionRefs(companionPlainText(segment.text)),
-  );
-}
-
-/** 失败请求可以保留供诊断，但不作为成功回合的发言、行动或点名来源。 */
-export function successfulAgentMessages(messages: readonly AssistantMessage[]) {
-  return messages.filter((item) => item.stopReason !== "error" && item.stopReason !== "aborted");
-}
-
-/** 完成后只展示确认内容；运行、失败或停止时保留已经流出的草稿。 */
-export function visibleAgentMessages(message: Extract<ChatMessage, { kind: "assistant" }>) {
-  return message.status === "complete"
-    ? successfulAgentMessages(message.agentMessages)
-    : message.agentMessages;
-}
-
-/** 队友的玩家可见正文：纯聊天和提交行动均按原话显示。 */
-export function companionDisplayText(message: Extract<ChatMessage, { kind: "assistant" }>) {
-  return companionSegments(visibleAgentMessages(message))
-    .map((segment) => segment.text)
-    .filter(Boolean)
-    .join("\n\n");
-}
-
 export function chatText(message: ChatMessage): string {
-  if (message.kind === "player" || message.kind === "scripted") return message.text;
-  if (message.kind === "assistant" && message.companionId) return companionDisplayText(message);
+  if (message.kind === "message" || message.kind === "scripted") return message.text;
+
   if (message.kind === "card") {
     if (message.card.type === "ready")
       return message.status === "complete" ? "已准备" : "准备好了吗？";
@@ -90,14 +57,7 @@ export function chatText(message: ChatMessage): string {
   }
   if (message.kind === "dice")
     return `${message.dice.expression}: ${message.dice.total ?? "等待掷骰"}`;
-  return visibleAgentMessages(message)
-    .map((item) => {
-      const text = publicAssistantText(item);
-      return parseNarrative(text)
-        .map((part) => (part.kind === "npc" ? `${part.name || "NPC"}：${part.text}` : part.text))
-        .join("\n\n");
-    })
-    .join("\n\n");
+  return "";
 }
 
 export function applyAgentParts(
@@ -152,33 +112,24 @@ export function applyAgentParts(
 }
 
 export function applyChatEvent(messages: ChatMessage[], event: ChatEvent): ChatMessage[] {
-  if (event.type === "mode" || event.type === "steering") return messages;
-  const id = event.type === "message" ? event.message.id : event.messageId;
+  if (event.type !== "message") return messages;
+  const id = event.message.id;
   const existing = messages.find((message) => message.id === id);
-  if (event.type === "message") {
-    if (existing && existing.revision > event.message.revision) return messages;
-    return [...messages.filter((message) => message.id !== id), event.message].sort(
-      (a, b) => a.sequence - b.sequence,
-    );
-  }
-  const updated = applyAgentEvent(existing, event);
-  if (updated === existing) return messages;
-  return messages.map((message) => (message.id === id ? updated : message));
+  if (existing && existing.revision > event.message.revision) return messages;
+  return [...messages.filter((message) => message.id !== id), event.message].sort(
+    (a, b) => a.sequence - b.sequence,
+  );
 }
 
-/** 已有消息索引的调用方直接传入目标，复用版本和回合校验。 */
-export function applyAgentEvent(
-  existing: ChatMessage | undefined,
+/** 已有运行记录索引的调用方直接传入目标，复用版本和回合校验。 */
+export function applyRunEvent(
+  existing: AgentRun | undefined,
   event: Extract<ChatEvent, { type: "agent" }>,
-): ChatMessage {
-  if (!existing) throw new Error("需要读取消息快照");
+): AgentRun {
+  if (!existing) throw new Error("需要读取运行快照");
   if (event.revision <= existing.revision) return existing;
-  if (
-    existing.kind !== "assistant" ||
-    existing.attemptId !== event.attemptId ||
-    event.revision !== existing.revision + 1
-  )
-    throw new Error("需要同步消息快照");
+  if (existing.attemptId !== event.attemptId || event.revision !== existing.revision + 1)
+    throw new Error("需要同步运行快照");
   return {
     ...existing,
     revision: event.revision,

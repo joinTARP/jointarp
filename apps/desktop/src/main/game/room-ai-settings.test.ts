@@ -94,7 +94,7 @@ it("房间独立选择并持久化模型，聊天使用各自模型，应用默�
           if (args.inputBatch)
             args.onInputReceived?.({
               batchId: args.inputBatch.id,
-              messageId: args.messageId,
+              runId: args.runId,
               reference: { sessionId: randomUUID(), beforeEntryId: null, afterEntryId: "input" },
             });
           if (seen.length < 2) {
@@ -141,7 +141,7 @@ it("房间独立选择并持久化模型，聊天使用各自模型，应用默�
     );
     await waitFor(async () => {
       const history = await chat!.history({ roomId: a.id, limit: 50 });
-      assert.ok(history.messages.find((message) => message.status === "failed")?.id);
+      assert.ok(history.runs.find((run) => run.status === "failed")?.id);
     });
     await store.select(a.id, provider, models[1].id);
     await chat.send(

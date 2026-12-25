@@ -322,14 +322,19 @@ export class PlaytestService {
       messages: history.messages.map((message) => ({
         id: message.id,
         sequence: message.sequence,
-        nickname: message.nickname,
+        nickname: message.kind === "message" ? message.author.label : message.nickname,
         kind: message.kind,
         status: message.status,
         text: chatText(message),
         error: message.error,
         ...(message.kind === "dice" ? { dice: message.dice } : {}),
-        ...(message.kind === "assistant"
-          ? { companionId: message.companionId, pendingAction: message.pendingAction }
+        ...(message.kind === "message"
+          ? {
+              author: message.author,
+              intent: message.intent,
+              mentions: message.mentions,
+              pendingAgent: message.pendingAgent,
+            }
           : {}),
       })),
       hasMore: history.hasMore,

@@ -1,9 +1,10 @@
 import type {
+  AgentRun,
   ChatMessage,
   Player,
   SendInput,
-  SubmissionMode,
   SteeringSnapshot,
+  SubmissionMode,
 } from "@jointarp/core/shared/game";
 import { parseMentionRefs } from "@jointarp/core/shared/mentions";
 import type { ChatActivitySnapshot } from "@jointarp/core/shared/room-state";
@@ -32,6 +33,7 @@ interface ChatComposerOptions {
   mentions: readonly MentionCandidate[];
   log: {
     messages: readonly ChatMessage[];
+    runs: readonly AgentRun[];
     submissionMode: SubmissionMode;
     steering: SteeringSnapshot;
     isHost: boolean;
@@ -57,7 +59,8 @@ export function useChatComposer({
   onOpenRoomSettings,
   onSent: scrollToBottom,
 }: ChatComposerOptions) {
-  const { messages, submissionMode, pendingIds, actions, steering, isHost, chatActivity } = log;
+  const { messages, runs, submissionMode, pendingIds, actions, steering, isHost, chatActivity } =
+    log;
   const { reportError } = actions;
   const [draft, setDraft] = useState<MentionDraft>([]);
   const visibleDraft = draftText(draft);
@@ -138,7 +141,7 @@ export function useChatComposer({
           ? `${activeMessage.nickname} 正在思考，你可以插话`
           : "主持人正在回应"
         : "";
-  const lastAssistant = messages.filter((message) => message.kind === "assistant").at(-1);
+  const lastAssistant = runs.filter((run) => !run.companionId).at(-1);
   const openingInterrupted = Boolean(
     ready &&
     !hostReady &&
@@ -150,7 +153,6 @@ export function useChatComposer({
         message.status === "running",
     ) &&
     lastAssistant &&
-    !lastAssistant.companionId &&
     ["failed", "interrupted", "cancelled"].includes(lastAssistant.status),
   );
   const canContinueOpening = isHost && openingInterrupted;
@@ -381,7 +383,7 @@ export function useChatComposer({
           );
           if (signal?.aborted) return;
           continueRequest.current = null;
-          actions.acceptMessage(host);
+          actions.acceptRun(host);
           scrollToBottom();
         } catch (reason) {
           if (signal?.aborted) return;
@@ -404,11 +406,11 @@ export function useChatComposer({
     return withCleanup(
       async () => {
         try {
-          const message = await client.chat.resolveInput(
+          const run = await client.chat.resolveInput(
             { roomId, ...pendingInput, action },
             { signal },
           );
-          if (!signal?.aborted) actions.acceptMessage(message);
+          if (!signal?.aborted) actions.acceptRun(run);
         } catch (reason) {
           if (!signal?.aborted) reportError(`处理未送达行动失败：${errorMessage(reason)}`);
         }
@@ -442,16 +444,16 @@ export function useChatComposer({
     );
   };
 
-  const actOnRun = async (messageId: string) => {
+  const actOnRun = async (runId: string) => {
     if (!isHost || runLock.current) return;
     runLock.current = true;
-    setPendingRun(messageId);
+    setPendingRun(runId);
     reportError("");
     const signal = actions.requestSignal();
     return withCleanup(
       async () => {
         try {
-          await client.agent.cancel({ roomId, messageId }, { signal });
+          await client.agent.cancel({ roomId, runId }, { signal });
         } catch (reason) {
           if (signal?.aborted) return;
           reportError(`停止失败：${errorMessage(reason)}`);

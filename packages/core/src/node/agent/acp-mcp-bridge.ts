@@ -112,7 +112,10 @@ export class AcpMcpBridge {
         return;
       }
       const result = await this.options.onCall({
-        id: randomUUID(),
+        id:
+          name === "submit_message" && body.id != null
+            ? "rpc:" + JSON.stringify(body.id)
+            : randomUUID(),
         name,
         arguments: body.params?.arguments ?? {},
       });

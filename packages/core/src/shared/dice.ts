@@ -35,7 +35,7 @@ export const diceOptionsSchema = z.object({
 });
 export type DiceOptions = z.infer<typeof diceOptionsSchema>;
 export const diceDataSchema = diceOptionsSchema.extend({
-  sourceMessageId: z.string().uuid().optional(),
+  sourceRunId: z.string().uuid().optional(),
   sourceAttemptId: z.string().uuid().optional(),
   afterMessageIndex: z.number().int().min(-1).optional(),
   targetNickname: z.string().optional(),

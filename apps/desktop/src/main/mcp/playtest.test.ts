@@ -33,7 +33,7 @@ async function fixture(run?: Runtime["run"]) {
           if (args.inputBatch)
             args.onInputReceived?.({
               batchId: args.inputBatch.id,
-              messageId: args.messageId,
+              runId: args.runId,
               reference: {
                 sessionId: randomUUID(),
                 beforeEntryId: null,
@@ -59,12 +59,22 @@ async function fixture(run?: Runtime["run"]) {
               db.close();
             }
           }
-          const message = args.companion
-            ? fauxAssistantMessage("<message action>\n检查现场\n</message>")
-            : fauxAssistantMessage(
-                `检查成功，生命减少一点。[@向导](#mention/${args.mentionTargets?.find((target) => target.kind === "companion")?.id})`,
-              );
+          const draft = args.companion
+            ? { text: "检查现场", intent: "action" as const }
+            : { text: "检查成功，生命减少一点。", intent: "chat" as const };
+          const guide = args.mentionTargets?.find((target) => target.kind === "companion");
+          args.submitMessage!({
+            operationId: randomUUID(),
+            ...draft,
+            ...(!args.companion && guide ? { mentions: [{ id: guide.id, label: "向导" }] } : {}),
+          });
+          const completion = fauxAssistantMessage("内部核对记录");
+          const message = {
+            ...completion,
+            usage: { ...completion.usage, input: 10, output: 2, totalTokens: 12 },
+          };
           args.onAgentEvent({ type: "message_start", messageIndex: 0, message });
+          args.onAgentEvent({ type: "message_end", messageIndex: 0, message });
         }),
     },
     async () => ({ config: { provider: "test", model: "test" } }),
@@ -130,6 +140,51 @@ test("临时局使用真实初始值与公式，按次数完成队友行动和�
   assert.equal(result.steps[0].after[0].values?.hp, 2);
   assert.equal(result.documents[0].values?.hp, 1);
   assert.ok(result.messages.some((message) => message.text.includes("检查成功")));
+  assert.ok(result.messages.every((message) => !message.text.includes("内部核对记录")));
+  const history = await f.chat.history({ roomId, limit: 100 });
+  const published = history.messages
+    .filter((message) => message.kind === "message")
+    .filter((message) => message.author.kind !== "player");
+  assert.deepEqual(
+    published.map(({ author, text, intent }) => [author.kind, text, intent]),
+    [
+      ["companion", "检查现场", "action"],
+      ["host", "检查成功，生命减少一点。", "chat"],
+      ["companion", "检查现场", "action"],
+      ["host", "检查成功，生命减少一点。", "chat"],
+    ],
+  );
+  const runs = history.runs;
+  assert.equal(runs.length, 4);
+  for (const run of runs) {
+    assert.equal(run.status, "complete");
+    assert.equal(run.internal, true);
+    assert.ok(!("text" in run));
+    assert.equal(run.agentMessages[0]?.usage.totalTokens, 12);
+    assert.ok(
+      run.agentMessages.every((item) => item.content.every((part) => part.type !== "text")),
+    );
+  }
+  for (const message of published) {
+    for (const field of [
+      "senderId",
+      "nickname",
+      "chatOnly",
+      "companionId",
+      "pendingAction",
+      "agentMessages",
+      "attemptId",
+      "internal",
+      "publicMessage",
+    ]) {
+      assert.ok(!Object.hasOwn(message, field), `公开消息不包含 ${field}`);
+    }
+    assert.ok(Array.isArray(message.mentions));
+    const run = runs.find((item) => item.id === message.sourceRunId);
+    assert.ok(run);
+    assert.equal(message.runId, run.runId);
+    assert.equal(message.replyToMessageId, run.replyToMessageId);
+  }
   assert.equal(
     (await f.chat.roomProjection(roomId, { id: "tester", nickname: "旁观者" })).sections.launch
       ?.room.opening,
@@ -230,11 +285,9 @@ test("多队友跨单步继续轮换，全员不提交行动时停止而不额�
   const f = await fixture(async (args) => {
     assert.ok(args.companion);
     called.push(args.companion.id);
-    args.onAgentEvent({
-      type: "message_start",
-      messageIndex: 0,
-      message: fauxAssistantMessage("<message silent>\n</message>"),
-    });
+    const message = fauxAssistantMessage("本轮没有需要提交的消息。");
+    args.onAgentEvent({ type: "message_start", messageIndex: 0, message });
+    args.onAgentEvent({ type: "message_end", messageIndex: 0, message });
   });
   const { roomId } = await f.service.create({
     ...f.input,
@@ -248,7 +301,24 @@ test("多队友跨单步继续轮换，全员不提交行动时停止而不额�
   await f.service.run(roomId, 10, 30);
   await waitFor(async () => assert.equal((await f.service.inspect(roomId)).status, "waiting"));
   assert.deepEqual(called, [called[0], called[1], called[0], called[1]]);
-  assert.equal((await f.service.inspect(roomId)).steps.length, 4);
+  const inspected = await f.service.inspect(roomId);
+  assert.equal(inspected.steps.length, 4);
+  const history = await f.chat.history({ roomId, limit: 100 });
+  assert.ok(
+    history.messages.every(
+      (message) => message.kind !== "message" || message.author.kind !== "companion",
+    ),
+  );
+  assert.equal(history.runs.length, 0);
+  const runs = await Promise.all(
+    inspected.steps.map((step) => f.chat.getRun({ roomId, runId: step.messageId })),
+  );
+  assert.equal(runs.length, 4);
+  for (const run of runs) {
+    assert.equal(run.status, "complete");
+    assert.equal(run.internal, true);
+    assert.ok(!("text" in run));
+  }
 });
 
 test("MCP 默认关闭，启停和应用重启后连接信息稳定，状态不暴露令牌且复制由主进程完成", async () => {

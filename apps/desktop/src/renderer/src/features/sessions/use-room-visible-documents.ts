@@ -1,4 +1,4 @@
-import type { ChatMessage } from "@jointarp/core/shared/game";
+import type { ChatMessage, StreamingMessage } from "@jointarp/core/shared/game";
 import { documentIdentity } from "@jointarp/module/document-path";
 import type { ModuleDocument } from "@shared/desktop-api";
 import { keepPreviousData, useQueries } from "@tanstack/react-query";
@@ -87,9 +87,10 @@ export function useRoomNpcDocuments(
   roomId: string,
   messages: readonly ChatMessage[],
   documents: readonly ModuleDocument[],
-  playerNames: ReadonlySet<string>,
+  playerPaths: ReadonlySet<string>,
+  streams: readonly StreamingMessage[] = [],
 ) {
-  const selected = npcPortraitDocuments(messages, documents, playerNames);
+  const selected = npcPortraitDocuments(messages, documents, playerPaths, streams);
   const visible = useRoomVisibleDocuments(roomId, selected);
   return visible.filter((document) => document.visible !== false);
 }

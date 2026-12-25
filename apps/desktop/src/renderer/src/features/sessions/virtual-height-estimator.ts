@@ -17,8 +17,10 @@ const limits: Record<HeightBucket, readonly [number, number]> = {
 };
 
 function bucketFor(entry: ChatTimelineEntry): HeightBucket {
-  if (entry.message.kind === "dice") return "dice";
-  if (entry.message.kind === "card") return "card";
+  if (entry.kind === "message") {
+    if (entry.message.kind === "dice") return "dice";
+    if (entry.message.kind === "card") return "card";
+  }
   return entry.grouped ? "grouped" : "text";
 }
 

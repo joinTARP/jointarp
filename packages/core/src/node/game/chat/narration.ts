@@ -3,7 +3,7 @@ import { randomUUID } from "node:crypto";
 import { sameDocumentIdentity } from "@jointarp/module/document-path";
 import { emptyFlowRun, preludeNarration } from "@jointarp/module/flow";
 
-import { messageSchema, type ChatMessage } from "../../../shared/game";
+import { agentRunSchema, messageSchema, type ChatMessage } from "../../../shared/game";
 import { narrationLines, startNarrationBeats } from "../../../shared/narration";
 import { readCharacters } from "../../sessions/character-db";
 import { readLaunchConfig, readLaunchRoom, saveLaunchRoom } from "../../sessions/launch-db";
@@ -292,15 +292,12 @@ export class ChatNarration {
     const room = readLaunchRoom(state.db);
     if (room.opening !== "running") return false;
     if (launchStart(state.db).opening.mode !== "scripted") return false;
-    if (!room.openingMessageId) return true;
+    if (!room.openingRunId) return true;
     const row = state.db.get(
-      state.db.query
-        .selectFrom("chat_messages")
-        .select("data")
-        .where("id", "=", room.openingMessageId),
+      state.db.query.selectFrom("chat_runs").select("data").where("id", "=", room.openingRunId),
     );
     if (!row) return false;
-    return messageSchema.parse(JSON.parse(row.data)).status === "complete";
+    return agentRunSchema.parse(JSON.parse(row.data)).status === "complete";
   }
 
   kickNarration(state: RoomState, roomId: string) {

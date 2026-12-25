@@ -7,7 +7,7 @@ import { join } from "node:path";
 
 import type { AssistantMessage } from "@earendil-works/pi-ai";
 
-import type { ChatMessage, PiMessageReference } from "../../shared/game";
+import type { AgentRun, PiMessageReference } from "../../shared/game";
 import { PiHistory } from "./pi-history";
 import { PiSessionCache } from "./pi-session-cache";
 
@@ -33,19 +33,16 @@ function assistant(id: string, text = "幕后推理"): AssistantMessage {
     ],
   };
 }
-function message(
-  pi: PiMessageReference,
-  companionId?: string,
-): Extract<ChatMessage, { kind: "assistant" }> {
+function runRecord(pi: PiMessageReference, companionId?: string): AgentRun {
   return {
     id: randomUUID(),
     roomId: randomUUID(),
     sequence: 1,
     revision: 1,
+    anchorSequence: 0,
     senderId: "agent",
     nickname: "主持人",
     createdAt: new Date().toISOString(),
-    kind: "assistant",
     status: "complete",
     agentMessages: [],
     pi,
@@ -70,7 +67,7 @@ test("原生范围保留多步工具结果与压缩前详情，恢复未完成�
   const f = await fixture();
   const beforeEntryId = f.manager.getLeafId();
   const first = f.manager.appendMessage(assistant("tool", "压缩前的推理"));
-  const completed = message({
+  const completed = runRecord({
     sessionId: f.manager.getSessionId(),
     beforeEntryId,
     afterEntryId: first,
@@ -88,7 +85,7 @@ test("原生范围保留多步工具结果与压缩前详情，恢复未完成�
     ],
   });
   f.manager.appendCompaction("早期内容摘要", first, 1000);
-  const pending = message({
+  const pending = runRecord({
     sessionId: f.manager.getSessionId(),
     beforeEntryId: first,
     afterEntryId: first,
@@ -115,7 +112,7 @@ test("原生范围保留多步工具结果与压缩前详情，恢复未完成�
 test("会话文件被替换时不误认同名条目，主持与队友范围独立，损坏边界不串到其他消息", async () => {
   const f = await fixture();
   const end = f.manager.appendMessage(assistant("tool"));
-  const host = message({
+  const host = runRecord({
     sessionId: f.manager.getSessionId(),
     beforeEntryId: null,
     afterEntryId: end,
@@ -132,7 +129,7 @@ test("会话文件被替换时不误认同名条目，主持与队友范围独�
   const companion = await f.cache.take(path, f.agent, f.room);
   const companionEnd = companion.appendMessage(assistant("companion"));
   await f.cache.retain(path, f.room, companion);
-  const other = message(
+  const other = runRecord(
     { sessionId: companion.getSessionId(), beforeEntryId: null, afterEntryId: companionEnd },
     companionId,
   );

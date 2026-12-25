@@ -9,7 +9,6 @@ import {
   defaultHostSystemPrompt,
   hostInputInstructions,
 } from "@jointarp/core/shared/host-system-prompt";
-import { narrativeInstructions } from "@jointarp/core/shared/narrative";
 
 import { readAppConfig, updateAppConfig } from "../config/app-config";
 import { readGameDefaults, updateGameDefaults } from "../config/app-settings";
@@ -34,11 +33,11 @@ test("保存自定义主持指令后替换默认内容，保留模组提示、�
     assert.ok(!prompt.includes(defaultHostSystemPrompt));
     assert.ok(prompt.includes("/room/game"));
     assert.ok(prompt.includes("资料索引"));
-    assert.ok(resources.getAppendSystemPrompt().includes(narrativeInstructions));
     assert.ok(resources.getAppendSystemPrompt().includes(hostInputInstructions));
     assert.equal(saved.hostSystemPrompt, "用简短的文字主持。\n先询问，再推进。");
     // 主持守则与文风均属于可编辑正文，不绕过编辑器固定追加。
     const appended = resources.getAppendSystemPrompt().join("\n");
+    assert.match(appended, /submit_message/);
     assert.ok(!appended.includes(defaultHostSystemPrompt));
     assert.ok(resources.getAppendSystemPrompt().some((part) => part.includes("模组专用指令")));
 

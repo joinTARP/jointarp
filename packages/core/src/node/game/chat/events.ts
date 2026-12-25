@@ -2,7 +2,7 @@ import { randomUUID } from "node:crypto";
 
 import { ORPCError } from "@orpc/server";
 
-import type { ChatEvent, PublicAgentEvent } from "../../../shared/game";
+import type { ChatEvent, PublicAgentEvent, StreamingMessage } from "../../../shared/game";
 import type { SessionDatabase } from "../../storage/session-database";
 
 type WithoutCursor<T> = T extends unknown ? Omit<T, "cursor"> : never;
@@ -18,13 +18,18 @@ export function agentEventsAffectRoomState(events: readonly PublicAgentEvent[]):
   );
 }
 
-/** 当前数据库连接的短期通知；完整消息仍由 SQLite 保存。 */
+/** 当前数据库连接的短期通知与流式草稿状态；完整消息和运行记录仍由 SQLite 保存。 */
 export class ChatEvents {
   readonly streamId = randomUUID();
   cursor = 0;
   private bytes = 0;
   private events: { event: ChatEvent; bytes: number }[] = [];
-  private listeners = new Set<(messageId: string) => void>();
+  private listeners = new Set<(runId: string) => void>();
+  private streams = new Map<string, StreamingMessage>();
+
+  activeStreams(): StreamingMessage[] {
+    return [...this.streams.values()];
+  }
 
   publish(changes: readonly ChatChange[]) {
     for (const change of changes) {
@@ -35,13 +40,27 @@ export class ChatEvents {
       this.bytes += bytes;
       while (this.events.length > 1024 || this.bytes > 8 * 1024 * 1024)
         this.bytes -= this.events.shift()!.bytes;
-      const id =
-        event.type === "message"
-          ? event.message.id
+      if (event.type === "stream") {
+        this.streams.set(event.stream.id, event.stream);
+      } else if (event.type === "stream_end") {
+        if (event.streamId) this.streams.delete(event.streamId);
+        else {
+          for (const [id, stream] of this.streams)
+            if (stream.sourceRunId === event.sourceRunId) this.streams.delete(id);
+        }
+      } else if (event.type === "message") {
+        this.streams.delete(event.message.id);
+      } else if (event.type === "run" && event.run.status !== "running") {
+        for (const [id, stream] of this.streams)
+          if (stream.sourceRunId === event.run.id) this.streams.delete(id);
+      }
+      const runId =
+        event.type === "run"
+          ? event.run.id
           : event.type === "agent" && agentEventsAffectRoomState(event.events)
-            ? event.messageId
+            ? event.runId
             : undefined;
-      if (id) for (const listener of this.listeners) listener(id);
+      if (runId) for (const listener of this.listeners) listener(runId);
     }
   }
 
@@ -58,7 +77,7 @@ export class ChatEvents {
       .map(({ event }) => event);
   }
 
-  onMessage(listener: (messageId: string) => void) {
+  onRun(listener: (runId: string) => void) {
     this.listeners.add(listener);
     return () => {
       this.listeners.delete(listener);

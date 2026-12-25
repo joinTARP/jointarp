@@ -8,14 +8,9 @@ import { createTestModule } from "@jointarp/module/testing/test-module";
 import { Type } from "typebox";
 
 import type { AgentDetail } from "../../shared/agent-details";
-import {
-  applyAgentParts,
-  companionSegments,
-  publicAssistantText,
-} from "../../shared/agent-message";
-import { parseCompanionOutput } from "../../shared/companion";
+import { applyAgentParts } from "../../shared/agent-message";
 import type { PublicAgentEvent } from "../../shared/game";
-import { parseNarrative } from "../../shared/narrative";
+import { NoCompanionResponseError, type Runtime } from "../game/chat/types";
 import { createSession } from "../sessions/session-store";
 import { parseAcpModels } from "./acp-client";
 import { AcpMcpBridge } from "./acp-mcp-bridge";
@@ -32,32 +27,36 @@ import {
 import { filterCompanionInput } from "./companion-input";
 import { createHybridRuntime } from "./hybrid-runtime";
 
-test("ACP 事件投影保持文本和工具调用的内容索引及最终正文", () => {
-  const events: any[] = [];
+test("ACP 公开工具白名单过滤模型正文和内部工具，保留公开调用内容索引", () => {
+  const events: PublicAgentEvent[] = [];
   const stream = eventStream(
     (event) => events.push(event),
     "antigravity",
     "model",
-    (notification) =>
-      notification.kind === "text" ? [{ type: "text", delta: notification.delta }] : [],
+    mapSessionUpdate,
     undefined,
     undefined,
-    true,
+    { text: false, toolNames: new Set(["public_tool"]) },
   );
 
-  stream.accept({ kind: "text", delta: "先读文件" });
+  stream.accept({
+    update: {
+      sessionUpdate: "agent_message_chunk",
+      content: { type: "text", text: "先读文件" },
+    },
+  });
   stream.toolCall({ id: "call-1", name: "read", arguments: { path: "game/a.md" } });
+  const call = { id: "call-2", name: "public_tool", arguments: {} };
+  stream.toolCall(call);
   stream.finish("stop");
 
-  expect(events.filter((event) => event.type === "text_start")[0].contentIndex).toBe(0);
-  expect(events.filter((event) => event.type === "toolcall_start")[0].contentIndex).toBe(1);
-  expect(events.at(-1).message.content).toEqual([
-    { type: "text", text: "先读文件" },
-    { type: "toolCall", id: "call-1", name: "read", arguments: { path: "game/a.md" } },
+  expect(events.find((event) => event.type === "toolcall_start")?.contentIndex).toBe(0);
+  expect(applyAgentParts([], events).map((message) => message.content)).toEqual([
+    [{ type: "toolCall", ...call }],
   ]);
 });
 
-test("主持 ACP 隔离工具前过程播报、不泄露内部工具并正确解析叙事分段", () => {
+test("ACP 运行记录隔离模型正文与工具参数，幕后详情保留思考和工具结果", () => {
   const events: PublicAgentEvent[] = [];
   const details = new Map<string, AgentDetail>();
   const stream = eventStream(
@@ -67,13 +66,18 @@ test("主持 ACP 隔离工具前过程播报、不泄露内部工具并正确解
     mapSessionUpdate,
     (detail) => details.set(detail.id, detail),
     undefined,
-    { text: true, preambleMode: "narrative" },
+    { text: false },
   );
 
+  for (const text of ["先判断", "石板重量"]) {
+    stream.accept({
+      update: { sessionUpdate: "agent_thought_chunk", content: { type: "text", text } },
+    });
+  }
   stream.accept({
     update: {
       sessionUpdate: "agent_message_chunk",
-      content: { type: "text", text: "先核对模组主持流程和当前状态，再裁定踢门这一下。" },
+      content: { type: "text", text: "我先读取内部资料。" },
     },
   });
   stream.accept({
@@ -82,155 +86,16 @@ test("主持 ACP 隔离工具前过程播报、不泄露内部工具并正确解
       toolCallId: "tc-1",
       title: "read",
       status: "in_progress",
-      rawInput: { path: "world/当前世界" },
+      rawInput: { path: "内部资料" },
     },
   });
-  stream.toolCall({ id: "mcp-1", name: "read", arguments: { path: "world/当前世界" } });
+  stream.toolCall({ id: "mcp-1", name: "read", arguments: { path: "内部资料" } });
   stream.accept({
     update: {
       sessionUpdate: "tool_call_update",
       toolCallId: "tc-1",
       status: "completed",
-      rawOutput: { ok: true },
-    },
-  });
-  stream.accept({
-    update: {
-      sessionUpdate: "agent_message_chunk",
-      content: { type: "text", text: "石板卡死，踢门不会打开；先记下变化，再叙述结果。" },
-    },
-  });
-  stream.accept({
-    update: {
-      sessionUpdate: "tool_call",
-      toolCallId: "tc-2",
-      title: "batch_update",
-      status: "completed",
-    },
-  });
-  stream.toolCall({ id: "mcp-2", name: "batch_update", arguments: { updates: [] } });
-  stream.accept({
-    update: {
-      sessionUpdate: "agent_message_chunk",
-      content: {
-        type: "text",
-        text: '<message narrator>\n吕明亮走到墓口，一脚踢在厚石板上。\n</message>\n<message npc path="npc/顾遥" name="陌生女子">\n外面……是有人吗？\n</message>',
-      },
-    },
-  });
-  const result = stream.finish("stop");
-
-  const messages = applyAgentParts([], events);
-  expect(messages).toHaveLength(1);
-  expect(messages[0]!.content.some((part) => part.type === "toolCall")).toBe(false);
-  const segments = parseNarrative(publicAssistantText(messages[0]!));
-  expect(segments).toEqual([
-    { key: 0, kind: "narrator", name: "主持人", text: "吕明亮走到墓口，一脚踢在厚石板上。" },
-    {
-      key: 48,
-      kind: "npc",
-      path: "npc/顾遥",
-      name: "陌生女子",
-      text: "外面……是有人吗？",
-    },
-  ]);
-  expect(result.text).not.toContain("石板卡死");
-  expect(result.text).toContain("<message narrator>");
-
-  const detailList = [...details.values()];
-  expect(detailList.filter((item) => item.kind === "thinking").map((item) => item.text)).toEqual([
-    "先核对模组主持流程和当前状态，再裁定踢门这一下。",
-    "石板卡死，踢门不会打开；先记下变化，再叙述结果。",
-  ]);
-  const toolEntries = detailList.filter((item) => item.kind === "tool");
-  expect(toolEntries).toHaveLength(2);
-  expect(toolEntries[0]).toMatchObject({
-    id: "tool:tc-1",
-    text: "read",
-    status: "complete",
-  });
-});
-
-test("主持 ACP 在工具调用前后分别输出叙事时切分为独立消息且不丢失内容", () => {
-  const events: PublicAgentEvent[] = [];
-  const details = new Map<string, AgentDetail>();
-  const stream = eventStream(
-    (event) => events.push(event),
-    "grok-build",
-    "grok-4.7",
-    mapSessionUpdate,
-    (detail) => details.set(detail.id, detail),
-    undefined,
-    { text: true, preambleMode: "narrative" },
-  );
-
-  stream.accept({
-    update: {
-      sessionUpdate: "agent_message_chunk",
-      content: { type: "text", text: "<mess" },
-    },
-  });
-  expect(events).toHaveLength(0);
-  stream.accept({
-    update: {
-      sessionUpdate: "agent_message_chunk",
-      content: { type: "text", text: "age narrator>\n你深吸一口气，准备发力。\n</message>" },
-    },
-  });
-  expect(events.some((event) => event.type === "text_delta")).toBe(true);
-
-  stream.accept({
-    update: {
-      sessionUpdate: "tool_call",
-      toolCallId: "dice-1",
-      title: "roll_dice",
-      status: "completed",
-    },
-  });
-  stream.accept({
-    update: {
-      sessionUpdate: "agent_message_chunk",
-      content: { type: "text", text: "检定失败。<message narrator>\n石板纹丝不动。\n</message>" },
-    },
-  });
-  stream.finish("stop");
-
-  const messages = applyAgentParts([], events);
-  expect(messages).toHaveLength(2);
-  expect(parseNarrative(publicAssistantText(messages[0]!)).map((item) => item.text)).toEqual([
-    "你深吸一口气，准备发力。",
-  ]);
-  expect(parseNarrative(publicAssistantText(messages[1]!)).map((item) => item.text)).toEqual([
-    "石板纹丝不动。",
-  ]);
-  expect(
-    [...details.values()].some((item) => item.kind === "thinking" && item.text === "检定失败。"),
-  ).toBe(true);
-});
-
-test("主持 ACP 未写分段标签且无后续工具时在结束时兜底公开正文并合并思考分片", () => {
-  const events: PublicAgentEvent[] = [];
-  const details = new Map<string, AgentDetail>();
-  const stream = eventStream(
-    (event) => events.push(event),
-    "grok-build",
-    "grok-4.7",
-    mapSessionUpdate,
-    (detail) => details.set(detail.id, detail),
-    undefined,
-    { text: true, preambleMode: "narrative" },
-  );
-
-  stream.accept({
-    update: {
-      sessionUpdate: "agent_thought_chunk",
-      content: { type: "text", text: "先判断" },
-    },
-  });
-  stream.accept({
-    update: {
-      sessionUpdate: "agent_thought_chunk",
-      content: { type: "text", text: "石板重量" },
+      rawOutput: { result: "幕后结果" },
     },
   });
   stream.accept({
@@ -239,91 +104,26 @@ test("主持 ACP 未写分段标签且无后续工具时在结束时兜底公开
       content: { type: "text", text: "门纹丝不动。" },
     },
   });
+  stream.recordUsage(normalizeAcpUsage({ inputTokens: 20, outputTokens: 5, totalTokens: 25 })!);
   stream.finish("stop");
 
   const messages = applyAgentParts([], events);
   expect(messages).toHaveLength(1);
-  expect(publicAssistantText(messages[0]!)).toBe("门纹丝不动。");
-  const thoughts = [...details.values()].filter((item) => item.kind === "thinking");
-  expect(thoughts).toEqual([
-    { id: "thinking:0", kind: "thinking", text: "先判断石板重量", status: "complete" },
-  ]);
-});
-
-test("队友 ACP 走正文标签真流式，隔离工具前播报且不兜底泄露无标签自言自语", () => {
-  const events: PublicAgentEvent[] = [];
-  const details = new Map<string, AgentDetail>();
-  const stream = eventStream(
-    (event) => events.push(event),
-    "grok-build",
-    "grok-4.7",
-    mapSessionUpdate,
-    (detail) => details.set(detail.id, detail),
-    undefined,
-    {
-      text: true,
-      preambleMode: "companion",
-    },
-  );
-
-  stream.accept({
-    update: {
-      sessionUpdate: "agent_message_chunk",
-      content: { type: "text", text: "先查一下角色资料。" },
-    },
+  expect(messages[0]!.content).toEqual([]);
+  expect(messages[0]!.usage.totalTokens).toBe(25);
+  expect(events.map(({ type }) => type)).toEqual(["message_start", "usage", "message_end"]);
+  expect(details.get("thinking:0")).toEqual({
+    id: "thinking:0",
+    kind: "thinking",
+    text: "先判断石板重量",
+    status: "complete",
   });
-  stream.accept({
-    update: {
-      sessionUpdate: "tool_call",
-      toolCallId: "doc-1",
-      title: "read",
-      status: "completed",
-    },
+  expect(details.get("tool:tc-1")).toMatchObject({
+    kind: "tool",
+    text: "read",
+    status: "complete",
   });
-  stream.accept({
-    update: {
-      sessionUpdate: "agent_message_chunk",
-      content: { type: "text", text: "<message chat>\n小心" },
-    },
-  });
-  expect(events.some((event) => event.type === "text_delta")).toBe(true);
-  stream.accept({
-    update: {
-      sessionUpdate: "agent_message_chunk",
-      content: {
-        type: "text",
-        text: "头顶！\n</message>\n<message action>\n举起火把照向裂缝。\n</message>",
-      },
-    },
-  });
-  stream.finish("stop");
-
-  const messages = applyAgentParts([], events);
-  expect(companionSegments(messages)).toEqual([
-    { kind: "chat", text: "小心头顶！" },
-    { kind: "action", text: "举起火把照向裂缝。" },
-  ]);
-
-  const silentEvents: PublicAgentEvent[] = [];
-  const silentStream = eventStream(
-    (event) => silentEvents.push(event),
-    "grok-build",
-    "grok-4.7",
-    mapSessionUpdate,
-    undefined,
-    undefined,
-    { text: true, preambleMode: "companion" },
-  );
-  silentStream.accept({
-    update: {
-      sessionUpdate: "agent_message_chunk",
-      content: { type: "text", text: "我觉得这轮不需要说话。" },
-    },
-  });
-  silentStream.finish("stop");
-  expect(
-    parseCompanionOutput(publicAssistantText(applyAgentParts([], silentEvents)[0]!)).segments,
-  ).toEqual([]);
+  expect(details.get("tool:tc-1")?.result).toContain("幕后结果");
 });
 
 test("ACP 新会话提示包含系统内容和可恢复的对话记录", () => {
@@ -408,8 +208,7 @@ test("ACP usage_update 区分上下文已用与窗口容量，并按增量记录
     undefined,
     (size) => windows.push(size),
     {
-      text: true,
-      preambleMode: "narrative",
+      text: false,
       onContextTokens: (used) => usedList.push(used),
       consumeSessionCost: (amount) => {
         const delta = Math.max(0, amount - cumulativeUsd);
@@ -447,7 +246,7 @@ test("ACP usage_update 区分上下文已用与窗口容量，并按增量记录
   stream.accept({
     update: {
       sessionUpdate: "agent_message_chunk",
-      content: { type: "text", text: "<message narrator>\n石门开启。\n</message>" },
+      content: { type: "text", text: "石门开启。" },
     },
   });
   const promptUsage = normalizeAcpUsage({
@@ -509,7 +308,7 @@ test("normalizeAcpUsage 同时兼容不含缓存与已含缓存的 inputTokens",
   });
 });
 
-test("ACP 工具拆分消息后补录的 PromptResponse.usage 和补问累加不会丢失", () => {
+test("ACP 补问前后累加 PromptResponse.usage，隐藏模型正文", () => {
   const events: PublicAgentEvent[] = [];
   const stream = eventStream(
     (event) => events.push(event),
@@ -518,10 +317,10 @@ test("ACP 工具拆分消息后补录的 PromptResponse.usage 和补问累加不
     mapSessionUpdate,
     undefined,
     undefined,
-    { text: true, preambleMode: "companion" },
+    { text: false },
   );
 
-  // 首轮输出沉默后触发 nextTurn 补问，两次 prompt 的用量都应完整保留
+  // 首轮未提交消息，点名触发补问，两次 prompt 的用量都应完整保留。
   stream.recordUsage(
     normalizeAcpUsage({ inputTokens: 1_000, outputTokens: 20, totalTokens: 1_020 })!,
   );
@@ -529,7 +328,7 @@ test("ACP 工具拆分消息后补录的 PromptResponse.usage 和补问累加不
   stream.accept({
     update: {
       sessionUpdate: "agent_message_chunk",
-      content: { type: "text", text: "<message chat>\n我来了。\n</message>" },
+      content: { type: "text", text: "我来了。" },
     },
   });
   stream.recordUsage(
@@ -538,6 +337,7 @@ test("ACP 工具拆分消息后补录的 PromptResponse.usage 和补问累加不
   stream.finish("stop");
 
   const messages = applyAgentParts([], events);
+  expect(messages.flatMap((message) => message.content)).toEqual([]);
   const totalInput = messages.reduce((sum, item) => sum + item.usage.input, 0);
   const totalOutput = messages.reduce((sum, item) => sum + item.usage.output, 0);
   const totalTokens = messages.reduce((sum, item) => sum + item.usage.totalTokens, 0);
@@ -555,7 +355,7 @@ test("ACP runtime 拒绝手动压缩操作，避免向外部 CLI 发送空消息
     runtime.run({
       operation: "compact",
       roomDirectory: process.cwd(),
-      messageId: "msg-1",
+      runId: "msg-1",
       text: "",
       config: { provider: "grok-build", model: "grok-4.7", apiKey: "" } as any,
       signal: new AbortController().signal,
@@ -694,8 +494,14 @@ rl.on("line", async (line) => {
       const auth = server.headers?.find((h: any) => h.name === "Authorization")?.value ?? "";
       mcpBySession.set(sessionId, { url: server.url, auth });
     }
-    const tools = await callMcp(sessionId, "tools/list");
-    appendFileSync(logPath, JSON.stringify({ type: "new", sessionId, tools: tools?.result?.tools?.map((t: any) => t.name) ?? [] }) + "\\n");
+    const tools: { name: string; inputSchema?: unknown }[] =
+      (await callMcp(sessionId, "tools/list"))?.result?.tools ?? [];
+    appendFileSync(logPath, JSON.stringify({
+      type: "new",
+      sessionId,
+      tools: tools.map((tool) => tool.name),
+      submitSchema: tools.find((tool) => tool.name === "submit_message")?.inputSchema,
+    }) + "\\n");
     send({ jsonrpc: "2.0", id: msg.id, result: { sessionId } });
     return;
   }
@@ -711,7 +517,18 @@ rl.on("line", async (line) => {
         arguments: { expression: "1d20", reason: "test" },
       }))?.result;
     }
-    appendFileSync(logPath, JSON.stringify({ type: "prompt", sessionId, text, toolsAfter, diceResult }) + "\\n");
+    let submission: unknown;
+    if (text.includes("__TEST_SUBMIT__")) {
+      submission = (await callMcp(sessionId, "tools/call", {
+        name: "submit_message",
+        arguments: {
+          speaker: { kind: "npc", path: "角色/卫兵", name: "卫兵" },
+          text: "北门失守了！",
+          mentions: [{ id: "player" }],
+        },
+      }))?.result;
+    }
+    appendFileSync(logPath, JSON.stringify({ type: "prompt", sessionId, text, toolsAfter, diceResult, submission }) + "\\n");
     if (text.includes("__TEST_FAIL__")) {
       send({ jsonrpc: "2.0", id: msg.id, error: { code: -32000, message: "400 bad request" } });
       return;
@@ -725,9 +542,7 @@ rl.on("line", async (line) => {
           sessionUpdate: "agent_message_chunk",
           content: {
             type: "text",
-            text: text.includes("__COMPANION__")
-              ? "<message silent>\\n</message>"
-              : "<message narrator>\\n已收到。\\n</message>",
+            text: "未提交的模型正文。",
           },
         },
       },
@@ -740,7 +555,7 @@ rl.on("line", async (line) => {
   return { scriptPath, logPath };
 }
 
-test("ACP 队友复用会话按指纹增量去重、失败不提交、新建会话重发全量并保留完整回放记录", async () => {
+test("ACP 队友未被点名时可沉默，被点名后补问一次，会话按指纹增量接收事件", async () => {
   const source = await createTestModule();
   onTestFinished(source.cleanup);
   const room = await createSession(source.sessions, source.modulePath, "ACP 队友增量测试");
@@ -760,15 +575,22 @@ test("ACP 队友复用会话按指纹增量去重、失败不提交、新建会�
   });
   const envelope = (events: unknown[], tag = "") =>
     `${JSON.stringify({ scene: { id: "door" }, events })}\n__COMPANION__${tag}`;
-  const runTurn = (events: unknown[], tag = "") =>
+  const agentEvents: PublicAgentEvent[] = [];
+  const submissions: unknown[] = [];
+  const runTurn = (events: unknown[], tag = "", requireResponse = false) =>
     runtime.run({
       roomDirectory,
-      messageId: randomUUID(),
+      runId: randomUUID(),
       text: envelope(events, tag),
       config: { provider: "fake-acp", model: "fake-model" },
       companion: { id: companionId, personality: "冷静的队友" },
+      requireResponse,
       signal: new AbortController().signal,
-      onAgentEvent: () => {},
+      onAgentEvent: (event) => agentEvents.push(event),
+      submitMessage: (message) => {
+        submissions.push(message);
+        return { messageId: randomUUID() };
+      },
     });
   const readPrompts = async () =>
     (await readFile(logPath, "utf8"))
@@ -784,6 +606,9 @@ test("ACP 队友复用会话按指纹增量去重、失败不提交、新建会�
 
   await runTurn([makeEvent("a", true), makeEvent("b")]);
   let prompts = await readPrompts();
+  expect(prompts).toHaveLength(1);
+  expect(submissions).toEqual([]);
+  expect(applyAgentParts([], agentEvents).flatMap((message) => message.content)).toEqual([]);
   expect(parseEnvelope(prompts[0].text)).toMatchObject({
     eventMode: "initial",
     events: [makeEvent("a", true), makeEvent("b")],
@@ -801,7 +626,10 @@ test("ACP 队友复用会话按指纹增量去重、失败不提交、新建会�
     eventMode: "incremental",
     events: [makeEvent("c")],
   });
-  expect(JSON.parse(await readFile(savedPath, "utf8")).prompts[2]).toContain("事件-a");
+  expect(JSON.parse(await readFile(savedPath, "utf8")).prompts).toEqual([
+    `用户：${envelope([makeEvent("a", true), makeEvent("b")])}`,
+    `用户：${envelope([makeEvent("a", true), makeEvent("b"), makeEvent("c")])}`,
+  ]);
 
   await expect(
     runTurn(
@@ -827,6 +655,14 @@ test("ACP 队友复用会话按指纹增量去重、失败不提交、新建会�
     eventMode: "initial",
     events: [makeEvent("a"), makeEvent("b"), makeEvent("c"), makeEvent("d")],
   });
+
+  await expect(runTurn([makeEvent("e")], "", true)).rejects.toBeInstanceOf(
+    NoCompanionResponseError,
+  );
+  const prompted = (await readPrompts()).slice(prompts.length);
+  expect(prompted).toHaveLength(2);
+  expect(prompted[1].text).toContain("submit_message");
+  expect(submissions).toEqual([]);
 });
 
 test("ACP 分离 hostChat 落盘文件、开场暴露但禁止掷骰且正式回合可掷骰、资料索引按变更增量附带", async () => {
@@ -842,10 +678,12 @@ test("ACP 分离 hostChat 落盘文件、开场暴露但禁止掷骰且正式回
   onTestFinished(() => runtime.closeRoom!(roomDirectory));
 
   let diceCalls = 0;
+  const submitted: Parameters<NonNullable<Parameters<Runtime["run"]>[0]["submitMessage"]>>[0][] =
+    [];
   const runHost = (text: string, options: { hostChat?: boolean; allowDice?: boolean } = {}) =>
     runtime.run({
       roomDirectory,
-      messageId: randomUUID(),
+      runId: randomUUID(),
       text,
       hostChat: options.hostChat,
       config: { provider: "fake-acp", model: "fake-model" },
@@ -857,6 +695,10 @@ test("ACP 分离 hostChat 落盘文件、开场暴露但禁止掷骰且正式回
           }
         : undefined,
       onAgentEvent: () => {},
+      submitMessage: (message) => {
+        submitted.push(message);
+        return { messageId: randomUUID() };
+      },
     });
   const readLog = async () =>
     (await readFile(logPath, "utf8"))
@@ -874,6 +716,10 @@ test("ACP 分离 hostChat 落盘文件、开场暴露但禁止掷骰且正式回
   let log = await readLog();
   expect(log[0].type).toBe("new");
   expect(log[0].tools).toContain("roll_dice");
+  expect(log[0].submitSchema.properties).not.toHaveProperty("operationId");
+  expect(log[0].submitSchema.properties.mentions.items.properties).toEqual({
+    id: { type: "string" },
+  });
   expect(log[1].diceResult?.isError).toBe(true);
   expect(diceCalls).toBe(0);
 
@@ -886,15 +732,28 @@ test("ACP 分离 hostChat 落盘文件、开场暴露但禁止掷骰且正式回
   );
 
   // 第 3 轮：正式游戏普通回合（传 rollDice），复用会话且成功掷骰，未变更资料索引不重复附带。
-  await runHost("探索门口 __TEST_ROLL_DICE__", { allowDice: true });
+  await runHost("探索门口 __TEST_ROLL_DICE__ __TEST_SUBMIT__", { allowDice: true });
   log = await readLog();
   const gameTurn2 = log.filter(
     (entry) => entry.type === "prompt" && entry.sessionId === gameSavedFirst.sessionId,
   )[1];
   expect(gameTurn2.toolsAfter).toContain("roll_dice");
   expect(gameTurn2.diceResult?.isError).toBeFalsy();
+  expect(gameTurn2.submission.content[0].text).toContain('"committed":true');
+  expect(submitted).toEqual([
+    {
+      operationId: expect.any(String),
+      speaker: { kind: "npc", path: "角色/卫兵", name: "卫兵" },
+      text: "北门失守了！",
+      mentions: [{ id: "player" }],
+    },
+  ]);
+  expect(submitted[0]!.operationId).not.toBe("");
   expect(diceCalls).toBe(1);
   expect(gameTurn2.text).not.toContain("## 本局资料索引");
+  const gameSavedAfterSubmit = JSON.parse(await readFile(gameSavedPath, "utf8"));
+  expect(gameSavedAfterSubmit.prompts.at(-1)).toBe("助手：北门失守了！");
+  expect(gameSavedAfterSubmit.prompts.join("\n")).not.toContain("未提交的模型正文");
 
   // 第 4 轮：新增文档后，复用会话仅把最新资料索引增量附带到本轮输入。
   await mkdir(join(roomDirectory, "game", "物品"), { recursive: true });
@@ -965,8 +824,7 @@ test("extractAcpPromptMetrics 与 mapSessionUpdate 正确解析 Grok Build _meta
     undefined,
     undefined,
     {
-      text: true,
-      preambleMode: "narrative",
+      text: false,
       onContextTokens: (used) => usedList.push(used),
     },
   );
@@ -1166,7 +1024,7 @@ rl.on("line", (line) => {
     send({
       jsonrpc: "2.0",
       method: "session/update",
-      params: { sessionId: msg.params.sessionId, update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "<message narrator>\\n收到。\\n</message>" } } },
+      params: { sessionId: msg.params.sessionId, update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "未提交的模型正文。" } } },
     });
     send({ jsonrpc: "2.0", id: msg.id, result: { stopReason: "end_turn" } });
   }
@@ -1183,7 +1041,7 @@ rl.on("line", (line) => {
   const run = (thinkingLevel?: "low" | "medium" | "high", fast?: boolean) =>
     runtime.run({
       roomDirectory,
-      messageId: randomUUID(),
+      runId: randomUUID(),
       text: "测试",
       config: { provider: "fake-acp", model: "grok-4", thinkingLevel, fast },
       signal: new AbortController().signal,
