@@ -1,19 +1,12 @@
+import type { AssistantMessage } from "@earendil-works/pi-ai";
+
 import { agentDetailSchema, type AgentDetail } from "../../../shared/agent-details";
-import { runEventSchema } from "../../../shared/game";
-import type {
-  AgentRun,
-  RunEvent,
-  PublicAgentEvent,
-  PiMessageReference,
-} from "../../../shared/game";
+import { publicAssistantSchema } from "../../../shared/game";
+import type { AgentRun, PublicAgentEvent, PiMessageReference } from "../../../shared/game";
 import type { RunResources } from "./run-diagnostics";
 import type { ChatStore } from "./store";
+import type { SubmitToolCallEvent } from "./stream-preview";
 import type { RoomState } from "./types";
-
-type SubmitToolCallEvent = Extract<
-  PublicAgentEvent,
-  { type: "toolcall_start" | "toolcall_delta" | "toolcall_end" }
->;
 
 export function createRunEventBuffer(
   store: ChatStore,
@@ -24,20 +17,29 @@ export function createRunEventBuffer(
   onSubmitStream?: (event: SubmitToolCallEvent) => void,
 ) {
   let latest = run;
-  let pendingEvents: RunEvent[] = [];
+  let dirtyMessages: AssistantMessage[] | undefined;
+  let dirtyAffectsRoomState = false;
   let timer: ReturnType<typeof setTimeout> | undefined;
   let persistenceError: unknown;
   const toolIds = new Set<string>();
   let hasToolCall = false;
+
   const flush = () => {
     if (timer) clearTimeout(timer);
     timer = undefined;
-    if (pendingEvents.length) {
-      const events = pendingEvents;
-      latest = store.appendAgentEvents(state, latest, events);
-      pendingEvents = [];
-    }
+    if (!dirtyMessages) return;
+    const agentMessages = dirtyMessages;
+    const notify = dirtyAffectsRoomState ? "change" : "chat";
+    dirtyMessages = undefined;
+    dirtyAffectsRoomState = false;
+    latest = store.transaction(
+      state,
+      () => store.saveRun(state, { ...latest, agentMessages }),
+      undefined,
+      { notify },
+    );
   };
+
   const schedule = () => {
     if (timer) return;
     timer = setTimeout(() => {
@@ -49,6 +51,7 @@ export function createRunEventBuffer(
       }
     }, 100);
   };
+
   const update = (change: Partial<AgentRun>) => {
     try {
       flush();
@@ -60,11 +63,13 @@ export function createRunEventBuffer(
       throw error;
     }
   };
+
   const markToolCall = () => {
     if (hasToolCall) return;
     if (!latest.companionId) update({ retryable: false });
     hasToolCall = true;
   };
+
   return {
     reload: () => {
       flush();
@@ -117,16 +122,22 @@ export function createRunEventBuffer(
       }
       if (raw.type !== "message_start" && raw.type !== "message_end" && raw.type !== "usage")
         return;
-      const event = runEventSchema.parse(
-        raw.type === "usage" ? raw : { ...raw, message: { ...raw.message, content: [] } },
-      );
-      if (event.type === "usage") {
-        pendingEvents = pendingEvents.filter(
-          (pending) => pending.type !== "usage" || pending.messageIndex !== event.messageIndex,
-        );
+      const messages = dirtyMessages ? [...dirtyMessages] : [...latest.agentMessages];
+      if (raw.type === "message_start") {
+        const sanitized = publicAssistantSchema.parse({ ...raw.message, content: [] });
+        messages[raw.messageIndex] = sanitized;
+        dirtyAffectsRoomState = true;
+      } else if (raw.type === "usage") {
+        const current = messages[raw.messageIndex];
+        if (!current) return;
+        messages[raw.messageIndex] = { ...current, usage: structuredClone(raw.usage) };
+        dirtyAffectsRoomState = true;
+      } else {
+        const sanitized = publicAssistantSchema.parse({ ...raw.message, content: [] });
+        messages[raw.messageIndex] = sanitized;
       }
-      pendingEvents.push(event);
-      if (event.type === "message_end") flush();
+      dirtyMessages = messages;
+      if (raw.type === "message_end") flush();
       else schedule();
     },
     close: () => {

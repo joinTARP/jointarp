@@ -4,9 +4,8 @@ import { documentIdentity, documentTypeId } from "@jointarp/module/document-path
 import { ORPCError } from "@orpc/server";
 
 import { chatText } from "../../../shared/agent-message";
-import type { AgentRun, AiConfig, ChatMessage, StreamingMessage } from "../../../shared/game";
+import type { AgentRun, AiConfig, ChatMessage } from "../../../shared/game";
 import { resolveMentionRefs, type MentionTarget } from "../../../shared/mentions";
-import type { PublicMessageAuthor } from "../../../shared/public-message";
 import { gameStatePrompt } from "../../sessions/game-context";
 import { readLaunchConfig, readLaunchRoom } from "../../sessions/launch-db";
 import { launchStart } from "../../sessions/launch-store";
@@ -20,6 +19,7 @@ import type { ChatNarration } from "./narration";
 import type { ChatRunDiagnostics } from "./run-diagnostics";
 import { createRunEventBuffer } from "./run-events";
 import type { ChatSteering } from "./steering";
+import { SubmitMessagePreview } from "./stream-preview";
 import type { ChatTurnQueue } from "./turn-queue";
 import type { ChatContext, RoomState, RunOptions, CompanionChain, Runtime } from "./types";
 import { isDirectMention, NoCompanionResponseError } from "./types";
@@ -34,8 +34,6 @@ type RunContext = Pick<ChatContext, "root" | "store" | "activity" | "credentials
   diagnostics: ChatRunDiagnostics;
   mentions: ChatMentionQueue;
 };
-
-const streamThrottleMs = 40;
 
 /** AI 回合执行、流式预览投影与队友接续。 */
 export class ChatRuns {
@@ -105,113 +103,15 @@ export class ChatRuns {
     state.events.emit("change");
     resources.metrics.start(runRecord, auth.config.provider, auth.config.model);
     running.done = (async () => {
-      // 为尚未落盘的 submit_message 工具调用预分配稳定消息 ID，实现流式草稿到正式消息的原位无缝过渡。
-      const draftIds = new Map<string, string>();
-      const draftCreatedAt = new Map<string, string>();
-      const draftTimers = new Map<string, ReturnType<typeof setTimeout>>();
-      const draftPending = new Map<string, StreamingMessage>();
-      const draftLastSent = new Map<string, { at: number; signature: string }>();
       let targets: MentionTarget[] = [];
-
-      const clearDraftTimers = (sourceRunId?: string) => {
-        for (const [operationId, timer] of draftTimers) {
-          if (sourceRunId && !operationId.startsWith(`${sourceRunId}:`)) continue;
-          clearTimeout(timer);
-          draftTimers.delete(operationId);
-          draftPending.delete(operationId);
-        }
-      };
-
-      const cancelDraft = (operationId: string) => {
-        const timer = draftTimers.get(operationId);
-        if (timer) clearTimeout(timer);
-        draftTimers.delete(operationId);
-        draftPending.delete(operationId);
-        draftLastSent.delete(operationId);
-      };
-
-      const flushDraft = (operationId: string) => {
-        const pending = draftPending.get(operationId);
-        const timer = draftTimers.get(operationId);
-        if (timer) clearTimeout(timer);
-        draftTimers.delete(operationId);
-        draftPending.delete(operationId);
-        if (!pending || abort.signal.aborted || state.closed) return;
-        const signature = `${pending.author.kind}:${pending.author.id}:${pending.author.label}:${pending.author.path ?? ""}:${pending.intent}:${pending.text}`;
-        if (draftLastSent.get(operationId)?.signature === signature) return;
-        draftLastSent.set(operationId, { at: Date.now(), signature });
-        this.context.store.publishStream(state, pending);
-      };
-
-      const resolvePreviewAuthor = (
-        current: AgentRun,
-        rawArgs: Record<string, unknown>,
-      ): PublicMessageAuthor => {
-        if (current.companionId)
-          return { kind: "companion", id: current.companionId, label: current.nickname };
-        if (!options.hostChat && rawArgs.speaker && typeof rawArgs.speaker === "object") {
-          const speaker = rawArgs.speaker as Record<string, unknown>;
-          if (speaker.kind === "npc" && typeof speaker.path === "string" && speaker.path.trim()) {
-            const path = documentIdentity(speaker.path.trim());
-            const isPlayerCharacter =
-              path && targets.some((t) => t.path && documentIdentity(t.path) === path);
-            if (path && documentTypeId(path) && !isPlayerCharacter) {
-              const label =
-                typeof speaker.name === "string" && speaker.name.trim()
-                  ? speaker.name.trim()
-                  : "NPC";
-              return { kind: "npc", id: path, label, path };
-            }
-          }
-        }
-        return { kind: "host", id: "agent", label: current.nickname };
-      };
-
-      const handleSubmitStream = (
-        raw: Extract<
-          import("../../../shared/game").PublicAgentEvent,
-          { type: "toolcall_start" | "toolcall_delta" | "toolcall_end" }
-        >,
-      ) => {
-        if (abort.signal.aborted || state.closed || options.initializationOnly) return;
-        const current = buffer.latest();
-        const operationId = `${current.id}:${raw.toolCall.id}`;
-        let id = draftIds.get(operationId);
-        if (!id) {
-          id = randomUUID();
-          draftIds.set(operationId, id);
-          draftCreatedAt.set(operationId, new Date().toISOString());
-        }
-        const args = raw.toolCall.arguments as Record<string, unknown>;
-        if (typeof args.text !== "string" || !args.text.length) return;
-        const confirmedMentions = resolveMentionRefs(args.mentions, targets);
-        const intent =
-          options.companion && args.intent === "action" && !confirmedMentions.length
-            ? "action"
-            : "chat";
-        const preview: StreamingMessage = {
-          id,
-          roomId: current.roomId,
-          runId: running.runId,
-          sourceRunId: current.id,
-          author: resolvePreviewAuthor(current, args),
-          text: args.text,
-          intent,
-          ...(current.replyToMessageId ? { replyToMessageId: current.replyToMessageId } : {}),
-          createdAt: draftCreatedAt.get(operationId)!,
-        };
-        draftPending.set(operationId, preview);
-        const last = draftLastSent.get(operationId);
-        const elapsed = last ? Date.now() - last.at : streamThrottleMs;
-        if (raw.type === "toolcall_end" || elapsed >= streamThrottleMs) {
-          flushDraft(operationId);
-        } else if (!draftTimers.has(operationId)) {
-          draftTimers.set(
-            operationId,
-            setTimeout(() => flushDraft(operationId), streamThrottleMs - elapsed),
-          );
-        }
-      };
+      const preview = new SubmitMessagePreview({
+        runId: running.runId,
+        companion: Boolean(options.companion),
+        hostChat: Boolean(options.hostChat),
+        publish: (stream) => this.context.store.publishStream(state, stream),
+        clear: (sourceRunId) => this.context.store.clearStreams(state, sourceRunId),
+        isActive: () => !abort.signal.aborted && !state.closed && !options.initializationOnly,
+      });
 
       let buffer = createRunEventBuffer(
         this.context.store,
@@ -219,7 +119,7 @@ export class ChatRuns {
         resources,
         runRecord,
         abort,
-        handleSubmitStream,
+        (raw) => preview.handle(buffer.latest(), targets, raw),
       );
       let hostTurn: string | undefined;
       let withdrewAction = false;
@@ -308,8 +208,7 @@ export class ChatRuns {
               : (received) => {
                   buffer.flush();
                   const previous = buffer.latest();
-                  clearDraftTimers(previous.id);
-                  this.context.store.clearStreams(state, previous.id);
+                  preview.clear(previous.id);
                   const next = this.context.steering.receive(state, received);
                   buffer.close();
                   resources.liveDetails.finish(previous.id);
@@ -321,7 +220,7 @@ export class ChatRuns {
                     resources,
                     next,
                     abort,
-                    handleSubmitStream,
+                    (raw) => preview.handle(buffer.latest(), targets, raw),
                   );
                   resources.metrics.start(next, auth.config.provider, auth.config.model);
                   state.events.emit("change");
@@ -374,8 +273,7 @@ export class ChatRuns {
                 const action = submitted.intent === "action" && !confirmed.length;
                 const payload = { sender: current.senderId, ...submitted };
                 buffer.markToolCall();
-                cancelDraft(submitted.operationId);
-                const preallocatedId = draftIds.get(submitted.operationId) ?? randomUUID();
+                const claimed = preview.claim(submitted.operationId);
                 const result = this.context.store.transaction(
                   state,
                   () => {
@@ -388,12 +286,12 @@ export class ChatRuns {
                     if (withdrewAction) throw new Error("已撤回行动，请结束本轮");
                     if (action) this.context.queue.replacePending(state, current.senderId);
                     const saved = this.context.store.submitPublicMessage(state, {
-                      id: preallocatedId,
+                      id: claimed.id,
                       roomId: current.roomId,
                       sourceRunId: current.id,
                       runId: running.runId,
                       replyToMessageId: current.replyToMessageId,
-                      createdAt: draftCreatedAt.get(submitted.operationId),
+                      createdAt: claimed.createdAt,
                       author: path
                         ? { kind: "npc", id: path, label: npc?.name ?? "NPC", path }
                         : current.companionId
@@ -427,8 +325,6 @@ export class ChatRuns {
                   },
                   ({ jobs }) => this.context.mentions.register(state, jobs),
                 );
-                draftIds.delete(submitted.operationId);
-                draftCreatedAt.delete(submitted.operationId);
                 if (result.saved) {
                   if (action) hostTurn = chatText(result.saved);
                   if (!options.companion) for (const ref of confirmed) hostMentionedIds.add(ref.id);
@@ -634,9 +530,9 @@ export class ChatRuns {
           });
         }
       } finally {
-        clearDraftTimers();
+        preview.dispose();
         try {
-          this.context.store.clearStreams(state, buffer.latest().id);
+          preview.clear(buffer.latest().id);
         } catch {
           /* 忽略清理错误。 */
         }

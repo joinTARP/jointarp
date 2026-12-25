@@ -1,12 +1,10 @@
 import { ORPCError } from "@orpc/server";
 
-import { applyAgentParts } from "../../../shared/agent-message";
 import { agentRunSchema, messageSchema } from "../../../shared/game";
 import type {
   AgentRun,
   ChatMessage,
   PublicMessage,
-  RunEvent,
   StreamingMessage,
   SubmissionModeSnapshot,
 } from "../../../shared/game";
@@ -21,7 +19,7 @@ import {
   discardAdventureEdit,
 } from "../../sessions/adventure-state";
 import { chatField } from "../../storage/session-database";
-import { agentEventsAffectRoomState, chatEvents, type ChatChange } from "./events";
+import { chatEvents, type ChatChange } from "./events";
 import type { RoomState } from "./types";
 
 export interface SubmissionRequest {
@@ -78,14 +76,12 @@ export class ChatStore {
 
   /** 发布瞬态流式消息草稿，不落盘且仅唤醒聊天订阅者。 */
   publishStream(state: RoomState, stream: StreamingMessage) {
-    chatEvents(state.db).publish([{ type: "stream", stream }]);
+    chatEvents(state.db).publish([{ type: "stream", sourceRunId: stream.sourceRunId, stream }]);
     state.events.emit("chat");
   }
 
-  clearStreams(state: RoomState, sourceRunId: string, streamId?: string) {
-    chatEvents(state.db).publish([
-      { type: "stream_end", sourceRunId, ...(streamId ? { streamId } : {}) },
-    ]);
+  clearStreams(state: RoomState, sourceRunId: string) {
+    chatEvents(state.db).publish([{ type: "stream", sourceRunId, stream: null }]);
     state.events.emit("chat");
   }
 
@@ -299,36 +295,6 @@ export class ChatStore {
         .limit(1),
     );
     return row ? agentRunSchema.parse(JSON.parse(String(row.data))) : undefined;
-  }
-
-  appendAgentEvents(state: RoomState, run: AgentRun, events: RunEvent[]): AgentRun {
-    const next: AgentRun = {
-      ...run,
-      revision: run.revision + 1,
-      agentMessages: applyAgentParts(run.agentMessages, events),
-    };
-    const affectsRoomState = agentEventsAffectRoomState(events);
-    this.transaction(
-      state,
-      () => {
-        state.db.run(
-          state.db.query
-            .updateTable("chat_runs")
-            .set({ data: JSON.stringify(next) })
-            .where("id", "=", next.id),
-        );
-        this.event(state, {
-          type: "agent",
-          runId: next.id,
-          attemptId: next.attemptId!,
-          revision: next.revision,
-          events,
-        });
-      },
-      undefined,
-      { notify: affectsRoomState ? "change" : "chat" },
-    );
-    return next;
   }
 
   history(state: RoomState, beforeSequence: number | undefined, limit: number) {

@@ -4,7 +4,7 @@ import { strict as assert } from "node:assert";
 import type { AssistantMessage } from "@earendil-works/pi-ai";
 
 import { PublicAgentStream } from "../node/agent/public-stream";
-import { applyAgentParts, applyChatEvent, applyRunEvent, chatText } from "./agent-message";
+import { applyAgentParts, applyChatEvent, chatText } from "./agent-message";
 import {
   agentRunSchema,
   chatEventSchema,
@@ -89,17 +89,6 @@ test("队友公开消息和运行记录各自保留回复目标，聊天只显�
   assert.equal(chatText(parsed), submitted.text);
 });
 
-function agentUpdate(events: PublicAgentEvent[]) {
-  return {
-    type: "agent",
-    cursor: 3,
-    runId: base.id,
-    attemptId: base.attemptId!,
-    revision: 2,
-    events,
-  };
-}
-
 test("pi 公开适配保留原生模型及用量，隔离思考工具和签名，处理多步与内容索引重用", () => {
   const events: PublicAgentEvent[] = [];
   const adapter = new PublicAgentStream((event) => events.push(event), { text: false });
@@ -141,11 +130,9 @@ test("pi 公开适配保留原生模型及用量，隔离思考工具和签名�
     adapter.accept({ type: "message_end", message });
     message.content[1] = { type: "text", text: "后续修改不应影响已发事件" };
   }
-  const event = chatEventSchema.parse(agentUpdate(events));
-  assert.equal(event.type, "agent");
-  const result = applyRunEvent(base, event);
+  const projected = applyAgentParts([], events);
   assert.deepEqual(
-    result.agentMessages.map(({ model, usage, content }) => ({ model, usage, content })),
+    projected.map(({ model, usage, content }) => ({ model, usage, content })),
     Array.from({ length: 2 }, () => ({
       model: "test-model",
       usage: native().usage,
@@ -164,7 +151,7 @@ test("pi 公开适配保留原生模型及用量，隔离思考工具和签名�
     assert.ok(!JSON.stringify(events).includes(secret));
 });
 
-test("Pi 运行流的工具白名单保留调用事件，房间协议拒绝工具增量", () => {
+test("Pi 运行流的工具白名单保留调用事件，房间协议仅接受精简快照事件", () => {
   const events: PublicAgentEvent[] = [];
   const adapter = new PublicAgentStream((event) => events.push(event), {
     text: false,
@@ -222,32 +209,29 @@ test("Pi 运行流的工具白名单保留调用事件，房间协议拒绝工�
   );
   assert.ok(!JSON.stringify(events).includes("不应公开"));
   assert.ok(!JSON.stringify(events).includes('"read"'));
-  assert.equal(chatEventSchema.safeParse(agentUpdate(events)).success, false);
   assert.equal(
-    chatEventSchema.safeParse(
-      agentUpdate([{ type: "text_delta", messageIndex: 0, contentIndex: 0, delta: "模型草稿" }]),
-    ).success,
+    chatEventSchema.safeParse({
+      type: "agent",
+      cursor: 1,
+      runId: base.id,
+      attemptId: base.attemptId!,
+      revision: 2,
+      events,
+    }).success,
     false,
+  );
+  assert.equal(
+    chatEventSchema.safeParse({
+      type: "stream",
+      cursor: 2,
+      sourceRunId: base.id,
+      stream: null,
+    }).success,
+    true,
   );
 });
 
-test("重复增量不重复追加，缺段触发快照恢复，重试隔离旧 attempt，旧快照不覆盖新版", () => {
-  const initial = {
-    type: "agent" as const,
-    cursor: 2,
-    runId: base.id,
-    attemptId: base.attemptId!,
-    revision: 2,
-    events: [{ type: "message_start" as const, messageIndex: 0, message: native() }],
-  };
-  const once = applyRunEvent(base, initial);
-  assert.equal(applyRunEvent(once, initial), once);
-  assert.throws(() => applyRunEvent(once, { ...initial, revision: 4 }));
-  assert.throws(() => applyRunEvent(undefined, initial));
-  const reset: AgentRun = { ...base, revision: 4, attemptId: "second" };
-  assert.equal(applyRunEvent(reset, initial), reset);
-  assert.throws(() => applyRunEvent(reset, { ...initial, revision: 5 }));
-
+test("旧消息快照不覆盖新版", () => {
   const messageV1: ChatMessage = {
     id: "123e4567-e89b-42d3-a456-426614174005",
     roomId: base.roomId,
@@ -288,19 +272,13 @@ test("流式思考期间同步实测用量，同一快照不重复发送，终�
       },
     });
   assert.equal(events.filter((event) => event.type === "usage").length, 1);
-  const project = () => {
-    const parsed = chatEventSchema.parse(agentUpdate(events));
-    assert.equal(parsed.type, "agent");
-    return applyRunEvent(base, parsed);
-  };
-  const live = project();
-  assert.equal(live.agentMessages[0].usage.totalTokens, 155);
+  const live = applyAgentParts([], events);
+  assert.equal(live[0].usage.totalTokens, 155);
   message.usage.output = 10;
   message.usage.totalTokens = 160;
-  assert.equal(live.agentMessages[0].usage.totalTokens, 155);
-  message.stopReason = "stop";
+  assert.equal(live[0].usage.totalTokens, 155);
   adapter.accept({ type: "message_end", message });
-  const final = project();
-  assert.equal(final.agentMessages[0].usage.totalTokens, 160);
+  const final = applyAgentParts([], events);
+  assert.equal(final[0].usage.totalTokens, 160);
   assert.equal(JSON.stringify(events).includes("私密推理"), false);
 });

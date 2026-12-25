@@ -2,7 +2,6 @@ import type { AssistantMessage } from "@earendil-works/pi-ai";
 
 import {
   publicAssistantSchema,
-  type AgentRun,
   type ChatEvent,
   type ChatMessage,
   type PublicAgentEvent,
@@ -29,14 +28,6 @@ export function publicAssistant(
     ...message,
     content,
   });
-}
-
-export function publicAssistantText(message: AssistantMessage): string {
-  let text = "";
-  for (const part of message.content) {
-    if (part.type === "text") text += part.text;
-  }
-  return text;
 }
 
 export function chatText(message: ChatMessage): string {
@@ -119,20 +110,4 @@ export function applyChatEvent(messages: ChatMessage[], event: ChatEvent): ChatM
   return [...messages.filter((message) => message.id !== id), event.message].sort(
     (a, b) => a.sequence - b.sequence,
   );
-}
-
-/** 已有运行记录索引的调用方直接传入目标，复用版本和回合校验。 */
-export function applyRunEvent(
-  existing: AgentRun | undefined,
-  event: Extract<ChatEvent, { type: "agent" }>,
-): AgentRun {
-  if (!existing) throw new Error("需要读取运行快照");
-  if (event.revision <= existing.revision) return existing;
-  if (existing.attemptId !== event.attemptId || event.revision !== existing.revision + 1)
-    throw new Error("需要同步运行快照");
-  return {
-    ...existing,
-    revision: event.revision,
-    agentMessages: applyAgentParts(existing.agentMessages, event.events),
-  };
 }

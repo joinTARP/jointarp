@@ -23,7 +23,7 @@ const { TooltipProvider } = await import("../../components/ui/tooltip");
 const { chatTimeline } = await import("./chat-timeline");
 const { MessageEntry } = await import("./ChatMessageEntry");
 const { DiceCard } = await import("./DiceCard");
-const { frameTextBuffer, streamTextPacer } = await import("./use-frame-text");
+const { streamTextPacer } = await import("./use-frame-text");
 
 import type { GameClient } from "./game-client";
 import { emptyRoomChat, RoomChatStore } from "./room-chat-store";
@@ -34,62 +34,7 @@ const frames = {
   now: () => Date.now(),
 };
 
-test("流式更新短间隔合并，持续追加不推迟刷新，也不人为拆开 Markdown 与字素", () => {
-  useFakeTimers();
-  try {
-    const displayed: string[] = [];
-    const buffer = frameTextBuffer((text) => displayed.push(text), frames);
-    buffer.push("你看见");
-    advanceTimersByTime(16);
-    const first = "你看见**👩🏽‍🚀向你招手。**";
-    buffer.push(first);
-    advanceTimersByTime(16);
-    assert.deepEqual(displayed, []);
-    advanceTimersByTime(16);
-    assert.deepEqual(displayed, [first]);
-    const final = `${first}\n\n她指了指窗外，雨已经停了。`;
-    buffer.push(final);
-    advanceTimersByTime(48);
-    assert.deepEqual(displayed, [first, final]);
-    assert.equal(buffer.pending(), false);
-    assert.equal(getTimerCount(), 0);
-  } finally {
-    useRealTimers();
-  }
-});
-
-test("停止、正文修订和卸载取消旧尾部，恢复订阅仍能收完已接收的文字", () => {
-  useFakeTimers();
-  try {
-    let displayed = "历史正文";
-    const buffer = frameTextBuffer(
-      (text) => {
-        displayed = text;
-      },
-      frames,
-      displayed,
-    );
-    buffer.push("历史正文追加的流式内容");
-    advanceTimersByTime(32);
-    buffer.flush("历史正文追加的流式内容");
-    assert.equal(displayed, "历史正文追加的流式内容");
-    assert.equal(getTimerCount(), 0);
-    buffer.push("新一轮替换正文");
-    assert.equal(displayed, "新一轮替换正文");
-    buffer.push("新一轮替换正文继续追加");
-    buffer.dispose();
-    advanceTimersByTime(200);
-    assert.equal(displayed, "新一轮替换正文");
-    buffer.push("新一轮替换正文继续追加");
-    advanceTimersByTime(176);
-    assert.equal(displayed, "新一轮替换正文继续追加");
-    assert.equal(getTimerCount(), 0);
-  } finally {
-    useRealTimers();
-  }
-});
-
-test("自适应流式步进按字素连续推进，整块越过 emoji、双链与提及链接并在流结束时自然收尾", () => {
+test("自适应流式步进按字素连续推进，整块越过 emoji、双链与提及链接，修订和卸载取消旧尾部", () => {
   useFakeTimers();
   try {
     const displayed: string[] = [];
@@ -106,6 +51,15 @@ test("自适应流式步进按字素连续推进，整块越过 emoji、双链�
     advanceTimersByTime(16 * 20);
     assert.equal(displayed.at(-1), full);
     assert.equal(pacer.pending(), false);
+    assert.equal(getTimerCount(), 0);
+
+    // 修订替换正文立即刷新，卸载后停止推进旧尾部
+    pacer.push("新一轮替换正文", true);
+    assert.equal(displayed.at(-1), "新一轮替换正文");
+    pacer.push("新一轮替换正文继续追加", true);
+    pacer.dispose();
+    advanceTimersByTime(200);
+    assert.equal(displayed.at(-1), "新一轮替换正文");
     assert.equal(getTimerCount(), 0);
   } finally {
     useRealTimers();
@@ -416,7 +370,7 @@ test("AI 队友沉默和后台思考回合不在聊天时间线中显示，仅�
   assert.equal(entries[0]!.detailsRun, silent);
 });
 
-test("用量更新复用历史行，流式草稿与落盘消息自动衔接并清理", () => {
+test("运行快照单调合并复用历史行，流式草稿支持空值清理并与落盘消息自动衔接", () => {
   const store = new RoomChatStore({} as GameClient, "room");
   const run: AgentRun = {
     ...runBase("host", 3, 2),
@@ -428,15 +382,15 @@ test("用量更新复用历史行，流式草稿与落盘消息自动衔接并�
   const next = player("next", 2);
   store.initialize({ ...emptyRoomChat(), messages: [first, next], runs: [run] });
   const before = store.getSnapshot();
-  const event = {
-    type: "agent" as const,
-    cursor: 1,
-    runId: run.id,
-    attemptId: "a",
+  const updatedRun: AgentRun = {
+    ...run,
     revision: 1,
-    events: [
-      { type: "usage" as const, messageIndex: 0, usage: { ...usage, output: 4, totalTokens: 16 } },
-    ],
+    agentMessages: [{ ...native, usage: { ...usage, output: 4, totalTokens: 16 } }],
+  };
+  const event = {
+    type: "run" as const,
+    cursor: 1,
+    run: updatedRun,
   };
   store.applyEvent(event);
   const streamed = store.getSnapshot();
@@ -450,14 +404,15 @@ test("用量更新复用历史行，流式草稿与落盘消息自动衔接并�
     chatTimeline(streamed.messages, streamed.runs, streamed.streams),
   );
   assert.equal(streamed.runs[0]!.agentMessages[0]!.usage.totalTokens, 16);
+  // 相同或更低 revision 的运行快照幂等忽略，跨 revision 的自包含快照可直接合并
   store.applyEvent(event);
   assert.equal(store.getSnapshot(), streamed);
-  assert.throws(() => store.applyEvent({ ...event, revision: 3 }), /同步/);
+  store.applyEvent({ type: "run", cursor: 2, run });
   assert.equal(store.getSnapshot(), streamed);
 
   // 流式事件出现后隐藏底部运行行；同 ID 正式消息落盘后自动清除该 stream
   const draft = streamBase("opening", run.id, 5, "故事正在…");
-  store.applyEvent({ type: "stream", cursor: 2, stream: draft });
+  store.applyEvent({ type: "stream", cursor: 3, sourceRunId: run.id, stream: draft });
   assert.deepEqual(
     store.getSnapshot().timeline.map((e) => [e.kind, e.key]),
     [
@@ -483,13 +438,53 @@ test("用量更新复用历史行，流式草稿与落盘消息自动衔接并�
     ],
   );
 
-  // 第二个流式草稿在 run 结束为 complete 时自动清除
-  store.applyEvent({ type: "stream", cursor: 3, stream: streamBase("temp", run.id, 6, "半截") });
-  assert.equal(store.getSnapshot().streams.length, 1);
+  // stream: null 仅清除对应 sourceRunId 下的所有草稿，不影响其他运行的流式草稿
+  const otherRun: AgentRun = {
+    ...runBase("companion-run", 4, 2),
+    companionId: "guide",
+    status: "running",
+  };
+  store.applyEvent({ type: "run", cursor: 4, run: otherRun });
+  store.applyEvent({
+    type: "stream",
+    cursor: 5,
+    sourceRunId: run.id,
+    stream: streamBase("temp-a", run.id, 6, "半截甲"),
+  });
+  store.applyEvent({
+    type: "stream",
+    cursor: 6,
+    sourceRunId: otherRun.id,
+    stream: streamBase("temp-b", otherRun.id, 6, "队友发言", {
+      kind: "companion",
+      id: "guide",
+      label: "向导",
+    }),
+  });
+  assert.equal(store.getSnapshot().streams.length, 2);
+  store.applyEvent({ type: "stream", cursor: 7, sourceRunId: run.id, stream: null });
+  assert.deepEqual(
+    store.getSnapshot().streams.map((stream) => stream.id),
+    ["temp-b"],
+  );
+
+  // 运行结束为 complete 时自动清除该运行剩余的流式草稿
+  store.applyEvent({
+    type: "stream",
+    cursor: 8,
+    sourceRunId: run.id,
+    stream: streamBase("temp-c", run.id, 7, "残段"),
+  });
+  assert.equal(store.getSnapshot().streams.length, 2);
   store.applyEvent({
     type: "run",
-    cursor: 4,
-    run: { ...run, revision: 2, internal: true, status: "complete" },
+    cursor: 9,
+    run: { ...updatedRun, revision: 3, internal: true, status: "complete" },
+  });
+  store.applyEvent({
+    type: "run",
+    cursor: 10,
+    run: { ...otherRun, revision: 1, internal: true, status: "complete" },
   });
   assert.equal(store.getSnapshot().streams.length, 0);
   assert.deepEqual(
@@ -506,10 +501,12 @@ test("用量更新复用历史行，流式草稿与落盘消息自动衔接并�
   assert.equal(store.getSnapshot().messages.at(-1)?.id, next.id);
   assert.deepEqual(store.getSnapshot().pendingMessageIds, []);
 
+  // reset 后收到自包含 run 快照可直接落地，不再因缺少前序状态抛错
   store.reset();
-  assert.throws(() => store.applyEvent(event), /快照/);
+  store.applyEvent(event);
+  assert.equal(store.getSnapshot().runs.length, 1);
   store.acceptMessage(first);
-  assert.equal(store.getSnapshot().timeline.length, 1);
+  assert.equal(store.getSnapshot().timeline.length, 2);
 });
 
 test("主持公开发言与检定按顺序独立显示，前插历史和重试保留消息键", () => {
@@ -607,12 +604,13 @@ test("同一运行的多条公开发言仅首条挂载 detailsRun，用量更新
   assert.equal(loaded[2]!.detailsRun, undefined, "同 sourceRunId 的第二条消息不重复挂载");
 
   store.applyEvent({
-    type: "agent",
+    type: "run",
     cursor: 1,
-    runId: run.id,
-    attemptId: run.attemptId!,
-    revision: 1,
-    events: [{ type: "usage", messageIndex: 0, usage: { ...usage, output: 4, totalTokens: 16 } }],
+    run: {
+      ...run,
+      revision: 1,
+      agentMessages: [{ ...native, usage: { ...usage, output: 4, totalTokens: 16 } }],
+    },
   });
   const refreshed = store.getSnapshot();
   const updatedRun = refreshed.runs[0]!;

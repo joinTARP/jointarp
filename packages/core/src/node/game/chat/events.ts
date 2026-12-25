@@ -2,21 +2,11 @@ import { randomUUID } from "node:crypto";
 
 import { ORPCError } from "@orpc/server";
 
-import type { ChatEvent, PublicAgentEvent, StreamingMessage } from "../../../shared/game";
+import type { ChatEvent, StreamingMessage } from "../../../shared/game";
 import type { SessionDatabase } from "../../storage/session-database";
 
 type WithoutCursor<T> = T extends unknown ? Omit<T, "cursor"> : never;
 export type ChatChange = WithoutCursor<ChatEvent>;
-
-export function agentEventsAffectRoomState(events: readonly PublicAgentEvent[]): boolean {
-  return events.some(
-    (event) =>
-      event.type === "usage" ||
-      event.type === "toolcall_start" ||
-      event.type === "toolcall_end" ||
-      event.type === "message_start",
-  );
-}
 
 /** 当前数据库连接的短期通知与流式草稿状态；完整消息和运行记录仍由 SQLite 保存。 */
 export class ChatEvents {
@@ -41,9 +31,7 @@ export class ChatEvents {
       while (this.events.length > 1024 || this.bytes > 8 * 1024 * 1024)
         this.bytes -= this.events.shift()!.bytes;
       if (event.type === "stream") {
-        this.streams.set(event.stream.id, event.stream);
-      } else if (event.type === "stream_end") {
-        if (event.streamId) this.streams.delete(event.streamId);
+        if (event.stream) this.streams.set(event.stream.id, event.stream);
         else {
           for (const [id, stream] of this.streams)
             if (stream.sourceRunId === event.sourceRunId) this.streams.delete(id);
@@ -54,13 +42,7 @@ export class ChatEvents {
         for (const [id, stream] of this.streams)
           if (stream.sourceRunId === event.run.id) this.streams.delete(id);
       }
-      const runId =
-        event.type === "run"
-          ? event.run.id
-          : event.type === "agent" && agentEventsAffectRoomState(event.events)
-            ? event.runId
-            : undefined;
-      if (runId) for (const listener of this.listeners) listener(runId);
+      if (event.type === "run") for (const listener of this.listeners) listener(event.run.id);
     }
   }
 

@@ -54,53 +54,6 @@ function nextRevealBoundary(text: string, index: number, holdIncomplete: boolean
   return afterPrefix + (codePoint && codePoint > 0xffff ? 2 : 1);
 }
 
-/** 合并约 40ms 内的更新，整批展示已收到的原文，不人为拆开 Markdown 标记。 */
-export function frameTextBuffer(
-  display: (text: string) => void,
-  frames: FrameScheduler = browserFrames,
-  initial = "",
-) {
-  let latest = initial;
-  let shown = initial;
-  let frame: number | undefined;
-  let started = 0;
-  const cancel = () => {
-    if (frame === undefined) return;
-    frames.cancel(frame);
-    frame = undefined;
-  };
-  const tick = (time: number) => {
-    frame = undefined;
-    if (time - started < 40) {
-      frame = frames.request(tick);
-      return;
-    }
-    shown = latest;
-    display(shown);
-  };
-  return {
-    push(text: string) {
-      // 重试、修订或工具参数改写不能继续播放旧的尾部。
-      if (!text.startsWith(latest)) {
-        this.flush(text);
-        return;
-      }
-      latest = text;
-      if (shown !== latest && frame === undefined) {
-        started = frames.now();
-        frame = frames.request(tick);
-      }
-    },
-    flush(text: string) {
-      cancel();
-      latest = shown = text;
-      display(text);
-    },
-    pending: () => shown !== latest,
-    dispose: cancel,
-  };
-}
-
 /**
  * 60fps 自适应流式出字步进器：抹平网络分片抖动，按字素平滑推进，
  * 积压变多时自动提速追赶，绝不拆开字素或 Markdown 链接/双链。

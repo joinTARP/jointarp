@@ -189,7 +189,7 @@ export const streamingMessageSchema = z.object({
   createdAt: z.string(),
 });
 export type StreamingMessage = z.infer<typeof streamingMessageSchema>;
-export const runEventSchema = z.discriminatedUnion("type", [
+const runLifecycleEventSchema = z.discriminatedUnion("type", [
   z.object({
     type: z.literal("usage"),
     messageIndex: z.number().int().nonnegative(),
@@ -206,9 +206,8 @@ export const runEventSchema = z.discriminatedUnion("type", [
     message: publicAssistantSchema,
   }),
 ]);
-export type RunEvent = z.infer<typeof runEventSchema>;
 export const publicAgentEventSchema = z.discriminatedUnion("type", [
-  ...runEventSchema.options,
+  ...runLifecycleEventSchema.options,
   z.object({
     type: z.literal("text_start"),
     messageIndex: z.number().int().nonnegative(),
@@ -275,13 +274,9 @@ export const chatEventSchema = z.discriminatedUnion("type", [
   z.object({
     type: z.literal("stream"),
     cursor: z.number().int(),
-    stream: streamingMessageSchema,
-  }),
-  z.object({
-    type: z.literal("stream_end"),
-    cursor: z.number().int(),
     sourceRunId: z.string().uuid(),
-    streamId: z.string().uuid().optional(),
+    /** null 表示清除该运行下的未提交流式草稿。 */
+    stream: streamingMessageSchema.nullable(),
   }),
   z.object({
     type: z.literal("mode"),
@@ -292,14 +287,6 @@ export const chatEventSchema = z.discriminatedUnion("type", [
     type: z.literal("steering"),
     cursor: z.number().int(),
     snapshot: steeringSnapshotSchema,
-  }),
-  z.object({
-    type: z.literal("agent"),
-    cursor: z.number().int(),
-    runId: z.string().uuid(),
-    attemptId: z.string().uuid(),
-    revision: z.number().int(),
-    events: z.array(runEventSchema),
   }),
 ]);
 export type ChatEvent = z.infer<typeof chatEventSchema>;

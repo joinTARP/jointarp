@@ -276,10 +276,14 @@ export const MessageEntry = memo(function MessageEntry(props: MessageEntryProps)
     props.kind === "message" && props.message.kind === "message" ? props.message : undefined;
   const scriptedMessage =
     props.kind === "message" && props.message.kind === "scripted" ? props.message : undefined;
-  const stream = props.kind === "stream" ? props.stream : undefined;
   const run = props.kind === "run" ? props.run : undefined;
+  // 公开发言（已落盘消息与流式草稿）共用同一条渲染路径，仅在 streaming 标志、mentions 与朗读按钮上有差异。
+  const streaming = props.kind === "stream";
+  const spoken: PublicMessage | StreamingMessage | undefined = streaming
+    ? props.stream
+    : publicMessage;
 
-  const speaker = publicMessage?.author ?? stream?.author;
+  const speaker = spoken?.author;
   const player = speaker?.kind === "player";
   const companion = speaker?.kind === "companion" || Boolean(run?.companionId);
   const npc = speaker?.kind === "npc";
@@ -288,26 +292,18 @@ export const MessageEntry = memo(function MessageEntry(props: MessageEntryProps)
   const assistant = Boolean(run) || Boolean(speaker && !player);
   const host = (assistant && !npc && !companion) || scriptedHost;
   const pending = Boolean(publicMessage?.pendingAgent);
-  const intent = publicMessage?.intent ?? stream?.intent;
+  const intent = spoken?.intent;
   const nickname = speaker?.label ?? scriptedMessage?.nickname ?? run?.nickname ?? "主持人";
   const speakerId =
     speaker?.id ?? scriptedMessage?.senderId ?? run?.companionId ?? run?.senderId ?? "agent";
-  const roomId = publicMessage?.roomId ?? scriptedMessage?.roomId ?? stream?.roomId ?? run!.roomId;
-  const createdAt =
-    publicMessage?.createdAt ?? scriptedMessage?.createdAt ?? stream?.createdAt ?? run!.createdAt;
-  const effectiveStatus =
-    scriptedMessage?.status ?? run?.status ?? (stream ? "running" : "complete");
-  const speechSource = publicMessage
-    ? publicMessage.text
-    : scriptedMessage
-      ? scriptedMessage.text
-      : stream
-        ? stream.text
-        : "";
-  const live =
-    Boolean(stream) ||
-    Boolean(scriptedMessage && scriptedMessage.status === "running") ||
-    Boolean(run && run.status === "running");
+  const record = spoken ?? scriptedMessage ?? run!;
+  const roomId = record.roomId;
+  const createdAt = record.createdAt;
+  const effectiveStatus = streaming
+    ? "running"
+    : (scriptedMessage?.status ?? run?.status ?? "complete");
+  const speechSource = spoken?.text ?? scriptedMessage?.text ?? "";
+  const live = effectiveStatus === "running";
   const buffered = useFrameText(speechSource, live, !live && effectiveStatus !== "complete");
   const revealing = buffered !== speechSource;
   const text = buffered;
@@ -392,19 +388,13 @@ export const MessageEntry = memo(function MessageEntry(props: MessageEntryProps)
               text={speechSource}
               enabled={speechEnabled}
               speaker={
-                assistant
-                  ? companion
+                player
+                  ? undefined
+                  : companion
                     ? { roomId, kind: "companion", id: speakerId }
-                    : npc && speaker?.path
-                      ? { roomId, kind: "npc", id: speaker.path }
+                    : npcPath
+                      ? { roomId, kind: "npc", id: npcPath }
                       : { roomId, kind: "host", id: "" }
-                  : scriptedMessage
-                    ? {
-                        roomId,
-                        kind: scriptedMessage.speakerPath ? "npc" : "host",
-                        id: scriptedMessage.speakerPath ?? "",
-                      }
-                    : undefined
               }
             />
           </div>

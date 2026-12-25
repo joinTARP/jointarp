@@ -846,12 +846,12 @@ test("同步模组后显式重新加载资源，已打开的连接显示新模�
   }
 });
 
-test("agent 增量事件还原失败时回源 chat.getRun 并派发 run 与流式通知", async () => {
+test("自包含 run 快照与流式草稿按版本单调合并，并支持 stream: null 清理草稿", async () => {
   const f = fixture();
   const roomId = f.state.sections.room.id;
   const runId = randomUUID();
   const attemptId = randomUUID();
-  const fetchedRun: AgentRun = {
+  const runningRun: AgentRun = {
     id: runId,
     roomId,
     sequence: 1,
@@ -864,8 +864,12 @@ test("agent 增量事件还原失败时回源 chat.getRun 并派发 run 与流�
     attemptId,
     agentMessages: [],
   };
+  const staleRun: AgentRun = {
+    ...runningRun,
+    revision: 1,
+  };
   const finishedRun: AgentRun = {
-    ...fetchedRun,
+    ...runningRun,
     revision: 3,
     status: "complete",
     internal: true,
@@ -874,26 +878,33 @@ test("agent 增量事件还原失败时回源 chat.getRun 并派发 run 与流�
   const getRunCalls: string[] = [];
   f.client.chat.getRun = async (input) => {
     getRunCalls.push(input.runId);
-    return fetchedRun;
+    return runningRun;
   };
   f.enqueue([
     {
       type: "chat",
       event: {
-        type: "agent",
+        type: "run",
         cursor: 1,
-        runId,
-        attemptId,
-        revision: 2,
-        events: [],
+        run: runningRun,
       },
       delivery: { id: randomUUID(), seq: 2 },
     },
     {
       type: "chat",
       event: {
-        type: "stream",
+        type: "run",
         cursor: 2,
+        run: staleRun,
+      },
+      delivery: { id: randomUUID(), seq: 3 },
+    },
+    {
+      type: "chat",
+      event: {
+        type: "stream",
+        cursor: 3,
+        sourceRunId: runId,
         stream: {
           id: streamId,
           roomId,
@@ -905,27 +916,49 @@ test("agent 增量事件还原失败时回源 chat.getRun 并派发 run 与流�
           createdAt: new Date().toISOString(),
         },
       },
-      delivery: { id: randomUUID(), seq: 3 },
+      delivery: { id: randomUUID(), seq: 4 },
+    },
+    {
+      type: "chat",
+      event: {
+        type: "stream",
+        cursor: 4,
+        sourceRunId: runId,
+        stream: null,
+      },
+      delivery: { id: randomUUID(), seq: 5 },
     },
     {
       type: "chat",
       event: {
         type: "run",
-        cursor: 3,
+        cursor: 5,
         run: finishedRun,
       },
-      delivery: { id: randomUUID(), seq: 4 },
+      delivery: { id: randomUUID(), seq: 6 },
     },
   ]);
 
-  const seenEvents: string[] = [];
+  const seenEvents: Array<{ type: string; cleared?: boolean }> = [];
   const connection = new RoomConnection(f.client, roomId, f.localModule);
-  connection.onChat((event) => seenEvents.push(event.type));
+  connection.onChat((event) =>
+    seenEvents.push(
+      event.type === "stream"
+        ? { type: event.type, cleared: event.stream === null }
+        : { type: event.type },
+    ),
+  );
   const release = connection.retain();
   try {
-    await until(() => f.acknowledgments.length === 4);
-    assert.deepEqual(getRunCalls, [runId]);
-    assert.deepEqual(seenEvents, ["agent", "stream", "run"]);
+    await until(() => f.acknowledgments.length === 6);
+    assert.deepEqual(getRunCalls, [], "自包含快照无需回源 chat.getRun");
+    // staleRun 被单调版本忽略，不会触发 onChat 派发
+    assert.deepEqual(seenEvents, [
+      { type: "run" },
+      { type: "stream", cleared: false },
+      { type: "stream", cleared: true },
+      { type: "run" },
+    ]);
     assert.equal(connection.getSnapshot().runs[0]?.status, "complete");
     assert.deepEqual(connection.getSnapshot().streams, []);
   } finally {

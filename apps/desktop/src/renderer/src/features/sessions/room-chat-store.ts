@@ -1,4 +1,3 @@
-import { applyRunEvent } from "@jointarp/core/shared/agent-message";
 import type {
   AgentRun,
   ChatEvent,
@@ -290,11 +289,8 @@ export class RoomChatStore {
     });
   }
 
-  clearStreams(sourceRunId: string, streamId?: string) {
-    const streams = this.state.streams.filter(
-      (stream) =>
-        stream.sourceRunId !== sourceRunId || (streamId !== undefined && stream.id !== streamId),
-    );
+  clearStreams(sourceRunId: string) {
+    const streams = this.state.streams.filter((stream) => stream.sourceRunId !== sourceRunId);
     if (streams.length === this.state.streams.length) return;
     this.publish({
       streams,
@@ -319,18 +315,8 @@ export class RoomChatStore {
       this.acceptRun(event.run);
       return;
     }
-    if (event.type === "stream") {
-      this.acceptStream(event.stream);
-      return;
-    }
-    if (event.type === "stream_end") {
-      this.clearStreams(event.sourceRunId, event.streamId);
-      return;
-    }
-    const index = this.runPositions.get(event.runId);
-    const previous = index === undefined ? undefined : this.state.runs[index];
-    const updated = applyRunEvent(previous, event);
-    if (updated !== previous) this.acceptRun(updated);
+    if (event.stream) this.acceptStream(event.stream);
+    else this.clearStreams(event.sourceRunId);
   }
   async loadOlder(signal?: AbortSignal) {
     await this.refreshRequest;

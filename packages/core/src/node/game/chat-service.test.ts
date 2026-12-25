@@ -22,7 +22,7 @@ import { RPCLink } from "@orpc/client/message-port";
 import type { ContractRouterClient } from "@orpc/contract";
 import { RPCHandler } from "@orpc/server/message-port";
 
-import { applyChatEvent, applyRunEvent, chatText } from "../../shared/agent-message";
+import { applyChatEvent, chatText } from "../../shared/agent-message";
 import type {
   AgentRun,
   ChatEvent,
@@ -1687,17 +1687,20 @@ describe("房间聊天业务", () => {
     const events = new ChatEvents();
     events.publish([
       {
-        type: "agent",
-        runId: randomUUID(),
-        attemptId: randomUUID(),
-        revision: 1,
-        events: [
-          {
-            type: "message_start",
-            messageIndex: 0,
-            message: { ...modelMessage(), model: "x".repeat(9 * 1024 * 1024) },
-          },
-        ],
+        type: "run",
+        run: {
+          id: randomUUID(),
+          roomId: randomUUID(),
+          sequence: 1,
+          revision: 1,
+          anchorSequence: 0,
+          senderId: "agent",
+          nickname: "主持人",
+          createdAt: new Date().toISOString(),
+          status: "running",
+          attemptId: randomUUID(),
+          agentMessages: [{ ...modelMessage(), model: "x".repeat(9 * 1024 * 1024) }],
+        },
       },
     ]);
     assert.throws(() => events.after(events.streamId, 0, 32), /快照/);
@@ -2281,19 +2284,15 @@ it("提交后的公开正文可以重放，运行记录隐藏模型正文并保�
     resume();
     let messages = before.messages;
     let run: AgentRun | undefined;
-    const agentEventTypes: string[] = [];
+    const runSnapshots: AgentRun[] = [];
     const events = roomChatEvents(f.sessions, f.service, { roomId, afterCursor: before.cursor });
     for await (const event of events) {
       assert.ok(!JSON.stringify(event).includes(privateText));
-      if (event.type === "agent") {
-        assert.equal(event.runId, running.id);
-        agentEventTypes.push(...event.events.map(({ type }) => type));
-        run = applyRunEvent(run, event);
-      }
       if (event.type === "run") {
         run = event.run;
-        if (run.id === running.id && run.status === "complete") {
-          break;
+        if (run.id === running.id) {
+          runSnapshots.push(run);
+          if (run.status === "complete") break;
         }
       }
       messages = applyChatEvent(messages, event);
@@ -2302,7 +2301,7 @@ it("提交后的公开正文可以重放，运行记录隐藏模型正文并保�
       }
     }
 
-    assert.deepEqual(agentEventTypes, ["message_start", "usage", "message_end"]);
+    assert.ok(runSnapshots.some((item) => item.agentMessages[0]?.usage.input === 17));
     const [sent, narration] = messages;
     assert.equal(messages.length, 2);
     assert.equal(sent!.id, playerMessage.id);
@@ -3185,20 +3184,23 @@ it("统计更新终态不重复累加，回滚和通知淘汰不改变结果", a
         cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
       },
     };
-    streaming = store.appendAgentEvents(state, streaming, [
-      { type: "message_start", messageIndex: 0, message: native },
-    ]) as typeof streaming;
+    streaming = store.transaction(state, () =>
+      store.saveRun(state, { ...streaming, agentMessages: [native] }),
+    );
     assert.equal((await metrics.read()).host.current.contextTokens, 13);
     const usage = { ...native.usage, input: 100, cacheRead: 20, output: 5, totalTokens: 125 };
-    streaming = store.appendAgentEvents(state, streaming, [
-      { type: "usage", messageIndex: 0, usage },
-    ]) as typeof streaming;
+    streaming = store.transaction(state, () =>
+      store.saveRun(state, { ...streaming, agentMessages: [{ ...native, usage }] }),
+    );
     const partial = await metrics.read();
     assert.equal(partial.host.current.contextTokens, 120);
     assert.equal(partial.host.totals.totalTokens, 174);
-    store.appendAgentEvents(state, streaming, [
-      { type: "message_end", messageIndex: 0, message: { ...native, usage, stopReason: "stop" } },
-    ]);
+    store.transaction(state, () =>
+      store.saveRun(state, {
+        ...streaming,
+        agentMessages: [{ ...native, usage, stopReason: "stop" }],
+      }),
+    );
     assert.equal((await metrics.read()).host.totals.totalTokens, 174);
   } finally {
     db?.close();
@@ -4402,18 +4404,19 @@ describe("流式预览、拆表分页与成员掷骰回归", () => {
       assert.deepEqual(finalHistory.streams, []);
 
       const streamEvents = received.filter(
-        (event): event is Extract<ChatEvent, { type: "stream" }> => event.type === "stream",
+        (event): event is Extract<ChatEvent, { type: "stream" }> =>
+          event.type === "stream" && event.stream !== null,
       );
       assert.deepEqual(
         streamEvents
-          .filter((event) => event.stream.id === narratorDraft.id)
-          .map((event) => event.stream.text),
+          .filter((event) => event.stream!.id === narratorDraft.id)
+          .map((event) => event.stream!.text),
         ["夜色", "夜色笼罩广场。"],
       );
       assert.deepEqual(
         streamEvents
-          .filter((event) => event.stream.id === npcDraft.id)
-          .map((event) => event.stream.text),
+          .filter((event) => event.stream!.id === npcDraft.id)
+          .map((event) => event.stream!.text),
         ["站住", "站住，口令！"],
       );
 
@@ -4438,7 +4441,7 @@ describe("流式预览、拆表分页与成员掷骰回归", () => {
   });
 
   it.each(["cancel", "failure"] as const)(
-    "submit_message 流式预览在运行%s时发出 stream_end 清除草稿且不污染消息",
+    "submit_message 流式预览在运行%s时发出空 stream 清除草稿且不污染消息",
     async (mode) => {
       let draftReady!: () => void;
       const hasDraft = new Promise<void>((resolve) => {
@@ -4489,7 +4492,7 @@ describe("流式预览、拆表分页与成员掷骰回归", () => {
             abort.signal,
           )) {
             received.push(event);
-            if (event.type === "stream_end") break;
+            if (event.type === "stream" && event.stream === null) break;
           }
         })();
         const playerMsg = await f.service.send(
@@ -4518,12 +4521,12 @@ describe("流式预览、拆表分页与成员掷骰回归", () => {
           [playerMsg.id],
         );
         assert.ok(!JSON.stringify(after.messages).includes("未提交的半截草稿"));
-        const streamEnd = received.find(
-          (event): event is Extract<ChatEvent, { type: "stream_end" }> =>
-            event.type === "stream_end",
+        const streamClear = received.find(
+          (event): event is Extract<ChatEvent, { type: "stream" }> =>
+            event.type === "stream" && event.stream === null,
         );
-        assert.ok(streamEnd);
-        assert.equal(streamEnd.sourceRunId, running.id);
+        assert.ok(streamClear);
+        assert.equal(streamClear.sourceRunId, running.id);
       } finally {
         abort.abort();
         await f.close();
