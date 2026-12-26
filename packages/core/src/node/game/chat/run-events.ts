@@ -3,9 +3,10 @@ import type { AssistantMessage } from "@earendil-works/pi-ai";
 import { agentDetailSchema, type AgentDetail } from "../../../shared/agent-details";
 import { publicAssistantSchema } from "../../../shared/game";
 import type { AgentRun, PublicAgentEvent, PiMessageReference } from "../../../shared/game";
+import type { MentionTarget } from "../../../shared/mentions";
 import type { RunResources } from "./run-diagnostics";
 import type { ChatStore } from "./store";
-import type { SubmitToolCallEvent } from "./stream-preview";
+import { SubmitMessagePreview } from "./stream-preview";
 import type { RoomState } from "./types";
 
 export function createRunEventBuffer(
@@ -14,8 +15,15 @@ export function createRunEventBuffer(
   resources: RunResources,
   run: AgentRun,
   abort: AbortController,
-  onSubmitStream?: (event: SubmitToolCallEvent) => void,
+  initializationOnly = false,
 ) {
+  const preview = new SubmitMessagePreview(
+    run,
+    (stream) => {
+      if (!abort.signal.aborted && !state.closed) store.publishStream(state, stream);
+    },
+    (sourceRunId) => store.clearStreams(state, sourceRunId),
+  );
   let latest = run;
   let dirtyMessages: AssistantMessage[] | undefined;
   let dirtyAffectsRoomState = false;
@@ -71,6 +79,7 @@ export function createRunEventBuffer(
   };
 
   return {
+    claimMessage: (operationId: string) => preview.claim(operationId),
     reload: () => {
       flush();
       latest = store.run(state, latest.id);
@@ -109,7 +118,7 @@ export function createRunEventBuffer(
       }
       if (firstTool) state.events.emit("change");
     },
-    event: (raw: PublicAgentEvent) => {
+    event: (raw: PublicAgentEvent, targets: readonly MentionTarget[]) => {
       if (abort.signal.aborted) return;
       if (
         raw.type === "toolcall_start" ||
@@ -117,7 +126,8 @@ export function createRunEventBuffer(
         raw.type === "toolcall_end"
       ) {
         if (raw.type !== "toolcall_delta") markToolCall();
-        if (raw.toolCall.name === "submit_message") onSubmitStream?.(raw);
+        if (!initializationOnly && !state.closed && raw.toolCall.name === "submit_message")
+          preview.handle(raw, targets);
         return;
       }
       if (raw.type !== "message_start" && raw.type !== "message_end" && raw.type !== "usage")
@@ -142,6 +152,7 @@ export function createRunEventBuffer(
     },
     close: () => {
       if (timer) clearTimeout(timer);
+      preview.clear();
     },
     hasToolCall: () => hasToolCall,
   };

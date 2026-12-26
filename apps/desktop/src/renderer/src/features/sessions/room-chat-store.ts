@@ -1,3 +1,4 @@
+import { sameStream } from "@jointarp/core/shared/agent-message";
 import type {
   AgentRun,
   ChatEvent,
@@ -36,23 +37,6 @@ export function emptyRoomChat(): RoomChatSnapshot {
     steering: { enabled: false, revision: 0, entries: [] },
     isHost: false,
   };
-}
-
-function sameStream(a: StreamingMessage, b: StreamingMessage): boolean {
-  return (
-    a.id === b.id &&
-    a.roomId === b.roomId &&
-    a.runId === b.runId &&
-    a.sourceRunId === b.sourceRunId &&
-    a.text === b.text &&
-    a.intent === b.intent &&
-    a.replyToMessageId === b.replyToMessageId &&
-    a.createdAt === b.createdAt &&
-    a.author.kind === b.author.kind &&
-    a.author.id === b.author.id &&
-    a.author.label === b.author.label &&
-    a.author.path === b.author.path
-  );
 }
 
 /** 消息、运行记录、流式草稿、提交模式和待提交集合的唯一状态归属，统一合并通知、响应和历史。 */

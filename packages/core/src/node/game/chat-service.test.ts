@@ -4256,281 +4256,210 @@ it("未接收批次重启后不自动运行，可重试或放弃；原生已接�
 });
 
 describe("流式预览、拆表分页与成员掷骰回归", () => {
-  it("submit_message 流式预览推送旁白与 NPC 草稿，落盘沿用同一 ID 并清除草稿", async () => {
-    let releaseNarrator!: () => void;
-    let releaseNpc!: () => void;
-    const waitNarrator = new Promise<void>((resolve) => {
-      releaseNarrator = resolve;
-    });
-    const waitNpc = new Promise<void>((resolve) => {
-      releaseNpc = resolve;
-    });
-    let narratorReady!: () => void;
-    let npcReady!: () => void;
-    const narratorStreamed = new Promise<void>((resolve) => {
-      narratorReady = resolve;
-    });
-    const npcStreamed = new Promise<void>((resolve) => {
-      npcReady = resolve;
-    });
+  // 保持同一次运行活跃，由测试驱动工具事件，区分提交时清理和运行结束时清理。
+  async function previewFixture() {
+    const ready = Promise.withResolvers<Parameters<Runtime["run"]>[0]>();
+    const done = Promise.withResolvers<void>();
     const f = await fixture({
       run: async (args) => {
-        args.onAgentEvent({ type: "message_start", messageIndex: 0, message: modelMessage() });
-        args.onAgentEvent({
-          type: "toolcall_start",
-          messageIndex: 0,
-          contentIndex: 0,
-          toolCall: {
-            type: "toolCall",
-            id: "call-narrator",
-            name: "submit_message",
-            arguments: { text: "" },
-          },
-        });
-        args.onAgentEvent({
-          type: "toolcall_delta",
-          messageIndex: 0,
-          contentIndex: 0,
-          toolCall: {
-            type: "toolCall",
-            id: "call-narrator",
-            name: "submit_message",
-            arguments: { text: "夜色" },
-          },
-        });
-        args.onAgentEvent({
-          type: "toolcall_end",
-          messageIndex: 0,
-          contentIndex: 0,
-          toolCall: {
-            type: "toolCall",
-            id: "call-narrator",
-            name: "submit_message",
-            arguments: { text: "夜色笼罩广场。" },
-          },
-        });
-        narratorReady();
-        await waitNarrator;
-        args.submitMessage!({
-          operationId: `${args.runId}:call-narrator`,
-          text: "夜色笼罩广场。",
-        });
-
-        const npcSpeaker = { kind: "npc", path: "角色/卫兵", name: "卫兵" } as const;
-        args.onAgentEvent({
-          type: "toolcall_start",
-          messageIndex: 0,
-          contentIndex: 1,
-          toolCall: {
-            type: "toolCall",
-            id: "call-npc",
-            name: "submit_message",
-            arguments: { speaker: npcSpeaker, text: "" },
-          },
-        });
-        args.onAgentEvent({
-          type: "toolcall_delta",
-          messageIndex: 0,
-          contentIndex: 1,
-          toolCall: {
-            type: "toolCall",
-            id: "call-npc",
-            name: "submit_message",
-            arguments: { speaker: npcSpeaker, text: "站住" },
-          },
-        });
-        args.onAgentEvent({
-          type: "toolcall_end",
-          messageIndex: 0,
-          contentIndex: 1,
-          toolCall: {
-            type: "toolCall",
-            id: "call-npc",
-            name: "submit_message",
-            arguments: { speaker: npcSpeaker, text: "站住，口令！" },
-          },
-        });
-        npcReady();
-        await waitNpc;
-        args.submitMessage!({
-          operationId: `${args.runId}:call-npc`,
-          text: "站住，口令！",
-          speaker: npcSpeaker,
-        });
+        args.signal.addEventListener("abort", () => done.resolve(), { once: true });
+        ready.resolve(args);
+        await done.promise;
       },
     });
     const abort = new AbortController();
-    try {
-      const before = await f.service.history({ roomId: f.room.id, limit: 50 });
-      const received: ChatEvent[] = [];
-      const streamTask = (async () => {
-        for await (const event of roomChatEvents(
-          f.sessions,
-          f.service,
-          { roomId: f.room.id, afterCursor: before.cursor },
-          abort.signal,
-        )) {
-          received.push(event);
-          if (event.type === "run" && event.run.status === "complete") break;
-        }
-      })();
-      await f.service.send(
-        { roomId: f.room.id, clientMessageId: randomUUID(), text: "走进广场", chatOnly: false },
-        player,
-      );
-      await narratorStreamed;
-      const midNarrator = await f.service.history({ roomId: f.room.id, limit: 50 });
-      assert.equal(midNarrator.streams.length, 1);
-      const narratorDraft = midNarrator.streams[0]!;
-      assert.deepEqual(narratorDraft.author, { kind: "host", id: "agent", label: "主持人" });
-      assert.equal(narratorDraft.text, "夜色笼罩广场。");
-      releaseNarrator();
-
-      await npcStreamed;
-      const midNpc = await f.service.history({ roomId: f.room.id, limit: 50 });
-      assert.equal(midNpc.streams.length, 1);
-      const npcDraft = midNpc.streams[0]!;
-      assert.deepEqual(npcDraft.author, {
-        kind: "npc",
-        id: "角色/卫兵",
-        label: "卫兵",
-        path: "角色/卫兵",
-      });
-      assert.equal(npcDraft.text, "站住，口令！");
-      releaseNpc();
-
-      await streamTask;
-      const finalHistory = await f.service.history({ roomId: f.room.id, limit: 50 });
-      assert.deepEqual(finalHistory.streams, []);
-
-      const streamEvents = received.filter(
-        (event): event is Extract<ChatEvent, { type: "stream" }> =>
-          event.type === "stream" && event.stream !== null,
-      );
-      assert.deepEqual(
-        streamEvents
-          .filter((event) => event.stream!.id === narratorDraft.id)
-          .map((event) => event.stream!.text),
-        ["夜色", "夜色笼罩广场。"],
-      );
-      assert.deepEqual(
-        streamEvents
-          .filter((event) => event.stream!.id === npcDraft.id)
-          .map((event) => event.stream!.text),
-        ["站住", "站住，口令！"],
-      );
-
-      const narratorMsg = finalHistory.messages.find(
-        (message) => message.kind === "message" && message.author.kind === "host",
-      );
-      const npcMsg = finalHistory.messages.find(
-        (message) => message.kind === "message" && message.author.kind === "npc",
-      );
-      assert.ok(narratorMsg?.kind === "message");
-      assert.ok(npcMsg?.kind === "message");
-      assert.equal(narratorMsg.id, narratorDraft.id);
-      assert.equal(npcMsg.id, npcDraft.id);
-      assert.equal(narratorMsg.text, "夜色笼罩广场。");
-      assert.equal(npcMsg.text, "站住，口令！");
-    } finally {
-      releaseNarrator();
-      releaseNpc();
+    onTestFinished(async () => {
       abort.abort();
+      done.resolve();
       await f.close();
+    });
+    const roomId = f.room.id;
+    const history = () => f.service.history({ roomId, limit: 50 });
+    const afterCursor = (await history()).cursor;
+    const playerMsg = await f.service.send(
+      { roomId, clientMessageId: randomUUID(), text: "走进广场", chatOnly: false },
+      player,
+    );
+    const args = await ready.promise;
+    useFakeTimers({ now: Date.now() });
+    args.onAgentEvent({ type: "message_start", messageIndex: 0, message: modelMessage() });
+    function emit(
+      type: "toolcall_start" | "toolcall_delta" | "toolcall_end",
+      id: "host" | "npc",
+      text: string,
+      speaker?: { kind: "npc"; path?: string; name?: string },
+    ) {
+      args.onAgentEvent({
+        type,
+        messageIndex: 0,
+        contentIndex: id === "npc" ? 1 : 0,
+        toolCall: {
+          type: "toolCall",
+          id,
+          name: "submit_message",
+          arguments: { text, ...(speaker && { speaker }) },
+        },
+      });
     }
+    async function collectStreams() {
+      const updates: [string, string][] = [];
+      const events = roomChatEvents(f.sessions, f.service, { roomId, afterCursor }, abort.signal);
+      for await (const event of events) {
+        if (event.type !== "stream") continue;
+        if (!event.stream) return { updates, cleared: event.sourceRunId };
+        updates.push([event.stream.id, event.stream.text]);
+      }
+      return { updates, cleared: undefined };
+    }
+    return { service: f.service, roomId, playerMsg, args, done, history, emit, collectStreams };
+  }
+
+  it("旁白与 NPC 草稿独立节流，结束时立即推送，提交时各自沿用 ID 并清除", async () => {
+    const { args, done, history, emit, collectStreams } = await previewFixture();
+    const delivery = collectStreams();
+    const speaker = { kind: "npc", path: "角色/卫兵.json", name: "卫兵" } as const;
+    emit("toolcall_start", "host", "");
+    emit("toolcall_delta", "host", "夜色");
+    advanceTimersByTime(20);
+    emit("toolcall_delta", "host", "夜色笼罩");
+    emit("toolcall_start", "npc", "", { kind: "npc" });
+    emit("toolcall_delta", "npc", "站住", speaker);
+    const drafts = (await history()).streams;
+    assert.deepEqual(
+      drafts.map((s) => s.text),
+      ["夜色", "站住"],
+    );
+    const [host, npc] = drafts;
+    assert.ok(host && npc);
+    assert.deepEqual(host.author, { kind: "host", id: "agent", label: "主持人" });
+    assert.deepEqual(npc.author, {
+      kind: "npc",
+      id: "角色/卫兵",
+      label: "卫兵",
+      path: "角色/卫兵",
+    });
+    advanceTimersByTime(20);
+    assert.equal((await history()).streams[0]!.text, "夜色笼罩");
+    emit("toolcall_delta", "host", "夜色笼罩广");
+    emit("toolcall_end", "host", "夜色笼罩广场。");
+    assert.equal((await history()).streams[0]!.text, "夜色笼罩广场。");
+    emit("toolcall_delta", "npc", "站住", speaker);
+    advanceTimersByTime(40);
+    emit("toolcall_end", "npc", "站住，口令！", speaker);
+    assert.deepEqual(
+      (await history()).streams.map((s) => s.text),
+      ["夜色笼罩广场。", "站住，口令！"],
+    );
+    args.submitMessage!({ operationId: args.runId + ":host", text: "夜色笼罩广场。" });
+    assert.deepEqual(
+      (await history()).streams.map((s) => s.id),
+      [npc.id],
+    );
+    args.submitMessage!({ operationId: args.runId + ":npc", text: "站住，口令！", speaker });
+    advanceTimersByTime(40);
+    useRealTimers();
+    const committed = await history();
+    assert.deepEqual(committed.streams, []);
+    assert.equal(committed.runs[0]?.status, "running");
+    const replies = committed.messages.slice(1);
+    assert.deepEqual(
+      replies.map((m) => m.id),
+      [host.id, npc.id],
+    );
+    assert.deepEqual(replies.map(chatText), ["夜色笼罩广场。", "站住，口令！"]);
+    assert.deepEqual(
+      replies.map((m) => m.kind === "message" && m.author),
+      [host.author, npc.author],
+    );
+    done.resolve();
+    const { updates, cleared } = await delivery;
+    assert.equal(cleared, args.runId);
+    assert.deepEqual(updates, [
+      [host.id, "夜色"],
+      [npc.id, "站住"],
+      [host.id, "夜色笼罩"],
+      [host.id, "夜色笼罩广场。"],
+      [npc.id, "站住，口令！"],
+    ]);
+    assert.deepEqual((await history()).streams, []);
+  });
+
+  it("NPC 路径不完整时先显示主持，正式提交拒绝无效路径，补齐后沿用草稿 ID", async () => {
+    const { args, history, emit } = await previewFixture();
+    const speaker = { kind: "npc", path: "角色" } as const;
+    const text = "站住。";
+    emit("toolcall_delta", "npc", text, speaker);
+    const draft = (await history()).streams[0]!;
+    assert.equal(draft.author.kind, "host");
+    const operationId = args.runId + ":npc";
+    assert.throws(() => args.submitMessage!({ operationId, text, speaker }), /NPC 文档路径无效/);
+    const guard = { ...speaker, path: "角色/卫兵" };
+    emit("toolcall_end", "npc", text, guard);
+    assert.equal((await history()).streams[0]?.author.kind, "npc");
+    assert.equal(args.submitMessage!({ operationId, text, speaker: guard }).messageId, draft.id);
+    assert.deepEqual((await history()).streams, []);
+  });
+
+  it("主持插话切段后，同名工具调用只接管新草稿，旧分段的延迟推送失效", async () => {
+    const { service, roomId, args, history, emit } = await previewFixture();
+    await service.steering.setEnabled(roomId, true, true);
+    await service.steering.enqueue({ roomId, clientRequestId: randomUUID(), text: "补充" }, player);
+    emit("toolcall_delta", "host", "插话前");
+    emit("toolcall_delta", "host", "插话前的草稿");
+    const old = (await history()).streams[0]!;
+    const batch = args.takeSteering!()!;
+    args.onSteering!({
+      batch,
+      reference: { sessionId: "test-session", beforeEntryId: null, afterEntryId: "steering" },
+    });
+    emit("toolcall_delta", "host", "插话后");
+    advanceTimersByTime(40);
+    const { streams } = await history();
+    assert.equal(streams.length, 1);
+    const draft = streams[0]!;
+    assert.equal(draft.text, "插话后");
+    assert.notEqual(draft.id, old.id);
+    assert.equal(draft.runId, args.runId);
+    assert.equal(draft.sourceRunId, batch.nextRun.id);
+    emit("toolcall_delta", "host", "插话后的");
+    emit("toolcall_delta", "host", "插话后的草稿");
+    args.submitMessage!({ operationId: args.runId + ":host", text: "插话后的完整消息" });
+    advanceTimersByTime(40);
+    useRealTimers();
+    const page = await history();
+    assert.deepEqual(page.streams, []);
+    const message = page.messages.at(-1);
+    assert.ok(message?.kind === "message");
+    assert.equal(message.text, "插话后的完整消息");
+    assert.equal(message.id, draft.id);
+    assert.equal(message.createdAt, draft.createdAt);
+    assert.equal(message.sourceRunId, batch.nextRun.id);
   });
 
   it.each(["cancel", "failure"] as const)(
     "submit_message 流式预览在运行%s时发出空 stream 清除草稿且不污染消息",
     async (mode) => {
-      let draftReady!: () => void;
-      const hasDraft = new Promise<void>((resolve) => {
-        draftReady = resolve;
-      });
-      let failRun!: (error: Error) => void;
-      const f = await fixture({
-        run: async (args) => {
-          args.onAgentEvent({ type: "message_start", messageIndex: 0, message: modelMessage() });
-          args.onAgentEvent({
-            type: "toolcall_start",
-            messageIndex: 0,
-            contentIndex: 0,
-            toolCall: {
-              type: "toolCall",
-              id: "call-aborted",
-              name: "submit_message",
-              arguments: { text: "" },
-            },
-          });
-          args.onAgentEvent({
-            type: "toolcall_delta",
-            messageIndex: 0,
-            contentIndex: 0,
-            toolCall: {
-              type: "toolCall",
-              id: "call-aborted",
-              name: "submit_message",
-              arguments: { text: "未提交的半截草稿" },
-            },
-          });
-          draftReady();
-          await new Promise<void>((resolve, reject) => {
-            failRun = reject;
-            args.signal.addEventListener("abort", () => resolve(), { once: true });
-          });
-        },
-      });
-      const abort = new AbortController();
-      try {
-        const before = await f.service.history({ roomId: f.room.id, limit: 50 });
-        const received: ChatEvent[] = [];
-        const streamTask = (async () => {
-          for await (const event of roomChatEvents(
-            f.sessions,
-            f.service,
-            { roomId: f.room.id, afterCursor: before.cursor },
-            abort.signal,
-          )) {
-            received.push(event);
-            if (event.type === "stream" && event.stream === null) break;
-          }
-        })();
-        const playerMsg = await f.service.send(
-          { roomId: f.room.id, clientMessageId: randomUUID(), text: "试探前进", chatOnly: false },
-          player,
-        );
-        await hasDraft;
-        const mid = await f.service.history({ roomId: f.room.id, limit: 50 });
-        assert.equal(mid.streams.length, 1);
-        assert.equal(mid.streams[0]!.text, "未提交的半截草稿");
-        const running = mid.runs[0]!;
-        assert.ok(running);
+      const { service, roomId, playerMsg, args, done, history, emit, collectStreams } =
+        await previewFixture();
+      const delivery = collectStreams();
+      emit("toolcall_start", "host", "");
+      emit("toolcall_delta", "host", "未提交的半截草稿");
+      assert.deepEqual(
+        (await history()).streams.map((s) => s.text),
+        ["未提交的半截草稿"],
+      );
+      if (mode === "cancel") await service.cancel(roomId, args.runId);
+      else done.reject(new Error("stream failure"));
 
-        if (mode === "cancel") await f.service.cancel(f.room.id, running.id);
-        else failRun(new Error("stream failure"));
-
-        await streamTask;
-        const after = await waitFor(async () => {
-          const page = await f.service.history({ roomId: f.room.id, limit: 50 });
-          assert.equal(page.runs[0]?.status, mode === "cancel" ? "cancelled" : "failed");
-          return page;
-        });
-        assert.deepEqual(after.streams, []);
-        assert.deepEqual(
-          after.messages.map((message) => message.id),
-          [playerMsg.id],
-        );
-        assert.ok(!JSON.stringify(after.messages).includes("未提交的半截草稿"));
-        const streamClear = received.find(
-          (event): event is Extract<ChatEvent, { type: "stream" }> =>
-            event.type === "stream" && event.stream === null,
-        );
-        assert.ok(streamClear);
-        assert.equal(streamClear.sourceRunId, running.id);
-      } finally {
-        abort.abort();
-        await f.close();
-      }
+      assert.equal((await delivery).cleared, args.runId);
+      const after = await history();
+      assert.equal(after.runs[0]?.status, mode === "cancel" ? "cancelled" : "failed");
+      assert.deepEqual(after.streams, []);
+      assert.deepEqual(
+        after.messages.map((message) => message.id),
+        [playerMsg.id],
+      );
+      assert.ok(!JSON.stringify(after.messages).includes("未提交的半截草稿"));
     },
   );
 

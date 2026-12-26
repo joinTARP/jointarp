@@ -1,144 +1,91 @@
 import { randomUUID } from "node:crypto";
 
-import { documentIdentity, documentTypeId } from "@jointarp/module/document-path";
-
+import { sameStream } from "../../../shared/agent-message";
 import type { AgentRun, PublicAgentEvent, StreamingMessage } from "../../../shared/game";
-import { resolveMentionRefs, type MentionTarget } from "../../../shared/mentions";
-import type { PublicMessageAuthor } from "../../../shared/public-message";
+import type { MentionTarget } from "../../../shared/mentions";
+import { messageOperationId, resolveMessageDraft } from "./message-draft";
 
-export type SubmitToolCallEvent = Extract<
-  PublicAgentEvent,
-  { type: "toolcall_start" | "toolcall_delta" | "toolcall_end" }
->;
+type SubmitToolCallEvent = Extract<PublicAgentEvent, { toolCall: unknown }>;
 
-interface DraftState {
-  readonly id: string;
-  readonly createdAt: string;
-  readonly sourceRunId: string;
-  pending?: StreamingMessage;
-  timer?: ReturnType<typeof setTimeout>;
-  lastAt: number;
-  lastSignature?: string;
-}
+function createDraft(publish: (stream: StreamingMessage) => void) {
+  let latest: StreamingMessage;
+  let last: StreamingMessage | undefined;
+  let lastAt = -Infinity;
+  let timer: ReturnType<typeof setTimeout> | undefined;
 
-const STREAM_THROTTLE_MS = 40;
-
-/**
- * 追踪单次运行内尚未落盘的 `submit_message` 流式草稿：
- * 预分配稳定消息 UUID 并做 40ms 节流推送，落盘时移交同 ID 实现前端原位无缝切换。
- */
-export class SubmitMessagePreview {
-  private readonly drafts = new Map<string, DraftState>();
-
-  constructor(
-    private readonly options: {
-      runId: string;
-      companion: boolean;
-      hostChat: boolean;
-      publish: (stream: StreamingMessage) => void;
-      clear: (sourceRunId: string) => void;
-      isActive: () => boolean;
-    },
-  ) {}
-
-  handle(current: AgentRun, targets: readonly MentionTarget[], raw: SubmitToolCallEvent) {
-    if (!this.options.isActive()) return;
-    const operationId = `${current.id}:${raw.toolCall.id}`;
-    let draft = this.drafts.get(operationId);
-    if (!draft) {
-      draft = {
-        id: randomUUID(),
-        createdAt: new Date().toISOString(),
-        sourceRunId: current.id,
-        lastAt: 0,
-      };
-      this.drafts.set(operationId, draft);
-    }
-    const args = raw.toolCall.arguments as Record<string, unknown>;
-    if (typeof args.text !== "string" || !args.text.length) return;
-    const confirmedMentions = resolveMentionRefs(args.mentions, targets);
-    const intent =
-      this.options.companion && args.intent === "action" && !confirmedMentions.length
-        ? "action"
-        : "chat";
-    draft.pending = {
-      id: draft.id,
-      roomId: current.roomId,
-      runId: this.options.runId,
-      sourceRunId: current.id,
-      author: this.resolveAuthor(current, targets, args),
-      text: args.text,
-      intent,
-      ...(current.replyToMessageId ? { replyToMessageId: current.replyToMessageId } : {}),
-      createdAt: draft.createdAt,
-    };
-    const elapsed = Date.now() - draft.lastAt;
-    if (raw.type === "toolcall_end" || elapsed >= STREAM_THROTTLE_MS) {
-      this.flush(operationId);
-    } else if (!draft.timer) {
-      draft.timer = setTimeout(() => this.flush(operationId), STREAM_THROTTLE_MS - elapsed);
-    }
+  function cancel() {
+    if (timer) clearTimeout(timer);
+    timer = undefined;
   }
 
-  /** 落盘前取出预分配 ID 与创建时间，并停止该条目的后续节流推送。 */
+  function flush() {
+    cancel();
+    if (last && sameStream(last, latest)) return;
+    last = latest;
+    lastAt = Date.now();
+    publish(latest);
+  }
+
+  function push(stream: StreamingMessage, final: boolean) {
+    latest = stream;
+    // 窗口从上次实际推送起算，后续增量只替换待发内容，不推迟发送。
+    const wait = 40 - (Date.now() - lastAt);
+    if (final || wait <= 0) flush();
+    else timer ??= setTimeout(flush, wait);
+  }
+
+  return { id: randomUUID(), createdAt: new Date().toISOString(), push, cancel };
+}
+
+/** 每个运行分段独立管理草稿，工具操作 ID 则沿用整次运行的 ID。 */
+export class SubmitMessagePreview {
+  private readonly drafts = new Map<string, ReturnType<typeof createDraft>>();
+
+  constructor(
+    private readonly run: AgentRun,
+    private readonly publish: (stream: StreamingMessage) => void,
+    private readonly clearStreams: (sourceRunId: string) => void,
+  ) {}
+
+  handle(raw: SubmitToolCallEvent, targets: readonly MentionTarget[]) {
+    const { run } = this;
+    const runId = run.runId ?? run.id;
+    const operationId = messageOperationId(runId, raw.toolCall.id);
+    let draft = this.drafts.get(operationId);
+    if (!draft) {
+      draft = createDraft(this.publish);
+      this.drafts.set(operationId, draft);
+    }
+    const args = raw.toolCall.arguments;
+    if (typeof args.text !== "string" || !args.text.length) return;
+    const { author, intent } = resolveMessageDraft(run, targets, args, "preview");
+    draft.push(
+      {
+        id: draft.id,
+        roomId: run.roomId,
+        runId,
+        sourceRunId: run.id,
+        author,
+        text: args.text,
+        intent,
+        ...(run.replyToMessageId ? { replyToMessageId: run.replyToMessageId } : {}),
+        createdAt: draft.createdAt,
+      },
+      raw.type === "toolcall_end",
+    );
+  }
+
   claim(operationId: string): { id: string; createdAt?: string } {
     const draft = this.drafts.get(operationId);
     if (!draft) return { id: randomUUID() };
-    if (draft.timer) clearTimeout(draft.timer);
+    draft.cancel();
     this.drafts.delete(operationId);
     return { id: draft.id, createdAt: draft.createdAt };
   }
 
-  /** 插话切段或运行结束时清理未提交草稿并通知订阅者移除。 */
-  clear(sourceRunId: string) {
-    for (const [operationId, draft] of this.drafts) {
-      if (draft.sourceRunId !== sourceRunId) continue;
-      if (draft.timer) clearTimeout(draft.timer);
-      this.drafts.delete(operationId);
-    }
-    this.options.clear(sourceRunId);
-  }
-
-  dispose() {
-    for (const draft of this.drafts.values()) if (draft.timer) clearTimeout(draft.timer);
+  clear() {
+    for (const draft of this.drafts.values()) draft.cancel();
     this.drafts.clear();
-  }
-
-  private flush(operationId: string) {
-    const draft = this.drafts.get(operationId);
-    if (!draft) return;
-    if (draft.timer) clearTimeout(draft.timer);
-    draft.timer = undefined;
-    const pending = draft.pending;
-    draft.pending = undefined;
-    if (!pending || !this.options.isActive()) return;
-    const signature = `${pending.author.kind}:${pending.author.id}:${pending.author.label}:${pending.author.path ?? ""}:${pending.intent}:${pending.text}`;
-    if (draft.lastSignature === signature) return;
-    draft.lastSignature = signature;
-    draft.lastAt = Date.now();
-    this.options.publish(pending);
-  }
-
-  private resolveAuthor(
-    current: AgentRun,
-    targets: readonly MentionTarget[],
-    rawArgs: Record<string, unknown>,
-  ): PublicMessageAuthor {
-    if (current.companionId)
-      return { kind: "companion", id: current.companionId, label: current.nickname };
-    if (!this.options.hostChat && rawArgs.speaker && typeof rawArgs.speaker === "object") {
-      const speaker = rawArgs.speaker as Record<string, unknown>;
-      if (speaker.kind === "npc" && typeof speaker.path === "string" && speaker.path.trim()) {
-        const path = documentIdentity(speaker.path.trim());
-        const isPlayerCharacter =
-          path && targets.some((t) => t.path && documentIdentity(t.path) === path);
-        if (path && documentTypeId(path) && !isPlayerCharacter) {
-          const label =
-            typeof speaker.name === "string" && speaker.name.trim() ? speaker.name.trim() : "NPC";
-          return { kind: "npc", id: path, label, path };
-        }
-      }
-    }
-    return { kind: "host", id: "agent", label: current.nickname };
+    this.clearStreams(this.run.id);
   }
 }

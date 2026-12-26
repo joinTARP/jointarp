@@ -1,11 +1,10 @@
 import { randomUUID } from "node:crypto";
 
-import { documentIdentity, documentTypeId } from "@jointarp/module/document-path";
 import { ORPCError } from "@orpc/server";
 
 import { chatText } from "../../../shared/agent-message";
 import type { AgentRun, AiConfig, ChatMessage } from "../../../shared/game";
-import { resolveMentionRefs, type MentionTarget } from "../../../shared/mentions";
+import type { MentionTarget } from "../../../shared/mentions";
 import { gameStatePrompt } from "../../sessions/game-context";
 import { readLaunchConfig, readLaunchRoom } from "../../sessions/launch-db";
 import { launchStart } from "../../sessions/launch-store";
@@ -15,11 +14,11 @@ import { companionCharacters, companionContext, readCompanions } from "../compan
 import type { ChatDice } from "./dice";
 import type { ChatInputBatches } from "./input-batches";
 import type { ChatMentionQueue } from "./mention-queue";
+import { resolveMessageDraft } from "./message-draft";
 import type { ChatNarration } from "./narration";
 import type { ChatRunDiagnostics } from "./run-diagnostics";
 import { createRunEventBuffer } from "./run-events";
 import type { ChatSteering } from "./steering";
-import { SubmitMessagePreview } from "./stream-preview";
 import type { ChatTurnQueue } from "./turn-queue";
 import type { ChatContext, RoomState, RunOptions, CompanionChain, Runtime } from "./types";
 import { isDirectMention, NoCompanionResponseError } from "./types";
@@ -103,24 +102,16 @@ export class ChatRuns {
     state.events.emit("change");
     resources.metrics.start(runRecord, auth.config.provider, auth.config.model);
     running.done = (async () => {
-      let targets: MentionTarget[] = [];
-      const preview = new SubmitMessagePreview({
-        runId: running.runId,
-        companion: Boolean(options.companion),
-        hostChat: Boolean(options.hostChat),
-        publish: (stream) => this.context.store.publishStream(state, stream),
-        clear: (sourceRunId) => this.context.store.clearStreams(state, sourceRunId),
-        isActive: () => !abort.signal.aborted && !state.closed && !options.initializationOnly,
-      });
-
-      let buffer = createRunEventBuffer(
-        this.context.store,
-        state,
-        resources,
-        runRecord,
-        abort,
-        (raw) => preview.handle(buffer.latest(), targets, raw),
-      );
+      const createBuffer = (run: AgentRun) =>
+        createRunEventBuffer(
+          this.context.store,
+          state,
+          resources,
+          run,
+          abort,
+          options.initializationOnly,
+        );
+      let buffer = createBuffer(runRecord);
       let hostTurn: string | undefined;
       let withdrewAction = false;
       let completed = false;
@@ -130,7 +121,7 @@ export class ChatRuns {
       const hostMentionedIds = new Set<string>();
       try {
         buffer.model(auth.config.provider, auth.config.model);
-        targets = await this.context.mentions.targets(state);
+        const targets = await this.context.mentions.targets(state);
         const stateContext = options.companion
           ? await companionContext(state.db, options.companion, {
               targets,
@@ -208,20 +199,12 @@ export class ChatRuns {
               : (received) => {
                   buffer.flush();
                   const previous = buffer.latest();
-                  preview.clear(previous.id);
-                  const next = this.context.steering.receive(state, received);
                   buffer.close();
+                  const next = this.context.steering.receive(state, received);
                   resources.liveDetails.finish(previous.id);
                   running.id = next.id;
                   submittedPublicMessage = false;
-                  buffer = createRunEventBuffer(
-                    this.context.store,
-                    state,
-                    resources,
-                    next,
-                    abort,
-                    (raw) => preview.handle(buffer.latest(), targets, raw),
-                  );
+                  buffer = createBuffer(next);
                   resources.metrics.start(next, auth.config.provider, auth.config.model);
                   state.events.emit("change");
                 },
@@ -251,7 +234,7 @@ export class ChatRuns {
             resources.metrics.contextTokens(buffer.latest(), tokens);
             state.events.emit("change");
           },
-          onAgentEvent: (event) => buffer.event(event),
+          onAgentEvent: (event) => buffer.event(event, targets),
           submitMessage: options.initializationOnly
             ? undefined
             : (submitted) => {
@@ -259,21 +242,15 @@ export class ChatRuns {
                 const current = buffer.latest();
                 if (state.closed || completed || this.context.activity.running(state) !== running)
                   throw new Error("当前运行已结束");
-                if (options.companion && submitted.speaker) throw new Error("队友不能指定说话人");
-                if (!options.companion && submitted.intent === "action")
-                  throw new Error("主持不能提交行动");
-                const npc = submitted.speaker?.kind === "npc" ? submitted.speaker : undefined;
-                if (npc && (!npc.path || options.hostChat))
-                  throw new Error("本轮不能使用此 NPC 身份");
-                const path = npc && documentIdentity(npc.path!);
-                if (npc && (!path || !documentTypeId(path))) throw new Error("NPC 文档路径无效");
-                if (path && targets.some((t) => t.path && documentIdentity(t.path) === path))
-                  throw new Error("不能代演玩家角色");
-                const confirmed = resolveMentionRefs(submitted.mentions, targets);
-                const action = submitted.intent === "action" && !confirmed.length;
+                const {
+                  author,
+                  intent,
+                  mentions: confirmed,
+                } = resolveMessageDraft(current, targets, submitted, "submit");
+                const action = intent === "action";
                 const payload = { sender: current.senderId, ...submitted };
                 buffer.markToolCall();
-                const claimed = preview.claim(submitted.operationId);
+                const claimed = buffer.claimMessage(submitted.operationId);
                 const result = this.context.store.transaction(
                   state,
                   () => {
@@ -292,16 +269,8 @@ export class ChatRuns {
                       runId: running.runId,
                       replyToMessageId: current.replyToMessageId,
                       createdAt: claimed.createdAt,
-                      author: path
-                        ? { kind: "npc", id: path, label: npc?.name ?? "NPC", path }
-                        : current.companionId
-                          ? { kind: "companion", id: current.companionId, label: current.nickname }
-                          : { kind: "host", id: "agent", label: current.nickname },
-                      draft: {
-                        text: submitted.text,
-                        intent: action ? "action" : "chat",
-                        mentions: confirmed,
-                      },
+                      author,
+                      draft: { text: submitted.text, intent, mentions: confirmed },
                     });
                     this.context.store.saveMessageOperation(
                       state,
@@ -530,15 +499,13 @@ export class ChatRuns {
           });
         }
       } finally {
-        preview.dispose();
         try {
-          preview.clear(buffer.latest().id);
+          buffer.close();
         } catch {
           /* 忽略清理错误。 */
         }
         failDice();
         abort.signal.removeEventListener("abort", failDice);
-        buffer.close();
         resources.liveDetails.finish(buffer.latest().id);
         this.context.activity.finishRun(state, running);
         // 预写开场要求运行槽空闲，必须等初始化运行释放后再触发播放。

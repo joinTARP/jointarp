@@ -7,6 +7,7 @@ import { parseDocumentContent } from "@jointarp/module/node/document-codec";
 import { Type } from "typebox";
 import { z } from "zod";
 
+import { messageOperationId } from "../game/chat/message-draft";
 import { endAdventure } from "../sessions/adventure-status";
 import { storedTypes } from "../sessions/character-db";
 import { frozenModule } from "../sessions/frozen-module";
@@ -303,7 +304,10 @@ export function createSubmitMessageTool(
       args.signal.throwIfAborted();
       if (!args.submitMessage || !id) throw new Error("当前无法提交消息");
       const draft = schema.parse(params);
-      const result = args.submitMessage({ ...draft, operationId: args.runId + ":" + id });
+      const result = args.submitMessage({
+        ...draft,
+        operationId: messageOperationId(args.runId, id),
+      });
       onSuccess?.(draft.text);
       return output({ committed: true, ...result });
     },

@@ -5,6 +5,7 @@ import {
   type ChatEvent,
   type ChatMessage,
   type PublicAgentEvent,
+  type StreamingMessage,
 } from "./game";
 
 /** 严格公开投影：只传递正文和显式允许的工具，不传递思考、签名或供应商私有字段。 */
@@ -28,6 +29,23 @@ export function publicAssistant(
     ...message,
     content,
   });
+}
+
+export function sameStream(a: StreamingMessage, b: StreamingMessage): boolean {
+  return (
+    a.id === b.id &&
+    a.roomId === b.roomId &&
+    a.runId === b.runId &&
+    a.sourceRunId === b.sourceRunId &&
+    a.text === b.text &&
+    a.intent === b.intent &&
+    a.replyToMessageId === b.replyToMessageId &&
+    a.createdAt === b.createdAt &&
+    a.author.kind === b.author.kind &&
+    a.author.id === b.author.id &&
+    a.author.label === b.author.label &&
+    a.author.path === b.author.path
+  );
 }
 
 export function chatText(message: ChatMessage): string {
