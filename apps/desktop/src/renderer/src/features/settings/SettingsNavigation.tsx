@@ -1,15 +1,13 @@
 import { cn } from "cn";
 import {
   ArrowLeft,
-  Bell,
   CodeXml,
-  Keyboard,
+  MessageSquare,
   Search,
   Settings,
   SlidersHorizontal,
   Sparkles,
   Sun,
-  UserRound,
   Volume2,
   type LucideIcon,
 } from "lucide-react";
@@ -26,7 +24,6 @@ import {
 } from "../../components/ui/scroll-area";
 
 export interface SettingsNavItem {
-  readonly enabled: boolean;
   readonly icon: LucideIcon;
   readonly id: string;
   readonly label: string;
@@ -39,20 +36,18 @@ export const settingsNavGroups: readonly SettingsNavGroup[] = [
   {
     label: "个人",
     items: [
-      { id: "general", label: "常规", icon: Settings, enabled: true },
-      { id: "appearance", label: "外观", icon: Sun, enabled: true },
-      { id: "profile", label: "个人资料", icon: UserRound, enabled: false },
+      { id: "general", label: "常规", icon: Settings },
+      { id: "appearance", label: "外观", icon: Sun },
+      { id: "chat", label: "聊天", icon: MessageSquare },
     ],
   },
   {
     label: "应用",
     items: [
-      { id: "ai", label: "模型配置", icon: Sparkles, enabled: true },
-      { id: "game-defaults", label: "冒险默认设置", icon: SlidersHorizontal, enabled: true },
-      { id: "tts", label: "语音供应商", icon: Volume2, enabled: true },
-      { id: "developer", label: "开发者工具", icon: CodeXml, enabled: true },
-      { id: "shortcuts", label: "键盘快捷键", icon: Keyboard, enabled: false },
-      { id: "notifications", label: "通知", icon: Bell, enabled: false },
+      { id: "ai", label: "模型服务", icon: Sparkles },
+      { id: "tts", label: "语音服务", icon: Volume2 },
+      { id: "game-defaults", label: "冒险默认设置", icon: SlidersHorizontal },
+      { id: "developer", label: "开发者工具", icon: CodeXml },
     ],
   },
 ] as const;
@@ -116,18 +111,13 @@ export function SettingsNavigation({
                             <Button
                               className={cn(
                                 "relative h-9 w-full min-w-0 justify-start gap-3 px-2.5 text-sm transition-colors duration-150 motion-reduce:transition-none",
-                                item.enabled
-                                  ? cn(
-                                      "hover:bg-sidebar-accent/60 active:bg-sidebar-accent/60 hover:text-sidebar-accent-foreground",
-                                      isActive
-                                        ? "text-sidebar-accent-foreground"
-                                        : "text-muted-foreground",
-                                    )
-                                  : "text-muted-foreground/45 cursor-default",
+                                "hover:bg-sidebar-accent/60 active:bg-sidebar-accent/60 hover:text-sidebar-accent-foreground",
+                                isActive
+                                  ? "text-sidebar-accent-foreground"
+                                  : "text-muted-foreground",
                               )}
                               key={item.id}
                               variant="ghost"
-                              disabled={!item.enabled}
                               aria-current={isActive ? "page" : undefined}
                               onClick={() => onSelect(item.id)}
                             >

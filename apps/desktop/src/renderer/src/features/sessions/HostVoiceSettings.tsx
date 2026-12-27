@@ -286,7 +286,7 @@ function HostVoiceForm({ roomId, onSaved }: { roomId: string; onSaved: () => voi
       ) : null}
       {!settings.data?.hasKey && !settings.isPending ? (
         <p className="text-muted-foreground text-xs">
-          可先保存声音；试听前请在应用设置 → 语音供应商中连接供应商。
+          可先保存声音；试听前请在应用设置 → 语音服务中连接服务商。
         </p>
       ) : null}
       <div className="flex flex-wrap gap-2">

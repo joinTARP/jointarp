@@ -38,7 +38,7 @@ export function RoomHostSettings({ roomId }: RoomSettingsProps) {
   const modelSession = useDialogSession(modelOpen);
   return (
     <>
-      <SettingsSection title="主持模型">
+      <SettingsSection title="主持模型" description="只影响当前冒险，从下一次主持调用开始生效。">
         <Dialog open={modelOpen} onOpenChange={setModelOpen}>
           <div className="flex items-center justify-between gap-6">
             <div className="min-w-0">
@@ -103,7 +103,7 @@ export function RoomChatSettings({ roomId }: RoomSettingsProps) {
     <>
       <RoomSteeringSettings roomId={roomId} />
       <RoomConfigurationSettings roomId={roomId} section="context" />
-      <SettingsSection title="自动压缩">
+      <SettingsSection title="自动压缩" description="只影响当前冒险，从下一次模型调用开始生效。">
         <Dialog open={compactionOpen} onOpenChange={setCompactionOpen}>
           <div className="flex items-center justify-between gap-6">
             <div className="min-w-0">
@@ -181,7 +181,7 @@ function RoomDisplayForm({ roomId }: RoomSettingsProps) {
   }
   return (
     <>
-      <SettingsSection title="信息显示">
+      <SettingsSection title="信息显示" description="只影响当前冒险的本机显示。">
         <div className="space-y-2">
           <div className="flex items-center justify-between gap-6">
             <div>

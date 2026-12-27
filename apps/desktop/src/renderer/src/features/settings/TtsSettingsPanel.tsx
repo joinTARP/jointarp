@@ -105,8 +105,8 @@ export function TtsSettingsPanel() {
     <>
       <PageToolbarHeader
         widthClassName="max-w-4xl"
-        title="语音供应商"
-        description="连接供冒险使用的语音服务。默认声音和自动朗读在冒险默认设置中调整。"
+        title="语音服务"
+        description="连接供冒险使用的语音服务。新冒险的默认声音和自动朗读在冒险默认设置中调整，已有冒险在冒险设置中调整。"
       />
       <div className="mx-auto w-full max-w-4xl space-y-5 px-9 pt-8">
         <p className="text-muted-foreground text-xs leading-6">

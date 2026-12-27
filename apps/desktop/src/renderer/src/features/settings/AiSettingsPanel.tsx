@@ -129,7 +129,7 @@ export function AiSettingsPanel({
     <>
       {embedded ? (
         <header className="px-9 pt-5">
-          <h2 className="text-xl font-semibold">模型配置</h2>
+          <h2 className="text-xl font-semibold">模型服务</h2>
           <p className="text-muted-foreground mt-2 text-sm">
             管理服务商连接与可选模型。新冒险的默认模型在冒险默认设置中选择。
           </p>
@@ -137,7 +137,7 @@ export function AiSettingsPanel({
       ) : (
         <PageToolbarHeader
           widthClassName="max-w-4xl"
-          title="模型配置"
+          title="模型服务"
           description="管理服务商连接与可选模型。新冒险的默认模型在冒险默认设置中选择。"
         />
       )}

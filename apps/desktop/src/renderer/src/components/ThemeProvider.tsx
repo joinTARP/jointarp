@@ -1,8 +1,9 @@
 import { appThemeStorageKey, appThemes, defaultAppTheme, type AppTheme } from "@shared/app-theme";
+import { useQuery } from "@tanstack/react-query";
 import { ThemeProvider as NextThemeProvider, useTheme as useNextTheme } from "next-themes";
-import { useEffect, useRef, type ReactNode } from "react";
+import { useEffect, useLayoutEffect, useRef, type ReactNode } from "react";
 
-import { desktopRpc } from "../desktop-rpc";
+import { desktopOrpc, desktopRpc } from "../desktop-rpc";
 
 interface ThemeProviderProps {
   readonly children: ReactNode;
@@ -13,9 +14,14 @@ function isAppTheme(value: string): value is AppTheme {
   return (appThemes as readonly string[]).includes(value);
 }
 
-function PersistTheme({ initialTheme }: { readonly initialTheme: AppTheme }) {
+function ApplyAppearance({ initialTheme }: { readonly initialTheme: AppTheme }) {
   const { theme } = useNextTheme();
   const lastRequestedTheme = useRef(initialTheme);
+  const { data } = useQuery(desktopOrpc.config.get.queryOptions());
+  const fontSize = data?.fontSize ?? "normal";
+  useLayoutEffect(() => {
+    document.documentElement.dataset.fontSize = fontSize;
+  }, [fontSize]);
 
   useEffect(() => {
     if (!theme || theme === lastRequestedTheme.current || !isAppTheme(theme)) return;
@@ -39,7 +45,7 @@ export function ThemeProvider({ children, initialTheme = defaultAppTheme }: Them
       enableSystem
       storageKey={appThemeStorageKey}
     >
-      <PersistTheme initialTheme={initialTheme} />
+      <ApplyAppearance initialTheme={initialTheme} />
       {children}
     </NextThemeProvider>
   );

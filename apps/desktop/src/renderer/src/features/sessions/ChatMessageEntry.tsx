@@ -494,11 +494,11 @@ export const MessageEntry = memo(function MessageEntry(props: MessageEntryProps)
           {detailsRun ? <AgentDetails key={detailsRun.id} run={detailsRun} /> : null}
           {run ? (
             run.status === "queued" ? (
-              <div className="min-h-7 text-[15px] leading-7">
+              <div className="text-chat min-h-7 leading-7">
                 <p className="text-muted-foreground">等待响应…</p>
               </div>
             ) : run.status === "running" ? (
-              <div aria-busy="true" className="min-h-7 text-[15px] leading-7">
+              <div aria-busy="true" className="text-chat min-h-7 leading-7">
                 <WaitingLine host={host} />
               </div>
             ) : null
@@ -507,7 +507,7 @@ export const MessageEntry = memo(function MessageEntry(props: MessageEntryProps)
               {mentionBadges}
               <div
                 aria-busy={live}
-                className="[&_a]:text-ring [&_pre]:bg-muted text-foreground [&_blockquote]:border-border [&_blockquote]:bg-muted [&_strong]:text-foreground min-h-7 space-y-3 text-[15px] leading-7 break-words [&_a]:underline [&_blockquote]:rounded-r-md [&_blockquote]:border-l-2 [&_blockquote]:px-4 [&_blockquote]:py-1 [&_h1]:text-2xl [&_h1]:font-semibold [&_h2]:text-xl [&_h2]:font-semibold [&_h3]:font-semibold [&_img]:max-h-96 [&_img]:rounded-xl [&_li]:ml-5 [&_ol]:list-decimal [&_p]:my-2 [&_p:first-child]:mt-0 [&_p:last-child]:mb-0 [&_pre]:overflow-auto [&_pre]:rounded-lg [&_pre]:p-3 [&_strong]:font-semibold [&_ul]:list-disc"
+                className="[&_a]:text-ring [&_pre]:bg-muted text-foreground [&_blockquote]:border-border [&_blockquote]:bg-muted [&_strong]:text-foreground text-chat min-h-7 space-y-3 leading-7 break-words [&_a]:underline [&_blockquote]:rounded-r-md [&_blockquote]:border-l-2 [&_blockquote]:px-4 [&_blockquote]:py-1 [&_h1]:text-2xl [&_h1]:font-semibold [&_h2]:text-xl [&_h2]:font-semibold [&_h3]:font-semibold [&_img]:max-h-96 [&_img]:rounded-xl [&_li]:ml-5 [&_ol]:list-decimal [&_p]:my-2 [&_p:first-child]:mt-0 [&_p:last-child]:mb-0 [&_pre]:overflow-auto [&_pre]:rounded-lg [&_pre]:p-3 [&_strong]:font-semibold [&_ul]:list-disc"
               >
                 {(live || revealing) && !text.trim() ? (
                   <WaitingLine host={host} />
@@ -524,7 +524,7 @@ export const MessageEntry = memo(function MessageEntry(props: MessageEntryProps)
             <>
               {mentionBadges}
               {publicMessage.text ? (
-                <div className="text-foreground text-[15px] leading-7 break-words [&_p]:whitespace-pre-wrap">
+                <div className="text-foreground text-chat leading-7 break-words [&_p]:whitespace-pre-wrap">
                   <NarrativeText text={publicMessage.text} />
                 </div>
               ) : null}
