@@ -326,8 +326,34 @@ test("准备卡与内部运行不占行；异常终态按 anchorSequence 定位�
   assert.equal(typingEntries[4]!.detailsRun, running);
 });
 
+test("流式输出默认隐藏重连和实时草稿，切换时只显示仍有效的内容", () => {
+  const store = new RoomChatStore({} as GameClient, "room");
+  const run: AgentRun = { ...runBase("host", 3), status: "running" };
+  const draft = streamBase("opening", run.id, 5, "故事");
+  store.initialize({ ...emptyRoomChat(), runs: [run], streams: [draft] });
+  assert.deepEqual(store.getStreamsSnapshot(), []);
+  assert.deepEqual(
+    store.getTimelineSnapshot().map((entry) => entry.kind),
+    ["run"],
+  );
+  store.acceptStream({ ...draft, text: "故事正在展开" });
+  assert.deepEqual(store.getStreamsSnapshot(), []);
+  store.setStreamingOutput(true);
+  assert.equal(store.getStreamsSnapshot()[0]?.text, "故事正在展开");
+  store.setStreamingOutput(false);
+  assert.deepEqual(
+    store.getTimelineSnapshot().map((entry) => entry.kind),
+    ["run"],
+  );
+  store.acceptMessage({ ...hostMessage(draft.id, 5, "故事开始了。"), sourceRunId: run.id });
+  assert.equal(store.getTimelineSnapshot()[0]?.kind, "message");
+  store.setStreamingOutput(true);
+  assert.deepEqual(store.getStreamsSnapshot(), []);
+});
+
 test("草稿原位转为公开消息，按单条、整段或运行结束清理并行草稿", () => {
   const store = new RoomChatStore({} as GameClient, "room");
+  store.setStreamingOutput(true);
   const run: AgentRun = { ...runBase("host", 3), status: "running" };
   const other: AgentRun = { ...runBase("guide", 4), companionId: "guide", status: "running" };
   store.acceptRun(run);

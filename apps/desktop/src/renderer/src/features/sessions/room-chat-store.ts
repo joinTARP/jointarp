@@ -11,6 +11,8 @@ import type {
 import { ChatTimeline, type ChatTimelineEntry } from "./chat-timeline";
 import { mergeMessages, mergeRuns, type GameClient } from "./game-client";
 
+const noStreams: StreamingMessage[] = [];
+
 export interface RoomChatSnapshot {
   messages: ChatMessage[];
   runs: AgentRun[];
@@ -45,6 +47,9 @@ export class RoomChatStore {
   private positions = new Map<string, number>();
   private runPositions = new Map<string, number>();
   private timeline = new ChatTimeline();
+  // 关闭时只保留最新草稿，切回时无需等下一帧或重连。
+  private drafts: StreamingMessage[] = [];
+  private streamingOutput = false;
 
   private reindexMessages(messages: ChatMessage[]) {
     this.positions.clear();
@@ -85,17 +90,34 @@ export class RoomChatStore {
     this.state = { ...this.state, ...change };
     for (const listener of this.listeners) listener();
   }
+  private publishTimeline(change: Partial<RoomChatSnapshot>, textUpdate?: StreamingMessage) {
+    const streams = this.streamingOutput ? this.drafts : noStreams;
+    const patched = textUpdate && this.timeline.replaceStreamText(textUpdate);
+    const timeline =
+      patched ??
+      this.timeline.update(
+        change.messages ?? this.state.messages,
+        change.runs ?? this.state.runs,
+        streams,
+      );
+    this.publish({ ...change, streams, timeline });
+  }
+
+  setStreamingOutput(enabled: boolean) {
+    if (this.streamingOutput === enabled) return;
+    this.streamingOutput = enabled;
+    if (this.drafts.length) this.publishTimeline({});
+  }
+
   initialize(page: Omit<RoomChatSnapshot, "initialized" | "timeline">) {
     this.reindexMessages(page.messages);
     this.reindexRuns(page.runs);
-    const streams = page.streams.filter((stream) => !this.positions.has(stream.id));
+    this.drafts = page.streams.filter((stream) => !this.positions.has(stream.id));
     this.beforeSequence = page.messages[0]?.sequence;
     const submissionMode = this.acceptSubmissionMode(page.submissionMode);
-    this.publish({
+    this.publishTimeline({
       messages: page.messages,
       runs: page.runs,
-      streams,
-      timeline: this.timeline.update(page.messages, page.runs, streams),
       submissionMode,
       pendingMessageIds: page.pendingMessageIds,
       hasMore: page.hasMore,
@@ -114,6 +136,7 @@ export class RoomChatStore {
     this.positions.clear();
     this.runPositions.clear();
     this.timeline = new ChatTimeline();
+    this.drafts = [];
     this.publish(emptyRoomChat());
   }
   async refresh(signal: AbortSignal) {
@@ -211,15 +234,10 @@ export class RoomChatStore {
       messages = mergeMessages(current, [message]);
       this.reindexMessages(messages);
     }
-    const streams = this.state.streams.some((stream) => stream.id === message.id)
-      ? this.state.streams.filter((stream) => stream.id !== message.id)
-      : this.state.streams;
-    const pendingMessageIds = this.nextPendingMessageIds(messages, [message.id]);
-    this.publish({
+    this.removeDrafts((stream) => stream.id === message.id);
+    this.publishTimeline({
       messages,
-      streams,
-      timeline: this.timeline.update(messages, this.state.runs, streams),
-      pendingMessageIds,
+      pendingMessageIds: this.nextPendingMessageIds(messages, [message.id]),
     });
   }
 
@@ -243,15 +261,8 @@ export class RoomChatStore {
       runs = mergeRuns(current, [run]);
       this.reindexRuns(runs);
     }
-    const streams =
-      run.status !== "running" && this.state.streams.some((stream) => stream.sourceRunId === run.id)
-        ? this.state.streams.filter((stream) => stream.sourceRunId !== run.id)
-        : this.state.streams;
-    this.publish({
-      runs,
-      streams,
-      timeline: this.timeline.update(this.state.messages, runs, streams),
-    });
+    if (run.status !== "running") this.removeDrafts((stream) => stream.sourceRunId === run.id);
+    this.publishTimeline({ runs });
   }
 
   acceptStream(stream: StreamingMessage) {
@@ -260,31 +271,22 @@ export class RoomChatStore {
     const sourceRun = runIndex === undefined ? undefined : this.state.runs[runIndex];
     if (sourceRun && sourceRun.status !== "running") return;
 
-    const current = this.state.streams;
+    const current = this.drafts;
     const index = current.findIndex((item) => item.id === stream.id);
     const previous = current[index];
     const textOnly = previous && sameStreamMetadata(previous, stream);
     if (textOnly && previous.text === stream.text) return;
-    const streams =
+    this.drafts =
       index >= 0
         ? current.map((item, itemIndex) => (itemIndex === index ? stream : item))
         : current.concat(stream);
-    const patched = textOnly ? this.timeline.replaceStreamText(stream) : undefined;
-    this.publish({
-      streams,
-      timeline: patched ?? this.timeline.update(this.state.messages, this.state.runs, streams),
-    });
+    if (this.streamingOutput) this.publishTimeline({}, textOnly ? stream : undefined);
   }
 
-  private clearStreams(sourceRunId: string, draftId?: string) {
-    const streams = this.state.streams.filter(
-      (stream) => stream.sourceRunId !== sourceRunId || (draftId && stream.id !== draftId),
-    );
-    if (streams.length === this.state.streams.length) return;
-    this.publish({
-      streams,
-      timeline: this.timeline.update(this.state.messages, this.state.runs, streams),
-    });
+  private removeDrafts(matches: (stream: StreamingMessage) => boolean) {
+    if (!this.drafts.some(matches)) return false;
+    this.drafts = this.drafts.filter((stream) => !matches(stream));
+    return true;
   }
 
   applyEvent(event: ChatEvent) {
@@ -305,7 +307,14 @@ export class RoomChatStore {
       return;
     }
     if (event.stream) this.acceptStream(event.stream);
-    else this.clearStreams(event.sourceRunId, event.draftId);
+    else {
+      const removed = this.removeDrafts(
+        (stream) =>
+          stream.sourceRunId === event.sourceRunId &&
+          (!event.draftId || stream.id === event.draftId),
+      );
+      if (removed && this.streamingOutput) this.publishTimeline({});
+    }
   }
   async loadOlder(signal?: AbortSignal) {
     await this.refreshRequest;
@@ -329,10 +338,9 @@ export class RoomChatStore {
         messages,
         page.messages.map((message) => message.id),
       );
-      this.publish({
+      this.publishTimeline({
         messages,
         runs,
-        timeline: this.timeline.update(messages, runs, this.state.streams),
         pendingMessageIds,
         hasMore: page.hasMore,
       });

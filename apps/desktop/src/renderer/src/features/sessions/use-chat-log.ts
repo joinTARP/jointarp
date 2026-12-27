@@ -5,15 +5,18 @@ import type {
   SubmissionModeSnapshot,
 } from "@jointarp/core/shared/game";
 import { AutomaticSpeechTracker, type SpeechPart } from "@shared/speech-text";
+import { useQuery } from "@tanstack/react-query";
 import {
   useCallback,
   useEffect,
   useEffectEvent,
+  useLayoutEffect,
   useRef,
   useState,
   useSyncExternalStore,
 } from "react";
 
+import { desktopOrpc } from "../../desktop-rpc";
 import { withCleanup } from "../../with-cleanup";
 import { marksChatUnread } from "./chat-timeline";
 import { errorMessage, type GameClient } from "./game-client";
@@ -48,6 +51,11 @@ export function useChatLog({
   playerCharacterPaths,
 }: ChatLogOptions) {
   const shared = roomConnection(client, roomId, localRoomModuleLoader);
+  const { data: config } = useQuery(desktopOrpc.config.get.queryOptions());
+  const streamingOutput = config?.streamingOutput ?? false;
+  useLayoutEffect(() => {
+    shared.chat.setStreamingOutput(streamingOutput);
+  }, [shared, streamingOutput]);
   const chatSnapshot = useChatSnapshot(shared);
   const connection = useSyncExternalStore(shared.subscribe, shared.getConnectionSnapshot);
   const chatActivity = useSyncExternalStore(shared.subscribe, shared.getChatActivitySnapshot);

@@ -101,6 +101,8 @@ export default function SettingsPage() {
                 "模组保存路径",
                 "玩家",
                 "昵称",
+                "聊天",
+                "流式输出",
                 "更新",
                 "版本",
                 "下载",

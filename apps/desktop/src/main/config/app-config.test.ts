@@ -80,10 +80,12 @@ describe("应用配置读写", () => {
     await Promise.all([
       updateAppConfig(filePath, { theme: "dark" }),
       updateAppConfig(filePath, { modulesPath: "~/modules" }),
+      updateAppConfig(filePath, { streamingOutput: true }),
     ]);
     assert.deepEqual(await readAppConfig(filePath), {
       theme: "dark",
       modulesPath: "~/modules",
+      streamingOutput: true,
     });
     assert.deepEqual(await readdir(directory), ["settings.json"]);
   });

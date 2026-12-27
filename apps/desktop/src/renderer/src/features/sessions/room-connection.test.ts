@@ -878,6 +878,7 @@ test("房间订阅直接应用运行和草稿快照，确认旧版本但不重�
     { type: "run", cursor: 5, run: { ...run, revision: 3, status: "complete", internal: true } },
   ]);
   const connection = new RoomConnection(f.client, roomId, f.localModule);
+  connection.chat.setStreamingOutput(true);
   const seen: number[] = [];
   connection.onChat((event) => seen.push(event.cursor));
   const release = connection.retain();

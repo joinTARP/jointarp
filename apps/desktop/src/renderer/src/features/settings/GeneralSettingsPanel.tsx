@@ -1,8 +1,11 @@
 import { privacyPolicyUrl } from "@shared/brand";
+import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { FolderOpen } from "lucide-react";
 
 import { PageToolbarHeader } from "../../components/StickyPageToolbar";
 import { Button } from "../../components/ui/button";
+import { Switch } from "../../components/ui/switch";
+import { configChannel, desktopOrpc } from "../../desktop-rpc";
 import { AppUpdateSettings } from "./AppUpdateSettings";
 import { PlayerSettings } from "./PlayerSettings";
 interface GeneralSettingsPanelProps {
@@ -26,10 +29,11 @@ export function GeneralSettingsPanel({
       <PageToolbarHeader
         widthClassName="max-w-4xl"
         title="常规"
-        description="设置玩家昵称和模组文件的默认保存位置。"
+        description="设置玩家昵称、聊天显示和模组保存位置。"
       />
       <div className="mx-auto w-full max-w-4xl px-9">
         <PlayerSettings />
+        <ChatSettings />
         <section className="mt-12" aria-labelledby="modules-path-heading">
           <div>
             <h2 id="modules-path-heading" className="text-base font-semibold">
@@ -82,5 +86,51 @@ export function GeneralSettingsPanel({
         </section>
       </div>
     </>
+  );
+}
+
+function ChatSettings() {
+  const client = useQueryClient();
+  const config = useQuery(desktopOrpc.config.get.queryOptions());
+  const save = useMutation(
+    desktopOrpc.config.update.mutationOptions({
+      onSuccess(next) {
+        client.setQueryData(desktopOrpc.config.get.queryOptions().queryKey, next);
+        configChannel.postMessage("updated");
+      },
+    }),
+  );
+  const error = save.error ?? config.error;
+  return (
+    <section className="mt-12" aria-labelledby="chat-settings-heading">
+      <h2 id="chat-settings-heading" className="text-base font-semibold">
+        聊天
+      </h2>
+      <div className="border-border bg-card mt-5 flex items-center justify-between gap-6 rounded-xl border p-4">
+        <div>
+          <label htmlFor="streaming-output" className="text-sm font-medium">
+            流式输出
+          </label>
+          <p
+            id="streaming-output-description"
+            className="text-muted-foreground mt-1 text-xs leading-5"
+          >
+            开启后，主持和 AI 队友的回复会边生成边显示。关闭时，每条消息生成完再显示。仅影响本机。
+          </p>
+        </div>
+        <Switch
+          id="streaming-output"
+          aria-describedby="streaming-output-description"
+          checked={config.data?.streamingOutput ?? false}
+          disabled={!config.data || save.isPending}
+          onCheckedChange={(streamingOutput) => save.mutate({ streamingOutput })}
+        />
+      </div>
+      {error && (
+        <p className="text-destructive mt-3 text-sm" role="alert">
+          {error.message}
+        </p>
+      )}
+    </section>
   );
 }
