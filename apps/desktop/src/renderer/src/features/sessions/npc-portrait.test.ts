@@ -59,16 +59,7 @@ test("AI 与预写发言按相同文档身份定位，别名和同名资料不�
   assert.deepEqual(npcPortraitDocuments([message, scripted], [portrait, other]), [portrait]);
   assert.deepEqual(
     npcPortraitDocuments([], [portrait, other], new Set(), [
-      {
-        id: "stream-npc",
-        roomId: "room",
-        runId: "run",
-        sourceRunId: "run",
-        author: { kind: "npc", id: "人物/石启明", label: "陌生人", path: "人物/石启明" },
-        text: "等等。",
-        intent: "chat",
-        createdAt: "2026-10-06T00:00:00Z",
-      },
+      { ...message, id: "stream-npc", runId: "run", sourceRunId: "run" },
     ]),
     [portrait],
   );

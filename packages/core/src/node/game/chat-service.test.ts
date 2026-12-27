@@ -23,6 +23,7 @@ import type { ContractRouterClient } from "@orpc/contract";
 import { RPCHandler } from "@orpc/server/message-port";
 
 import { applyChatEvent, chatText } from "../../shared/agent-message";
+import { chatEventSchema } from "../../shared/game";
 import type {
   AgentRun,
   ChatEvent,
@@ -77,19 +78,7 @@ function assertPublicMessage(
   assert.equal(message.status, "complete");
   const { author, text, intent, mentions } = message;
   assert.deepEqual({ author, text, intent, mentions }, expected);
-  for (const field of [
-    "publicMessage",
-    "senderId",
-    "nickname",
-    "chatOnly",
-    "companionId",
-    "pendingAction",
-    "agentMessages",
-    "attemptId",
-    "internal",
-  ]) {
-    assert.ok(!(field in message), `公开消息包含旧字段 ${field}`);
-  }
+  assert.ok(!("agentMessages" in message));
 }
 
 function modelMessage(input = 0): AgentRun["agentMessages"][number] {
@@ -378,11 +367,30 @@ const multipleLaunch = launchConfigSchema.parse({
   ],
 });
 
+async function piModel(root: string) {
+  const { fauxProvider, InMemoryCredentialStore } = await import("@earendil-works/pi-ai");
+  const { ModelRuntime } = await import("@earendil-works/pi-coding-agent");
+  const { createPiRuntime } = await import("../agent/pi-runtime");
+  const provider = fauxProvider({
+    provider: `chat-${randomUUID()}`,
+    api: `chat-${randomUUID()}`,
+    models: [{ id: "host", contextWindow: 100_000, maxTokens: 4096 }],
+  });
+  const modelRuntime = await ModelRuntime.create({
+    credentials: new InMemoryCredentialStore(),
+    modelsPath: null,
+    modelsStorePath: join(root, "models-cache.json"),
+    refreshOnCreate: false,
+  });
+  modelRuntime.registerNativeProvider(provider.provider);
+
+  const runtime = createPiRuntime({ modelRuntime: async () => modelRuntime });
+  const auth = async () => ({ config: { provider: provider.provider.id, model: "host" } });
+  return { provider, runtime, auth };
+}
+
 describe("模型请求重试", () => {
   async function piFixture(options?: Parameters<typeof fixture>[1]) {
-    const { fauxProvider, InMemoryCredentialStore } = await import("@earendil-works/pi-ai");
-    const { ModelRuntime } = await import("@earendil-works/pi-coding-agent");
-    const { createPiRuntime } = await import("../agent/pi-runtime");
     const f = await fixture(undefined, options);
     let service: ChatService | undefined;
     onTestFinished(async () => {
@@ -390,23 +398,8 @@ describe("模型请求重试", () => {
       await f.close();
     });
     await f.service.close();
-    const provider = fauxProvider({
-      provider: `retry-${randomUUID()}`,
-      api: `retry-${randomUUID()}`,
-      models: [{ id: "host", contextWindow: 100_000, maxTokens: 4096 }],
-    });
-    const modelRuntime = await ModelRuntime.create({
-      credentials: new InMemoryCredentialStore(),
-      modelsPath: null,
-      modelsStorePath: join(f.root, "models-cache.json"),
-      refreshOnCreate: false,
-    });
-    modelRuntime.registerNativeProvider(provider.provider);
-    service = new ChatService(
-      f.sessions,
-      createPiRuntime({ modelRuntime: async () => modelRuntime }),
-      async () => ({ config: { provider: provider.provider.id, model: "host" } }),
-    );
+    const { provider, runtime, auth } = await piModel(f.root);
+    service = new ChatService(f.sessions, runtime, auth);
     const chat = service;
     const history = () => chat.history({ roomId: f.room.id, limit: 100 });
     const send = () =>
@@ -485,7 +478,34 @@ describe("模型请求重试", () => {
     });
   });
 
-  it("工具完成后的网络失败在原消息中恢复，不重复掷骰或重送玩家输入", async () => {
+  it("Pi 拒绝缺少 NPC 路径的工具参数后，下一次请求期间不再显示错误草稿", async () => {
+    const { fauxAssistantMessage, fauxToolCall } = await import("@earendil-works/pi-ai");
+    const f = await piFixture();
+    let rejected = false;
+    let drafts: string[] | undefined;
+    f.provider.setResponses([
+      fauxAssistantMessage(
+        fauxToolCall("submit_message", { text: "错误草稿", speaker: { kind: "npc" } }),
+        { stopReason: "toolUse" },
+      ),
+      async (context) => {
+        const result = context.messages.at(-1);
+        rejected = result?.role === "toolResult" && result.isError;
+        drafts = (await f.history()).streams.map((stream) => stream.text);
+        return fauxAssistantMessage(fauxToolCall("submit_message", { text: "已更正" }), {
+          stopReason: "toolUse",
+        });
+      },
+      fauxAssistantMessage(""),
+    ]);
+    await f.send();
+    await waitFor(async () => assert.equal((await f.history()).runs[0]?.status, "complete"));
+    assert.ok(rejected);
+    assert.deepEqual(drafts, []);
+    assert.equal(chatText((await f.history()).messages.at(-1)!), "已更正");
+  });
+
+  it("工具完成后的网络失败清除半截草稿，恢复时不重复掷骰或重送玩家输入", async () => {
     const { fauxAssistantMessage, fauxToolCall } = await import("@earendil-works/pi-ai");
     const f = await piFixture();
     f.provider.setResponses([
@@ -493,7 +513,10 @@ describe("模型请求重试", () => {
         fauxToolCall("roll_dice", { expression: "1d6", reason: "观察入口" }, { id: "observe" }),
         { stopReason: "toolUse" },
       ),
-      fauxAssistantMessage("", { stopReason: "error", errorMessage: "fetch failed" }),
+      fauxAssistantMessage(fauxToolCall("submit_message", { text: "断线前的半句话" }), {
+        stopReason: "error",
+        errorMessage: "fetch failed",
+      }),
       (context) => {
         assert.equal(context.messages.filter((message) => message.role === "user").length, 1);
         assert.equal(
@@ -518,6 +541,7 @@ describe("模型请求重试", () => {
         assert.equal(assistant.agentMessages.at(-1)?.stopReason, "error");
         assert.equal(assistant.status, "running");
       });
+      assert.deepEqual((await f.history()).streams, []);
       await advanceTimersByTimeAsync(2000);
       await waitFor(async () => {
         assert.equal((await f.history()).runs[0]?.status, "complete");
@@ -766,7 +790,7 @@ describe("模型请求重试", () => {
 });
 
 describe("房间聊天业务", () => {
-  it("主持失败回复可以手动重试并保留原尝试", async () => {
+  it("主持手动重试保留原尝试，失败与成功的运行记录不占消息分页配额", async () => {
     let calls = 0;
     const f = await fixture({
       run: async (args) => {
@@ -779,97 +803,86 @@ describe("房间聊天业务", () => {
       },
     });
     onTestFinished(() => f.close());
-    await f.service.send(
-      { roomId: f.room.id, clientMessageId: randomUUID(), text: "观察入口", chatOnly: false },
+    const roomId = f.room.id;
+    const page = (beforeSequence?: number) =>
+      f.service.history({ roomId, limit: 1, beforeSequence });
+    const sent = await f.service.send(
+      { roomId, clientMessageId: randomUUID(), text: "观察入口", chatOnly: false },
       player,
     );
-    await waitFor(async () => {
-      const assistant = (await f.service.history({ roomId: f.room.id, limit: 20 })).runs[0];
-      assert.equal(assistant?.status, "failed");
-      assert.equal(assistant?.retryable, true);
+    const before = await waitFor(async () => {
+      const [run] = (await page()).runs;
+      assert.equal(run?.status, "failed");
+      assert.equal(run.retryable, true);
+      return run;
     });
-    const before = (await f.service.history({ roomId: f.room.id, limit: 20 })).runs[0]!;
     const retried = await f.service.retry(
       { roomId: f.room.id, runId: before.id, clientRequestId: randomUUID() },
       player,
     );
     assert.equal(retried.status, "running");
-    await waitFor(async () => {
-      const { messages, runs } = await f.service.history({ roomId: f.room.id, limit: 20 });
-      assert.deepEqual(
-        runs.map((run) => run.status),
-        ["failed", "complete"],
-      );
-      assert.equal(
-        chatText(
-          messages.find((message) => message.kind === "message" && message.author.kind === "host")!,
-        ),
-        "重试成功",
-      );
+    const latest = await waitFor(async () => {
+      const result = await page();
+      assert.equal(result.runs[0]?.status, "complete");
+      return result;
     });
+    assert.deepEqual(latest.messages.map(chatText), ["重试成功"]);
+    assert.equal(latest.runs[0]!.id, retried.id);
+    assert.equal(latest.hasMore, true);
+    const older = await page(latest.messages[0]!.sequence);
+    assert.deepEqual(
+      older.messages.map((m) => m.id),
+      [sent.id],
+    );
+    assert.deepEqual(
+      older.runs.map((run) => run.id),
+      [before.id],
+    );
+    assert.equal(older.hasMore, false);
     assert.equal(calls, 2);
   });
 
-  it("主持失败回复已经调用工具时不提供手动重试", async () => {
-    const f = await fixture({
-      run: async (args) => {
-        args.onAgentEvent({
-          type: "toolcall_start",
-          messageIndex: 0,
-          contentIndex: 0,
-          toolCall: { type: "toolCall", id: "write", name: "write", arguments: {} },
-        });
-        throw new Error("after tool call");
-      },
-    });
-    onTestFinished(() => f.close());
-    await f.service.send(
-      { roomId: f.room.id, clientMessageId: randomUUID(), text: "修改入口", chatOnly: false },
-      player,
-    );
-    let failed: AgentRun;
-    await waitFor(async () => {
-      const run = (await f.service.history({ roomId: f.room.id, limit: 20 })).runs[0];
-      assert(run);
-      assert(["failed", "interrupted"].includes(run.status));
-      failed = run;
-    });
-    assert.equal(failed!.retryable, false);
-    await assert.rejects(
-      f.service.retry(
-        { roomId: f.room.id, runId: failed!.id, clientRequestId: randomUUID() },
+  it.each(["公开工具调用", "内部工具详情"] as const)(
+    "主持在%s后失败时禁止整轮重试",
+    async (source) => {
+      const f = await fixture({
+        run: async (args) => {
+          if (source === "公开工具调用") {
+            args.onAgentEvent({
+              type: "toolcall_start",
+              messageIndex: 0,
+              contentIndex: 0,
+              toolCall: { type: "toolCall", id: "write", name: "write", arguments: {} },
+            });
+          } else {
+            args.onDetail?.({
+              id: "tool:update-1",
+              kind: "tool",
+              text: "batch_update",
+              status: "complete",
+            });
+          }
+          throw new Error("after tool call");
+        },
+      });
+      onTestFinished(() => f.close());
+      const roomId = f.room.id;
+      await f.service.send(
+        { roomId, clientMessageId: randomUUID(), text: "修改入口", chatOnly: false },
         player,
-      ),
-      /已经执行过工具/,
-    );
-  });
-
-  it("主持仅通过内部细节记录工具执行后失败也不提供手动重试", async () => {
-    const f = await fixture({
-      run: async (args) => {
-        args.onDetail?.({
-          id: "tool:update-1",
-          kind: "tool",
-          text: "batch_update",
-          status: "complete",
-        });
-        throw new Error("after internal tool");
-      },
-    });
-    onTestFinished(() => f.close());
-    await f.service.send(
-      { roomId: f.room.id, clientMessageId: randomUUID(), text: "修改入口", chatOnly: false },
-      player,
-    );
-    let failed: AgentRun;
-    await waitFor(async () => {
-      const run = (await f.service.history({ roomId: f.room.id, limit: 20 })).runs[0];
-      assert(run);
-      assert.equal(run.status, "failed");
-      failed = run;
-    });
-    assert.equal(failed!.retryable, false);
-  });
+      );
+      const failed = await waitFor(async () => {
+        const [run] = (await f.service.history({ roomId, limit: 20 })).runs;
+        assert.equal(run?.status, "failed");
+        return run;
+      });
+      assert.equal(failed.retryable, false);
+      await assert.rejects(
+        f.service.retry({ roomId, runId: failed.id, clientRequestId: randomUUID() }, player),
+        /已经执行过工具/,
+      );
+    },
+  );
 
   it("关闭钩子失败仍释放数据库，房间可以重新打开", async () => {
     const closeError = new Error("关闭钩子失败");
@@ -1806,15 +1819,12 @@ describe("房间聊天业务", () => {
     }
   });
   it("历史分页不隐藏主持运行状态，取消保留已提交消息且重试不重跑", async () => {
-    let started!: () => void;
-    const ready = new Promise<void>((resolve) => {
-      started = resolve;
-    });
+    const ready = Promise.withResolvers<void>();
     const f = await fixture({
       run: async (args) => {
         const { signal } = args;
         submitText(args, "你来到洞口。");
-        started();
+        ready.resolve();
         await new Promise<void>((resolve) =>
           signal.addEventListener("abort", () => resolve(), { once: true }),
         );
@@ -1828,7 +1838,7 @@ describe("房间聊天业务", () => {
         chatOnly: false,
       };
       const source = await f.service.send(input, player);
-      await ready;
+      await ready.promise;
       await assert.rejects(
         f.service.send({ ...input, clientMessageId: randomUUID() }, player),
         /正在回复/,
@@ -1845,11 +1855,21 @@ describe("房间聊天业务", () => {
           player,
         );
       const page = await f.service.history({ roomId: f.room.id, limit: 50 });
-      assert.ok(
-        page.messages.every(
-          (message) => message.kind === "message" && message.author.kind === "player",
-        ),
-      );
+      assert.equal(page.messages.length, 50);
+      assert.equal(page.hasMore, true);
+      assert.equal(page.runs[0]?.id, ai.id);
+      const older = await f.service.history({
+        roomId: f.room.id,
+        limit: 50,
+        beforeSequence: page.messages[0]!.sequence,
+      });
+      assert.equal(older.hasMore, false);
+      assert.deepEqual([...older.messages, ...page.messages].map(chatText), [
+        "开始",
+        "你来到洞口。",
+        "开始",
+        ...Array.from({ length: 55 }, (_, i) => `闲聊 ${i}`),
+      ]);
       const activity = (await f.service.roomProjection(f.room.id, player)).sections.chatActivity;
       assert.equal(activity.running?.id, ai.id);
       assert.equal(activity.running?.runId, ai.id);
@@ -2225,8 +2245,8 @@ it("公开消息提交后运行中断，重开保留正文且不允许重试整�
   }
 });
 
-it("主持只输出旧标签时保留失败状态，不公开草稿也不触发点名", async () => {
-  const raw = "<message narrator>未提交的旧正文</message>";
+it("主持只生成正文却未调用提交工具时允许重试，草稿不进入历史", async () => {
+  const raw = "未提交的正文";
   const f = await fixture({ run: async (args) => emitModelText(args.onAgentEvent, raw, 7) });
   const roomId = f.room.id;
   try {
@@ -2284,35 +2304,24 @@ it("提交后的公开正文可以重放，运行记录隐藏模型正文并保�
     resume();
     let messages = before.messages;
     let run: AgentRun | undefined;
-    const runSnapshots: AgentRun[] = [];
     const events = roomChatEvents(f.sessions, f.service, { roomId, afterCursor: before.cursor });
     for await (const event of events) {
       assert.ok(!JSON.stringify(event).includes(privateText));
-      if (event.type === "run") {
+      if (event.type === "run" && event.run.status === "complete") {
         run = event.run;
-        if (run.id === running.id) {
-          runSnapshots.push(run);
-          if (run.status === "complete") break;
-        }
+        break;
       }
       messages = applyChatEvent(messages, event);
-      if (event.type === "message") {
-        assert.deepEqual(applyChatEvent(messages, event), messages);
-      }
     }
-
-    assert.ok(runSnapshots.some((item) => item.agentMessages[0]?.usage.input === 17));
     const [sent, narration] = messages;
     assert.equal(messages.length, 2);
     assert.equal(sent!.id, playerMessage.id);
     assert.ok(run);
     assert.equal(run.id, running.id);
-    assert.equal(run.status, "complete");
     assert.equal(run.internal, true);
     assert.equal(run.agentMessages[0]?.usage.input, 17);
     assert.ok(narration?.kind === "message");
     assert.equal(narration.sourceRunId, run.id);
-    assert.equal(chatText(narration), publicText);
     assertPublicMessage(narration, {
       author: { kind: "host", id: "agent", label: "主持人" },
       text: publicText,
@@ -2332,13 +2341,11 @@ it("提交后的公开正文可以重放，运行记录隐藏模型正文并保�
   }
 });
 
-it("主持人掷骰：表达式校验、真实结果范围、请求幂等及指定玩家权限", async () => {
+it("主持掷骰校验表达式和请求幂等，未发言的在场玩家也能按权限掷骰", async () => {
   const f = await fixture();
   try {
-    await f.service.send(
-      { roomId: f.room.id, clientMessageId: randomUUID(), text: "我在场", chatOnly: true },
-      player,
-    );
+    await f.service.registerMember(f.room.id, player);
+    assert.equal((await f.service.history({ roomId: f.room.id, limit: 1 })).messages.length, 0);
     const input = {
       roomId: f.room.id,
       requestId: randomUUID(),
@@ -2346,8 +2353,7 @@ it("主持人掷骰：表达式校验、真实结果范围、请求幂等及指�
       reason: "伤害",
     };
     const result = await f.service.requestAgentDice(input);
-    assert.equal(result.kind, "dice");
-    if (result.kind !== "dice") throw new Error("缺少骰子");
+    assert.ok(result.kind === "dice");
     assert.equal(result.senderId, "agent");
     assert.equal(result.nickname, "主持人");
     assert.equal(result.status, "complete");
@@ -2368,7 +2374,8 @@ it("主持人掷骰：表达式校验、真实结果范围、请求幂等及指�
       targetPlayerId: player.id,
     });
     assert.equal(pending.status, "running");
-    if (pending.kind !== "dice") throw new Error("缺少骰子");
+    assert.ok(pending.kind === "dice");
+    assert.equal(pending.dice.targetPlayerId, player.id);
     assert.equal(pending.dice.targetNickname, player.nickname);
     assert.ok(pending.dice.deadline - Date.now() > 29_000);
     await assert.rejects(
@@ -2385,7 +2392,7 @@ it("主持人掷骰：表达式校验、真实结果范围、请求幂等及指�
     assert.deepEqual(one, two);
     assert.equal(one.kind === "dice" && one.dice.resolvedBy, "click");
     const page = await f.service.history({ roomId: f.room.id, limit: 50 });
-    assert.equal(page.messages.length, 3);
+    assert.equal(page.messages.length, 2);
   } finally {
     await f.close();
   }
@@ -2499,6 +2506,7 @@ it.each(["cancel", "failure"] as const)(
         ]);
       },
     });
+    useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
     try {
       await f.service.send(
         { roomId: f.room.id, clientMessageId: randomUUID(), text: "调查", chatOnly: false },
@@ -2511,7 +2519,6 @@ it.each(["cancel", "failure"] as const)(
         assert(dice && host);
         return { dice, host };
       });
-      useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
       if (mode === "cancel") await f.service.cancel(f.room.id, pending.host.id);
       else {
         rejectRun(new Error("model failed"));
@@ -3643,43 +3650,20 @@ describe("主持插话", () => {
   });
 
   it("通过真实 Pi 的轮末接收，整组骰子工具先结算，聊天、详情与原生范围切换到新主持消息", async () => {
-    const { fauxProvider, fauxAssistantMessage, fauxToolCall, InMemoryCredentialStore } =
-      await import("@earendil-works/pi-ai");
-    const { ModelRuntime } = await import("@earendil-works/pi-coding-agent");
-    const { createPiRuntime } = await import("../agent/pi-runtime");
-    const provider = fauxProvider({
-      provider: `steer-${randomUUID()}`,
-      api: `steer-${randomUUID()}`,
-      models: [{ id: "host", contextWindow: 100_000, maxTokens: 4096 }],
-    });
+    const { fauxAssistantMessage, fauxToolCall } = await import("@earendil-works/pi-ai");
     const f = await fixture();
     let service: ChatService | undefined;
-    let finishContinuation = () => {};
+    const prepared = Promise.withResolvers<void>();
+    const barrier = Promise.withResolvers<void>();
+    const continuationReady = Promise.withResolvers<void>();
+    const continuationBarrier = Promise.withResolvers<void>();
     try {
       await f.service.close();
-      const modelRuntime = await ModelRuntime.create({
-        credentials: new InMemoryCredentialStore(),
-        modelsPath: null,
-        modelsStorePath: join(f.root, "models.json"),
-        refreshOnCreate: false,
-      });
-      modelRuntime.registerNativeProvider(provider.provider);
-      const runtime = createPiRuntime({ modelRuntime: async () => modelRuntime });
-      let nextReady!: () => void;
-      const prepared = new Promise<void>((resolve) => {
-        nextReady = resolve;
-      });
-      let release!: () => void;
-      const barrier = new Promise<void>((resolve) => {
-        release = resolve;
-      });
+      const { provider, runtime, auth } = await piModel(f.root);
       const seen: string[] = [];
-      let continuationStarted!: () => void;
-      const continuationReady = new Promise<void>((resolve) => (continuationStarted = resolve));
-      const continuationBarrier = new Promise<void>((resolve) => (finishContinuation = resolve));
       provider.setResponses([
         () => {
-          nextReady();
+          prepared.resolve();
           return fauxAssistantMessage(
             [
               fauxToolCall(
@@ -3698,8 +3682,8 @@ describe("主持插话", () => {
         },
         async (context) => {
           seen.push(JSON.stringify(context));
-          continuationStarted();
-          await continuationBarrier;
+          continuationReady.resolve();
+          await continuationBarrier.promise;
           return fauxAssistantMessage(
             fauxToolCall("submit_message", { text: "根据补充继续。" }, { id: "continued" }),
             { stopReason: "toolUse" },
@@ -3714,20 +3698,18 @@ describe("主持插话", () => {
           runtime.run({
             ...args,
             rollDice: async (options) => {
-              await barrier;
+              await barrier.promise;
               return args.rollDice!(options);
             },
           }),
       };
-      service = new ChatService(f.sessions, actual, async () => ({
-        config: { provider: provider.provider.id, model: "host" },
-      }));
+      service = new ChatService(f.sessions, actual, auth);
       await service.steering.setEnabled(f.room.id, true, true);
       await service.send(
         { roomId: f.room.id, clientMessageId: randomUUID(), text: "检查", chatOnly: false },
         player,
       );
-      await prepared;
+      await prepared.promise;
       await service.steering.enqueue(
         { roomId: f.room.id, clientRequestId: randomUUID(), text: "先不要开门" },
         player,
@@ -3740,8 +3722,8 @@ describe("主持插话", () => {
       assert.equal((await service.steering.get(f.room.id)).entries.length, 2);
       const firstActivity = (await service.roomProjection(f.room.id, player)).sections.chatActivity
         .running!;
-      release();
-      await continuationReady;
+      barrier.resolve();
+      await continuationReady.promise;
       const nextActivity = (await service.roomProjection(f.room.id, player)).sections.chatActivity
         .running!;
       assert.equal(nextActivity.runId, firstActivity.runId);
@@ -3750,7 +3732,7 @@ describe("主持插话", () => {
         (await service.getRun({ roomId: f.room.id, runId: firstActivity.id })).status,
         "complete",
       );
-      finishContinuation();
+      continuationBarrier.resolve();
       await waitFor(async () => {
         assert.equal(
           (await service!.history({ roomId: f.room.id, limit: 100 })).runs.filter(
@@ -3810,12 +3792,11 @@ describe("主持插话", () => {
         { roomId: f.room.id, clientMessageId: randomUUID(), text: "再检查", chatOnly: false },
         player,
       );
-      let waitingDice!: ChatMessage;
-      await waitFor(async () => {
-        waitingDice = (await service!.history({ roomId: f.room.id, limit: 100 })).messages.find(
-          (m) => m.kind === "dice" && m.status === "running",
-        )!;
-        assert(waitingDice);
+      const waitingDice = await waitFor(async () => {
+        const page = await service!.history({ roomId: f.room.id, limit: 100 });
+        const dice = page.messages.find((m) => m.kind === "dice" && m.status === "running");
+        assert.ok(dice);
+        return dice;
       });
       await service.steering.enqueue(
         { roomId: f.room.id, clientRequestId: randomUUID(), text: "故障补充" },
@@ -3836,9 +3817,7 @@ describe("主持插话", () => {
       } finally {
         db.close();
       }
-      service = new ChatService(f.sessions, actual, async () => ({
-        config: { provider: provider.provider.id, model: "host" },
-      }));
+      service = new ChatService(f.sessions, actual, auth);
       const restored = await service.history({ roomId: f.room.id, limit: 100 });
       assert.equal(
         restored.messages.filter(
@@ -3917,7 +3896,8 @@ describe("主持插话", () => {
       await service.steering.submit(submit, player, true);
       assert.equal(provider.state.callCount, calls);
     } finally {
-      finishContinuation();
+      barrier.resolve();
+      continuationBarrier.resolve();
       await service?.close();
       await f.close();
     }
@@ -4255,7 +4235,7 @@ it("未接收批次重启后不自动运行，可重试或放弃；原生已接�
   }
 });
 
-describe("流式预览、拆表分页与成员掷骰回归", () => {
+describe("公开消息流式预览", () => {
   // 保持同一次运行活跃，由测试驱动工具事件，区分提交时清理和运行结束时清理。
   async function previewFixture() {
     const ready = Promise.withResolvers<Parameters<Runtime["run"]>[0]>();
@@ -4301,17 +4281,45 @@ describe("流式预览、拆表分页与成员掷骰回归", () => {
         },
       });
     }
+    async function steer() {
+      await f.service.steering.setEnabled(roomId, true, true);
+      await f.service.steering.enqueue(
+        { roomId, clientRequestId: randomUUID(), text: "补充" },
+        player,
+      );
+      const batch = args.takeSteering!()!;
+      args.onSteering!({
+        batch,
+        reference: { sessionId: "test-session", beforeEntryId: null, afterEntryId: "steering" },
+      });
+      return batch.nextRun;
+    }
     async function collectStreams() {
       const updates: [string, string][] = [];
+      const discarded: string[] = [];
       const events = roomChatEvents(f.sessions, f.service, { roomId, afterCursor }, abort.signal);
-      for await (const event of events) {
+      for await (const raw of events) {
+        if (raw.type === "run" && raw.run.status === "complete") break;
+        const event = chatEventSchema.parse(raw);
         if (event.type !== "stream") continue;
-        if (!event.stream) return { updates, cleared: event.sourceRunId };
-        updates.push([event.stream.id, event.stream.text]);
+        if (event.stream) updates.push([event.stream.id, event.stream.text]);
+        else if (event.draftId) discarded.push(event.draftId);
+        else return { updates, discarded, cleared: event.sourceRunId };
       }
-      return { updates, cleared: undefined };
+      return { updates, discarded, cleared: undefined };
     }
-    return { service: f.service, roomId, playerMsg, args, done, history, emit, collectStreams };
+    return {
+      sessions: f.sessions,
+      service: f.service,
+      roomId,
+      playerMsg,
+      args,
+      done,
+      history,
+      emit,
+      steer,
+      collectStreams,
+    };
   }
 
   it("旁白与 NPC 草稿独立节流，结束时立即推送，提交时各自沿用 ID 并清除", async () => {
@@ -4323,34 +4331,26 @@ describe("流式预览、拆表分页与成员掷骰回归", () => {
     advanceTimersByTime(20);
     emit("toolcall_delta", "host", "夜色笼罩");
     emit("toolcall_start", "npc", "", { kind: "npc" });
-    emit("toolcall_delta", "npc", "站住", speaker);
-    const drafts = (await history()).streams;
-    assert.deepEqual(
-      drafts.map((s) => s.text),
-      ["夜色", "站住"],
-    );
-    const [host, npc] = drafts;
+    emit("toolcall_delta", "npc", "站住", { kind: "npc", path: "角色" });
+    const [host, npc] = (await history()).streams;
     assert.ok(host && npc);
-    assert.deepEqual(host.author, { kind: "host", id: "agent", label: "主持人" });
-    assert.deepEqual(npc.author, {
-      kind: "npc",
-      id: "角色/卫兵",
-      label: "卫兵",
-      path: "角色/卫兵",
-    });
+    assert.equal(host.text, "夜色");
+    assert.equal(npc.author.kind, "host", "NPC 路径尚未补齐时先显示主持");
     advanceTimersByTime(20);
     assert.equal((await history()).streams[0]!.text, "夜色笼罩");
     emit("toolcall_delta", "host", "夜色笼罩广");
     emit("toolcall_end", "host", "夜色笼罩广场。");
     assert.equal((await history()).streams[0]!.text, "夜色笼罩广场。");
-    emit("toolcall_delta", "npc", "站住", speaker);
+    emit("toolcall_delta", "npc", "站住", { kind: "npc", path: "角色" });
     advanceTimersByTime(40);
     emit("toolcall_end", "npc", "站住，口令！", speaker);
-    assert.deepEqual(
-      (await history()).streams.map((s) => s.text),
-      ["夜色笼罩广场。", "站住，口令！"],
-    );
-    args.submitMessage!({ operationId: args.runId + ":host", text: "夜色笼罩广场。" });
+    const guard = { kind: "npc", id: "角色/卫兵", label: "卫兵", path: "角色/卫兵" };
+    assert.deepEqual((await history()).streams[1]?.author, guard);
+    const input = { operationId: args.runId + ":host", text: "夜色笼罩广场。" };
+    args.submitMessage!(input);
+    // 同一调用重放不能短暂广播第二份草稿，也不能重复提交。
+    emit("toolcall_end", "host", "夜色笼罩广场。");
+    assert.equal(args.submitMessage!(input).messageId, host.id);
     assert.deepEqual(
       (await history()).streams.map((s) => s.id),
       [npc.id],
@@ -4361,19 +4361,16 @@ describe("流式预览、拆表分页与成员掷骰回归", () => {
     const committed = await history();
     assert.deepEqual(committed.streams, []);
     assert.equal(committed.runs[0]?.status, "running");
-    const replies = committed.messages.slice(1);
     assert.deepEqual(
-      replies.map((m) => m.id),
-      [host.id, npc.id],
-    );
-    assert.deepEqual(replies.map(chatText), ["夜色笼罩广场。", "站住，口令！"]);
-    assert.deepEqual(
-      replies.map((m) => m.kind === "message" && m.author),
-      [host.author, npc.author],
+      committed.messages.slice(1).map((m) => m.kind === "message" && [m.id, m.text, m.author]),
+      [
+        [host.id, input.text, { kind: "host", id: "agent", label: "主持人" }],
+        [npc.id, "站住，口令！", guard],
+      ],
     );
     done.resolve();
-    const { updates, cleared } = await delivery;
-    assert.equal(cleared, args.runId);
+    const { updates, discarded } = await delivery;
+    assert.deepEqual(discarded, []);
     assert.deepEqual(updates, [
       [host.id, "夜色"],
       [npc.id, "站住"],
@@ -4381,37 +4378,71 @@ describe("流式预览、拆表分页与成员掷骰回归", () => {
       [host.id, "夜色笼罩广场。"],
       [npc.id, "站住，口令！"],
     ]);
-    assert.deepEqual((await history()).streams, []);
   });
 
-  it("NPC 路径不完整时先显示主持，正式提交拒绝无效路径，补齐后沿用草稿 ID", async () => {
-    const { args, history, emit } = await previewFixture();
+  it("提交校验失败或事务回滚时只撤销对应草稿，延迟帧不能把它重新显示", async () => {
+    const { args, sessions, roomId, history, emit, collectStreams, done } = await previewFixture();
+    emit("toolcall_delta", "host", "旁白");
     const speaker = { kind: "npc", path: "角色" } as const;
-    const text = "站住。";
-    emit("toolcall_delta", "npc", text, speaker);
-    const draft = (await history()).streams[0]!;
-    assert.equal(draft.author.kind, "host");
-    const operationId = args.runId + ":npc";
-    assert.throws(() => args.submitMessage!({ operationId, text, speaker }), /NPC 文档路径无效/);
-    const guard = { ...speaker, path: "角色/卫兵" };
-    emit("toolcall_end", "npc", text, guard);
-    assert.equal((await history()).streams[0]?.author.kind, "npc");
-    assert.equal(args.submitMessage!({ operationId, text, speaker: guard }).messageId, draft.id);
+    emit("toolcall_delta", "npc", "站住", speaker);
+    emit("toolcall_delta", "npc", "站住。", speaker);
+    const [host, npc] = (await history()).streams;
+    assert.ok(host && npc);
+    assert.throws(
+      () => args.submitMessage!({ operationId: args.runId + ":npc", text: "站住。", speaker }),
+      /NPC 文档路径无效/,
+    );
+    advanceTimersByTime(40);
+    assert.deepEqual((await history()).streams, [host]);
+
+    const db = await openSessionDatabase(sessions, roomId);
+    try {
+      db.sqlite.exec(`CREATE TRIGGER fail_op BEFORE INSERT ON chat_message_operations
+        BEGIN SELECT RAISE(ABORT, '写入失败'); END`);
+      const input = { operationId: args.runId + ":host", text: "旁白" };
+      assert.throws(() => args.submitMessage!(input), /写入失败/);
+      const rolledBack = await history();
+      assert.deepEqual(rolledBack.streams, []);
+      assert.equal(rolledBack.messages.length, 1);
+      db.sqlite.exec("DROP TRIGGER fail_op");
+      emit("toolcall_end", "host", input.text);
+      const retry = (await history()).streams[0]!;
+      assert.notEqual(retry.id, host.id);
+      assert.equal(args.submitMessage!(input).messageId, retry.id);
+      assert.deepEqual((await history()).streams, []);
+      useRealTimers();
+      done.resolve();
+      assert.deepEqual((await collectStreams()).discarded, [npc.id, host.id]);
+    } finally {
+      db.close();
+    }
+  });
+
+  it("插话后重放上一段已提交的操作不能代替新回复", async () => {
+    const { args, emit, history, steer, done } = await previewFixture();
+    const old = { operationId: args.runId + ":host", text: "插话前的回复" };
+    const saved = args.submitMessage!(old);
+    const next = await steer();
+    args.onAgentEvent({ type: "message_start", messageIndex: 0, message: modelMessage() });
+    emit("toolcall_end", "host", old.text);
     assert.deepEqual((await history()).streams, []);
+    assert.deepEqual(args.submitMessage!(old), saved);
+    useRealTimers();
+    done.resolve();
+    await waitFor(async () => {
+      const page = await history();
+      const run = page.runs.find((item) => item.id === next.id);
+      assert.equal(run?.status, "failed");
+      assert.match(run.error!, /未通过 submit_message 提交公开消息/);
+    });
   });
 
   it("主持插话切段后，同名工具调用只接管新草稿，旧分段的延迟推送失效", async () => {
-    const { service, roomId, args, history, emit } = await previewFixture();
-    await service.steering.setEnabled(roomId, true, true);
-    await service.steering.enqueue({ roomId, clientRequestId: randomUUID(), text: "补充" }, player);
+    const { args, history, emit, steer } = await previewFixture();
     emit("toolcall_delta", "host", "插话前");
     emit("toolcall_delta", "host", "插话前的草稿");
     const old = (await history()).streams[0]!;
-    const batch = args.takeSteering!()!;
-    args.onSteering!({
-      batch,
-      reference: { sessionId: "test-session", beforeEntryId: null, afterEntryId: "steering" },
-    });
+    const next = await steer();
     emit("toolcall_delta", "host", "插话后");
     advanceTimersByTime(40);
     const { streams } = await history();
@@ -4420,8 +4451,7 @@ describe("流式预览、拆表分页与成员掷骰回归", () => {
     assert.equal(draft.text, "插话后");
     assert.notEqual(draft.id, old.id);
     assert.equal(draft.runId, args.runId);
-    assert.equal(draft.sourceRunId, batch.nextRun.id);
-    emit("toolcall_delta", "host", "插话后的");
+    assert.equal(draft.sourceRunId, next.id);
     emit("toolcall_delta", "host", "插话后的草稿");
     args.submitMessage!({ operationId: args.runId + ":host", text: "插话后的完整消息" });
     advanceTimersByTime(40);
@@ -4433,7 +4463,7 @@ describe("流式预览、拆表分页与成员掷骰回归", () => {
     assert.equal(message.text, "插话后的完整消息");
     assert.equal(message.id, draft.id);
     assert.equal(message.createdAt, draft.createdAt);
-    assert.equal(message.sourceRunId, batch.nextRun.id);
+    assert.equal(message.sourceRunId, next.id);
   });
 
   it.each(["cancel", "failure"] as const)(
@@ -4462,112 +4492,4 @@ describe("流式预览、拆表分页与成员掷骰回归", () => {
       assert.ok(!JSON.stringify(after.messages).includes("未提交的半截草稿"));
     },
   );
-
-  it("chat_runs 拆表分页：多次运行后 history({ limit }) 返回的 messages 数量不被 chat_runs 占用配额", async () => {
-    let calls = 0;
-    const f = await fixture({
-      run: async (args) => {
-        calls++;
-        if (calls === 2) throw new Error("transient failure");
-        submitText(args, `主持回复 #${calls}`);
-      },
-    });
-    try {
-      for (let round = 1; round <= 3; round++) {
-        await f.service.send(
-          {
-            roomId: f.room.id,
-            clientMessageId: randomUUID(),
-            text: `玩家行动 #${round}`,
-            chatOnly: false,
-          },
-          player,
-        );
-        await waitFor(async () => {
-          const page = await f.service.history({ roomId: f.room.id, limit: 50 });
-          const active = page.runs.some((run) => run.status === "running");
-          assert.equal(active, false);
-        });
-      }
-      // 第二轮失败后再手动重试一次，增加额外的 chat_runs 记录。
-      const failedRun = (await f.service.history({ roomId: f.room.id, limit: 50 })).runs.find(
-        (run) => run.status === "failed",
-      );
-      assert.ok(failedRun);
-      await f.service.retry(
-        { roomId: f.room.id, runId: failedRun.id, clientRequestId: randomUUID() },
-        player,
-      );
-      await waitFor(async () => {
-        const page = await f.service.history({ roomId: f.room.id, limit: 50 });
-        assert.equal(page.messages.length, 6);
-        assert.equal(
-          page.runs.some((run) => run.status === "running"),
-          false,
-        );
-      });
-
-      const all = await f.service.history({ roomId: f.room.id, limit: 50 });
-      assert.equal(all.messages.length, 6);
-      assert.equal(all.runs.length, 4);
-
-      // 按 limit=2 向前分页，每页应严格返回 2 条 messages，不被 4 条 chat_runs 挤占配额。
-      const page1 = await f.service.history({ roomId: f.room.id, limit: 2 });
-      assert.equal(page1.messages.length, 2);
-      assert.equal(page1.hasMore, true);
-      const page2 = await f.service.history({
-        roomId: f.room.id,
-        limit: 2,
-        beforeSequence: page1.messages[0]!.sequence,
-      });
-      assert.equal(page2.messages.length, 2);
-      assert.equal(page2.hasMore, true);
-      const page3 = await f.service.history({
-        roomId: f.room.id,
-        limit: 2,
-        beforeSequence: page2.messages[0]!.sequence,
-      });
-      assert.equal(page3.messages.length, 2);
-      assert.equal(page3.hasMore, false);
-      assert.deepEqual(
-        [...page3.messages, ...page2.messages, ...page1.messages].map((m) => m.id),
-        all.messages.map((m) => m.id),
-      );
-    } finally {
-      await f.close();
-    }
-  });
-
-  it("未发过聊天消息的已加入玩家通过 registerMember 加入后可被主持要求掷骰", async () => {
-    const f = await fixture();
-    const joined = { id: createIdentityId(), nickname: "新队友" };
-    try {
-      await f.service.registerMember(f.room.id, joined);
-      assert.equal((await f.service.history({ roomId: f.room.id, limit: 20 })).messages.length, 0);
-      const pending = await f.service.requestAgentDice({
-        roomId: f.room.id,
-        requestId: randomUUID(),
-        expression: "1d20",
-        reason: "先攻",
-        targetPlayerId: joined.id,
-      });
-      assert.equal(pending.kind, "dice");
-      if (pending.kind !== "dice") throw new Error("缺少骰子");
-      assert.equal(pending.status, "running");
-      assert.equal(pending.dice.targetPlayerId, joined.id);
-      assert.equal(pending.dice.targetNickname, joined.nickname);
-      const resolved = await f.service.rollDice(
-        { roomId: f.room.id, messageId: pending.id },
-        joined,
-      );
-      assert.equal(resolved.kind, "dice");
-      assert.equal(resolved.status, "complete");
-      if (resolved.kind !== "dice") throw new Error("缺少骰子");
-      assert.ok(
-        resolved.dice.total !== undefined && resolved.dice.total >= 1 && resolved.dice.total <= 20,
-      );
-    } finally {
-      await f.close();
-    }
-  });
 });

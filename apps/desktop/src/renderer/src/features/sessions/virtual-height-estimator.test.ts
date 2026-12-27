@@ -38,6 +38,7 @@ test("使用最近测量值的中位数，避免单个异常值污染估算", ()
   const text = entry("message");
   estimator.record(text, 200);
   estimator.record(text, 220);
+  assert.equal(estimator.estimate(text), 210);
   estimator.record(text, 900);
   assert.equal(estimator.estimate(text), 220);
 });

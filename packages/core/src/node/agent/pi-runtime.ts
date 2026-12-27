@@ -512,12 +512,16 @@ export function createPiRuntime(options: PiRuntimeOptions): Runtime {
         const unsubscribe = session.subscribe((event) => {
           publicStream.accept(event);
           detailsStream?.accept(event);
-          if (
-            event.type === "tool_execution_end" &&
-            !event.isError &&
-            (event.toolName === "companion_withdraw_action" || event.toolName === "submit_message")
-          )
-            companionResponded = true;
+          if (event.type === "tool_execution_end") {
+            if (event.toolName === "submit_message" && event.isError)
+              args.onSubmitMessageError?.(event.toolCallId);
+            if (
+              !event.isError &&
+              (event.toolName === "companion_withdraw_action" ||
+                event.toolName === "submit_message")
+            )
+              companionResponded = true;
+          }
           if (event.type === "message_end" && event.message.role === "assistant") {
             const failed =
               event.message.stopReason === "error" || event.message.stopReason === "aborted";

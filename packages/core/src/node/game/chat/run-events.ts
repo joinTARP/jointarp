@@ -15,14 +15,16 @@ export function createRunEventBuffer(
   resources: RunResources,
   run: AgentRun,
   abort: AbortController,
+  submitted: Set<string>,
   initializationOnly = false,
 ) {
   const preview = new SubmitMessagePreview(
     run,
+    submitted,
     (stream) => {
       if (!abort.signal.aborted && !state.closed) store.publishStream(state, stream);
     },
-    (sourceRunId) => store.clearStreams(state, sourceRunId),
+    (draftId) => store.clearStreams(state, run.id, draftId),
   );
   let latest = run;
   let dirtyMessages: AssistantMessage[] | undefined;
@@ -79,7 +81,7 @@ export function createRunEventBuffer(
   };
 
   return {
-    claimMessage: (operationId: string) => preview.claim(operationId),
+    preview,
     reload: () => {
       flush();
       latest = store.run(state, latest.id);
@@ -120,11 +122,7 @@ export function createRunEventBuffer(
     },
     event: (raw: PublicAgentEvent, targets: readonly MentionTarget[]) => {
       if (abort.signal.aborted) return;
-      if (
-        raw.type === "toolcall_start" ||
-        raw.type === "toolcall_delta" ||
-        raw.type === "toolcall_end"
-      ) {
+      if ("toolCall" in raw) {
         if (raw.type !== "toolcall_delta") markToolCall();
         if (!initializationOnly && !state.closed && raw.toolCall.name === "submit_message")
           preview.handle(raw, targets);
@@ -132,23 +130,27 @@ export function createRunEventBuffer(
       }
       if (raw.type !== "message_start" && raw.type !== "message_end" && raw.type !== "usage")
         return;
-      const messages = dirtyMessages ? [...dirtyMessages] : [...latest.agentMessages];
-      if (raw.type === "message_start") {
-        const sanitized = publicAssistantSchema.parse({ ...raw.message, content: [] });
-        messages[raw.messageIndex] = sanitized;
-        dirtyAffectsRoomState = true;
-      } else if (raw.type === "usage") {
+      const messages = [...(dirtyMessages ?? latest.agentMessages)];
+      if (raw.type === "usage") {
         const current = messages[raw.messageIndex];
         if (!current) return;
         messages[raw.messageIndex] = { ...current, usage: structuredClone(raw.usage) };
-        dirtyAffectsRoomState = true;
       } else {
-        const sanitized = publicAssistantSchema.parse({ ...raw.message, content: [] });
-        messages[raw.messageIndex] = sanitized;
+        // 正常结束后工具还要执行。异常结束或下一次生成开始时，剩下的草稿才失效。
+        if (
+          raw.type === "message_start" ||
+          raw.message.stopReason === "error" ||
+          raw.message.stopReason === "aborted"
+        )
+          preview.clear();
+        messages[raw.messageIndex] = publicAssistantSchema.parse({ ...raw.message, content: [] });
       }
       dirtyMessages = messages;
       if (raw.type === "message_end") flush();
-      else schedule();
+      else {
+        dirtyAffectsRoomState = true;
+        schedule();
+      }
     },
     close: () => {
       if (timer) clearTimeout(timer);

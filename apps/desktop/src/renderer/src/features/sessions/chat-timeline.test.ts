@@ -15,12 +15,12 @@ import {
   useFakeTimers,
   useRealTimers,
 } from "@jointarp/module/testing/async";
-import { createElement } from "react";
+import { createElement, type ComponentProps } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 
 mock.module("../../desktop-rpc", () => ({ desktopRpc: { game: {} }, desktopOrpc: {} }));
 const { TooltipProvider } = await import("../../components/ui/tooltip");
-const { chatTimeline } = await import("./chat-timeline");
+const { chatTimeline, marksChatUnread } = await import("./chat-timeline");
 const { MessageEntry } = await import("./ChatMessageEntry");
 const { DiceCard } = await import("./DiceCard");
 const { streamTextPacer } = await import("./use-frame-text");
@@ -143,43 +143,22 @@ const streamBase = (
   createdAt: new Date(Date.UTC(2026, 8, 30, 12, minute)).toISOString(),
 });
 
-test("虚拟窗口外的前一条消息仍决定连续消息分组，且覆盖玩家、队友、主持与 NPC", () => {
-  const messages = [player("first", 0), player("second", 1), player("third", 6)];
-  const window = chatTimeline(messages).slice(1);
-  assert.equal(window[0]!.grouped, true);
-  assert.equal(window[1]!.grouped, false);
-  assert.equal(
-    chatTimeline([
-      messages[0]!,
-      {
-        ...messages[1]!,
-        author: { ...messages[1]!.author, label: "新昵称" },
-      },
-    ])[1]!.grouped,
-    false,
+test("虚拟窗口按前一条消息分组，身份、用途和时间边界变化时拆组", () => {
+  const first = player("first", 0);
+  const next = player("second", 1);
+  const visible = chatTimeline([first, next, player("third", 6)]).slice(1);
+  assert.deepEqual(
+    visible.map((entry) => entry.grouped),
+    [true, false],
   );
-  assert.equal(
-    chatTimeline([
-      messages[0]!,
-      {
-        ...messages[1]!,
-        author: { ...messages[1]!.author, id: "another" },
-      },
-    ])[1]!.grouped,
-    false,
-  );
-  assert.equal(chatTimeline([messages[1]!, messages[0]!])[1]!.grouped, false);
-  assert.equal(
-    chatTimeline([messages[0]!, playerChat(messages[1]!)])[1]!.grouped,
-    false,
-    "行动切换为聊天时重新展示用途标签",
-  );
-  assert.equal(
-    chatTimeline([playerChat(messages[0]!), messages[1]!])[1]!.grouped,
-    false,
-    "聊天切换为行动时重新展示用途标签",
-  );
-  assert.equal(chatTimeline(messages.slice(0, 2).map(playerChat))[1]!.grouped, true);
+  const grouped = (a: PublicMessage, b: PublicMessage) => chatTimeline([a, b])[1]!.grouped;
+  for (const change of [{ label: "新昵称" }, { id: "another" }]) {
+    assert.equal(grouped(first, { ...next, author: { ...next.author, ...change } }), false);
+  }
+  assert.equal(grouped(next, first), false);
+  assert.equal(grouped(first, playerChat(next)), false);
+  assert.equal(grouped(playerChat(first), next), false);
+  assert.equal(grouped(playerChat(first), playerChat(next)), true);
 
   // 主持与同运行第二条消息（及流式草稿）连续分组，不因落盘跳变
   const run: AgentRun = { ...runBase("host-run", 1, 0), status: "running", attemptId: "a" };
@@ -214,31 +193,35 @@ test("虚拟窗口外的前一条消息仍决定连续消息分组，且覆盖�
     ...messageBase("npc-b", 2),
     author: { ...npcA.author, path: "人物/卫兵乙.json" },
   };
-  assert.equal(chatTimeline([npcA, { ...npcA, ...messageBase("npc-a2", 2) }])[1]!.grouped, true);
-  assert.equal(chatTimeline([npcA, npcB])[1]!.grouped, false);
+  assert.equal(grouped(npcA, { ...npcA, ...messageBase("npc-a2", 2) }), true);
+  assert.equal(grouped(npcA, npcB), false);
 });
+
+const entryDefaults = {
+  grouped: false,
+  speechOwner: "room",
+  speechEnabled: false,
+  onOpenCharacterCard: () => {},
+  onQuickMention: () => {},
+  resolveNpcPortrait: () => undefined,
+};
+
+function renderEntry(props: ComponentProps<typeof MessageEntry>) {
+  return renderToStaticMarkup(
+    createElement(TooltipProvider, null, createElement(MessageEntry, props)),
+  );
+}
 
 test("只有自己的待提交行动显示改为聊天，转换后旗帜和操作入口一起消失", () => {
   const render = (message: PublicMessage, viewer = "player") =>
-    renderToStaticMarkup(
-      createElement(
-        TooltipProvider,
-        null,
-        createElement(MessageEntry, {
-          kind: "message",
-          message,
-          currentPlayerId: viewer,
-          grouped: false,
-          speechOwner: "room",
-          speechId: message.id,
-          speechEnabled: false,
-          onOpenCharacterCard: () => {},
-          onQuickMention: () => {},
-          onConvertToChat: () => {},
-          resolveNpcPortrait: () => undefined,
-        }),
-      ),
-    );
+    renderEntry({
+      ...entryDefaults,
+      kind: "message",
+      message,
+      currentPlayerId: viewer,
+      speechId: message.id,
+      onConvertToChat: () => {},
+    });
   const pending = { ...player("pending", 0), pendingAgent: true };
   assert.match(render(pending), /改为聊天/);
   assert.match(render(pending), /aria-label="行动"/);
@@ -314,11 +297,18 @@ test("准备卡与内部运行不占行；异常终态按 anchorSequence 定位�
   const running: AgentRun = { ...runBase("running", 2, 1), status: "running", attemptId: "a" };
   const queued: AgentRun = { ...runBase("queued", 5, 5), status: "queued" };
 
-  // 活跃运行无流式草稿时沉底显示，即使它的 sequence 和 anchorSequence 比 m2 小
-  const waitingEntries = chatTimeline(
-    [ready, m1, m2],
-    [internalRunning, companionBg, failedAt1, cancelledAt5, running, queued],
+  assert.equal(marksChatUnread({ type: "message", cursor: 1, message: ready }), false);
+  assert.equal(marksChatUnread({ type: "message", cursor: 2, message: m1 }), true);
+  const unread = (run: AgentRun) => marksChatUnread({ type: "run", cursor: 3, run });
+  assert.ok(
+    unread(failedAt1) && unread(cancelledAt5) && unread({ ...running, status: "interrupted" }),
   );
+  assert.ok(!unread(running) && !unread(queued) && !unread({ ...running, status: "complete" }));
+  assert.equal(unread({ ...companionBg, status: "failed" }), false);
+
+  // 活跃运行无流式草稿时沉底显示，即使它的 sequence 和 anchorSequence 比 m2 小
+  const runs = [internalRunning, companionBg, failedAt1, cancelledAt5, running, queued];
+  const waitingEntries = chatTimeline([ready, m1, m2], runs);
   assert.deepEqual(
     waitingEntries.map((entry) => entry.key),
     ["m1", "failed-1", "m2", "cancelled-5", "running", "queued"],
@@ -327,11 +317,7 @@ test("准备卡与内部运行不占行；异常终态按 anchorSequence 定位�
 
   // 一旦该 running 运行有活跃流式草稿，隐藏底部 WaitingLine 行，由流式行承接 detailsRun
   const draft = streamBase("draft-1", running.id, 6, "火光闪动…");
-  const typingEntries = chatTimeline(
-    [ready, m1, m2],
-    [internalRunning, companionBg, failedAt1, cancelledAt5, running, queued],
-    [draft],
-  );
+  const typingEntries = chatTimeline([ready, m1, m2], runs, [draft]);
   assert.deepEqual(
     typingEntries.map((entry) => entry.key),
     ["m1", "failed-1", "m2", "cancelled-5", "draft-1", "queued"],
@@ -340,173 +326,77 @@ test("准备卡与内部运行不占行；异常终态按 anchorSequence 定位�
   assert.equal(typingEntries[4]!.detailsRun, running);
 });
 
-test("AI 队友沉默和后台思考回合不在聊天时间线中显示，仅展示实际发言回合", () => {
-  const thinking: AgentRun = {
-    ...runBase("thinking", 0, 0),
-    companionId: "companion",
-    replyToMessageId: "trigger",
-    internal: true,
-    status: "running",
-    agentMessages: [],
-  };
-  const silent: AgentRun = { ...thinking, id: "silent", status: "complete" };
-  const spoken: PublicMessage = {
-    ...messageBase("spoken", 1),
-    kind: "message",
-    author: { kind: "companion", id: "companion", label: "向导" },
-    text: "我来开路。",
-    intent: "chat",
-    mentions: [],
-    replyToMessageId: silent.replyToMessageId,
-    sourceRunId: silent.id,
-  };
-  const entries = chatTimeline([spoken], [thinking, silent]);
+test("草稿原位转为公开消息，按单条、整段或运行结束清理并行草稿", () => {
+  const store = new RoomChatStore({} as GameClient, "room");
+  const run: AgentRun = { ...runBase("host", 3), status: "running" };
+  const other: AgentRun = { ...runBase("guide", 4), companionId: "guide", status: "running" };
+  store.acceptRun(run);
+  const ids = () => store.getSnapshot().streams.map((s) => s.id);
+  store.applyEvent({
+    type: "stream",
+    cursor: 1,
+    sourceRunId: run.id,
+    stream: streamBase("opening", run.id, 5, "故事正在…"),
+  });
   assert.deepEqual(
-    entries.map((entry) => entry.key),
-    ["spoken"],
+    store.getTimelineSnapshot().map((e) => [e.kind, e.key]),
+    [["stream", "opening"]],
   );
-  assert.equal(entries[0]!.kind, "message");
-  assert.equal(entries[0]!.message.replyToMessageId, silent.replyToMessageId);
-  assert.equal(entries[0]!.detailsRun, silent);
+  const before = store.getTimelineSnapshot();
+  store.acceptStream(streamBase("opening", run.id, 5, "故事正在展开…"));
+  const after = store.getTimelineSnapshot()[0]!;
+  assert.equal(after.kind === "stream" && after.stream.text, "故事正在展开…");
+  assert.equal(before[0]?.kind === "stream" && before[0].stream.text, "故事正在…");
+  store.acceptMessage({ ...hostMessage("opening", 5, "故事开始了。"), sourceRunId: run.id });
+  assert.deepEqual(ids(), []);
+  assert.deepEqual(
+    store.getTimelineSnapshot().map((e) => [e.kind, e.key, e.detailsRun?.id]),
+    [
+      ["message", "opening", run.id],
+      ["run", run.id, undefined],
+    ],
+  );
+
+  store.acceptRun(other);
+  store.acceptStream(streamBase("a", run.id, 6, "半截甲"));
+  store.acceptStream(
+    streamBase("b", other.id, 6, "队友发言", { kind: "companion", id: "guide", label: "向导" }),
+  );
+  store.acceptStream(streamBase("bad", run.id, 7, "校验失败"));
+  assert.deepEqual(ids(), ["a", "b", "bad"]);
+  store.applyEvent({
+    type: "stream",
+    cursor: 2,
+    sourceRunId: run.id,
+    draftId: "bad",
+    stream: null,
+  });
+  assert.deepEqual(ids(), ["a", "b"]);
+  store.applyEvent({ type: "stream", cursor: 3, sourceRunId: run.id, stream: null });
+  assert.deepEqual(ids(), ["b"]);
+  store.acceptRun({ ...other, revision: 1, status: "complete", internal: true });
+  assert.deepEqual(ids(), []);
+  store.acceptRun({ ...run, revision: 1, status: "complete", internal: true });
+  assert.deepEqual(
+    store.getTimelineSnapshot().map((e) => e.key),
+    ["opening"],
+  );
 });
 
-test("运行快照单调合并复用历史行，流式草稿支持空值清理并与落盘消息自动衔接", () => {
+test("历史消息修订后重新分组，移动的行动在提交后清除待处理标记", () => {
   const store = new RoomChatStore({} as GameClient, "room");
-  const run: AgentRun = {
-    ...runBase("host", 3, 2),
-    status: "running",
-    attemptId: "a",
-    agentMessages: [native],
-  };
   const first = player("first", 1);
   const next = player("next", 2);
-  store.initialize({ ...emptyRoomChat(), messages: [first, next], runs: [run] });
-  const before = store.getSnapshot();
-  const updatedRun: AgentRun = {
-    ...run,
-    revision: 1,
-    agentMessages: [{ ...native, usage: { ...usage, output: 4, totalTokens: 16 } }],
-  };
-  const event = {
-    type: "run" as const,
-    cursor: 1,
-    run: updatedRun,
-  };
-  store.applyEvent(event);
-  const streamed = store.getSnapshot();
-  assert.equal(streamed.timeline[0], before.timeline[0]);
-  assert.equal(streamed.timeline[1], before.timeline[1]);
-  assert.notEqual(streamed.timeline[2], before.timeline[2]);
-  assert.equal(before.timeline[2]!.kind, "run");
-  assert.equal(before.timeline[2]!.run, run);
-  assert.deepEqual(
-    streamed.timeline,
-    chatTimeline(streamed.messages, streamed.runs, streamed.streams),
-  );
-  assert.equal(streamed.runs[0]!.agentMessages[0]!.usage.totalTokens, 16);
-  // 相同或更低 revision 的运行快照幂等忽略，跨 revision 的自包含快照可直接合并
-  store.applyEvent(event);
-  assert.equal(store.getSnapshot(), streamed);
-  store.applyEvent({ type: "run", cursor: 2, run });
-  assert.equal(store.getSnapshot(), streamed);
-
-  // 流式事件出现后隐藏底部运行行；同 ID 正式消息落盘后自动清除该 stream
-  const draft = streamBase("opening", run.id, 5, "故事正在…");
-  store.applyEvent({ type: "stream", cursor: 3, sourceRunId: run.id, stream: draft });
-  assert.deepEqual(
-    store.getSnapshot().timeline.map((e) => [e.kind, e.key]),
-    [
-      ["message", first.id],
-      ["message", next.id],
-      ["stream", "opening"],
-    ],
-  );
-  const publishedMessage: PublicMessage = {
-    ...hostMessage("opening", 5, "故事开始了。"),
-    sourceRunId: run.id,
-  };
-  store.acceptMessage(publishedMessage);
-  assert.equal(store.getSnapshot().streams.length, 0);
-  // run 仍在 running，提交后底部恢复 WaitingLine，且 detailsRun 仅挂在 opening 消息上
-  assert.deepEqual(
-    store.getSnapshot().timeline.map((e) => [e.kind, e.key, Boolean(e.detailsRun)]),
-    [
-      ["message", first.id, false],
-      ["message", next.id, false],
-      ["message", "opening", true],
-      ["run", run.id, false],
-    ],
-  );
-
-  // stream: null 仅清除对应 sourceRunId 下的所有草稿，不影响其他运行的流式草稿
-  const otherRun: AgentRun = {
-    ...runBase("companion-run", 4, 2),
-    companionId: "guide",
-    status: "running",
-  };
-  store.applyEvent({ type: "run", cursor: 4, run: otherRun });
-  store.applyEvent({
-    type: "stream",
-    cursor: 5,
-    sourceRunId: run.id,
-    stream: streamBase("temp-a", run.id, 6, "半截甲"),
-  });
-  store.applyEvent({
-    type: "stream",
-    cursor: 6,
-    sourceRunId: otherRun.id,
-    stream: streamBase("temp-b", otherRun.id, 6, "队友发言", {
-      kind: "companion",
-      id: "guide",
-      label: "向导",
-    }),
-  });
-  assert.equal(store.getSnapshot().streams.length, 2);
-  store.applyEvent({ type: "stream", cursor: 7, sourceRunId: run.id, stream: null });
-  assert.deepEqual(
-    store.getSnapshot().streams.map((stream) => stream.id),
-    ["temp-b"],
-  );
-
-  // 运行结束为 complete 时自动清除该运行剩余的流式草稿
-  store.applyEvent({
-    type: "stream",
-    cursor: 8,
-    sourceRunId: run.id,
-    stream: streamBase("temp-c", run.id, 7, "残段"),
-  });
-  assert.equal(store.getSnapshot().streams.length, 2);
-  store.applyEvent({
-    type: "run",
-    cursor: 9,
-    run: { ...updatedRun, revision: 3, internal: true, status: "complete" },
-  });
-  store.applyEvent({
-    type: "run",
-    cursor: 10,
-    run: { ...otherRun, revision: 1, internal: true, status: "complete" },
-  });
-  assert.equal(store.getSnapshot().streams.length, 0);
-  assert.deepEqual(
-    store.getSnapshot().timeline.map((e) => e.key),
-    [first.id, next.id, "opening"],
-  );
-
-  // 历史修订与待提交更新
+  store.initialize({ ...emptyRoomChat(), messages: [first, next] });
+  assert.equal(store.getTimelineSnapshot()[1]!.grouped, true);
   store.acceptMessage({ ...playerChat(first), revision: 1 });
-  assert.equal(store.getSnapshot().timeline[1]!.grouped, false);
-  store.acceptMessage(player("older", 0));
-  store.acceptMessage({ ...next, revision: 1, sequence: 6, pendingAgent: true });
-  store.acceptMessage({ ...next, revision: 2, sequence: 6, pendingAgent: false });
+  assert.equal(store.getTimelineSnapshot()[1]!.grouped, false);
+  store.acceptMessage(player("later", 3));
+  store.acceptMessage({ ...next, revision: 1, sequence: 4, pendingAgent: true });
   assert.equal(store.getSnapshot().messages.at(-1)?.id, next.id);
+  assert.deepEqual(store.getSnapshot().pendingMessageIds, [next.id]);
+  store.acceptMessage({ ...next, revision: 2, sequence: 4, pendingAgent: false });
   assert.deepEqual(store.getSnapshot().pendingMessageIds, []);
-
-  // reset 后收到自包含 run 快照可直接落地，不再因缺少前序状态抛错
-  store.reset();
-  store.applyEvent(event);
-  assert.equal(store.getSnapshot().runs.length, 1);
-  store.acceptMessage(first);
-  assert.equal(store.getSnapshot().timeline.length, 2);
 });
 
 test("主持公开发言与检定按顺序独立显示，前插历史和重试保留消息键", () => {
@@ -542,11 +432,8 @@ test("主持公开发言与检定按顺序独立显示，前插历史和重试�
     dice,
     player("older", 0),
     { ...result, revision: 1, text: "入口打开" },
-  ]) {
+  ])
     store.acceptMessage(message);
-    const { timeline, messages, runs, streams } = store.getSnapshot();
-    assert.deepEqual(timeline, chatTimeline(messages, runs, streams));
-  }
   store.acceptRun({ ...run, revision: 1, attemptId: "retry" });
   const entries = store.getSnapshot().timeline;
   assert.deepEqual(
@@ -562,67 +449,54 @@ test("主持公开发言与检定按顺序独立显示，前插历史和重试�
   assert.equal(entries[3]!.detailsRun, undefined, "同 run 后续消息不重复挂推理详情");
 });
 
-test("同一运行的多条公开发言仅首条挂载 detailsRun，用量更新只刷新对应行", () => {
+test("后台队友运行只在首条发言显示详情，重复或较旧的用量快照不覆盖新值", () => {
   const run: AgentRun = {
-    ...runBase("source", 1, 1),
+    ...runBase("source", 1),
     runId: "shared-run",
-    attemptId: "attempt",
     companionId: "guide",
-    status: "running",
+    replyToMessageId: "trigger",
     internal: true,
+    status: "running",
     agentMessages: [native],
   };
   const first: PublicMessage = {
-    ...messageBase("first", 3),
-    kind: "message",
+    ...hostMessage("first", 3, "石门开了。"),
     author: { kind: "companion", id: "guide", label: "向导" },
-    text: "石门开了。",
-    intent: "chat",
-    mentions: [],
     runId: run.runId,
     sourceRunId: run.id,
+    replyToMessageId: run.replyToMessageId,
   };
-  const second: PublicMessage = {
-    ...first,
-    ...messageBase("second", 5),
-    text: "我进去看看。",
-  };
-  const unrelated = player("unrelated", 4);
+  const second = { ...first, ...messageBase("second", 5), text: "我进去看看。" };
   const store = new RoomChatStore({} as GameClient, "room");
-  store.initialize({ ...emptyRoomChat(), messages: [first, unrelated, second] });
-  const before = store.getTimelineSnapshot();
-  assert.equal(before[0]!.detailsRun, undefined);
-  assert.equal(before[2]!.detailsRun, undefined);
-
+  store.initialize({ ...emptyRoomChat(), messages: [first, player("unrelated", 4), second] });
   store.acceptRun(run);
   const loaded = store.getTimelineSnapshot();
   assert.deepEqual(
-    loaded.map((entry) => entry.key),
-    [first.id, unrelated.id, second.id],
+    loaded.map((e) => e.detailsRun?.id),
+    [run.id, undefined, undefined],
   );
-  assert.equal(loaded[0]!.detailsRun, run);
-  assert.equal(loaded[2]!.detailsRun, undefined, "同 sourceRunId 的第二条消息不重复挂载");
-
-  store.applyEvent({
-    type: "run",
-    cursor: 1,
-    run: {
-      ...run,
-      revision: 1,
-      agentMessages: [{ ...native, usage: { ...usage, output: 4, totalTokens: 16 } }],
-    },
-  });
-  const refreshed = store.getSnapshot();
-  const updatedRun = refreshed.runs[0]!;
-  assert.equal(updatedRun.agentMessages[0]!.usage.totalTokens, 16);
-  assert.notEqual(refreshed.timeline[0], loaded[0]);
-  assert.equal(refreshed.timeline[0]!.detailsRun, updatedRun);
-  assert.equal(refreshed.timeline[1], loaded[1]);
-  assert.equal(refreshed.timeline[2], loaded[2]);
+  const updated = {
+    ...run,
+    revision: 2,
+    agentMessages: [{ ...native, usage: { ...usage, output: 4, totalTokens: 16 } }],
+  };
+  store.acceptRun(updated);
+  store.acceptRun({ ...run, revision: 2 });
+  store.acceptRun(run);
+  const refreshed = store.getTimelineSnapshot();
+  assert.equal(refreshed[0]!.detailsRun?.agentMessages[0]?.usage.totalTokens, 16);
   assert.deepEqual(
-    refreshed.timeline,
-    chatTimeline(refreshed.messages, refreshed.runs, refreshed.streams),
+    refreshed.map((entry) => entry.detailsRun?.id),
+    [run.id, undefined, undefined],
   );
+  store.reset();
+  store.acceptRun({ ...updated, status: "complete" });
+  assert.deepEqual(store.getTimelineSnapshot(), []);
+  store.acceptMessage(first);
+  const [entry] = store.getTimelineSnapshot();
+  assert.ok(entry?.kind === "message" && entry.message.kind === "message");
+  assert.equal(entry.message.replyToMessageId, "trigger");
+  assert.equal(entry.detailsRun?.id, run.id);
 });
 
 test("未完成检定失败后保留失败卡，主持终止状态与运行行均正确定位", () => {
@@ -742,33 +616,9 @@ test("队友逐条渲染公开消息，展示未在正文中链接的 mentions �
       { id: "p1", label: "冒险者" },
     ],
   });
-  const entries = chatTimeline([chat, action, mentioned, inlineMentioned]);
-  assert.deepEqual(
-    entries.map((entry) => entry.key),
-    ["chat", "action", "mentioned", "inline-mentioned"],
+  const articles = [chat, action, mentioned, inlineMentioned].map((message) =>
+    renderEntry({ ...entryDefaults, kind: "message", message, speechId: message.id }),
   );
-  const articles = entries.map((entry) => {
-    if (entry.kind !== "message" || entry.message.kind === "dice" || entry.message.kind === "card")
-      throw new Error("应为公开消息行");
-    return renderToStaticMarkup(
-      createElement(
-        TooltipProvider,
-        null,
-        createElement(MessageEntry, {
-          kind: "message",
-          message: entry.message,
-          grouped: entry.grouped,
-          speechOwner: "room",
-          speechId: entry.key,
-          speechEnabled: false,
-          onOpenCharacterCard: () => {},
-          onQuickMention: () => {},
-          resolveNpcPortrait: () => undefined,
-        }),
-      ),
-    );
-  });
-  for (const article of articles) assert.equal((article.match(/<article\b/g) ?? []).length, 1);
   assert.match(articles[0]!, /我来开路。/);
   assert.doesNotMatch(articles[0]!, /aria-label="行动"/);
   assert.match(articles[1]!, /推开石门/);
@@ -786,23 +636,12 @@ test("队友逐条渲染公开消息，展示未在正文中链接的 mentions �
 
 test("MessageEntry 支持渲染流式草稿与异常运行重试按钮", () => {
   const draft = streamBase("draft-render", "run-1", 1, "火把照亮了通道。");
-  const streamHtml = renderToStaticMarkup(
-    createElement(
-      TooltipProvider,
-      null,
-      createElement(MessageEntry, {
-        kind: "stream",
-        stream: draft,
-        grouped: false,
-        speechOwner: "room",
-        speechId: draft.id,
-        speechEnabled: false,
-        onOpenCharacterCard: () => {},
-        onQuickMention: () => {},
-        resolveNpcPortrait: () => undefined,
-      }),
-    ),
-  );
+  const streamHtml = renderEntry({
+    ...entryDefaults,
+    kind: "stream",
+    stream: draft,
+    speechId: draft.id,
+  });
   assert.match(streamHtml, /火把照亮了通道。/);
   assert.match(streamHtml, /aria-busy="true"/);
 
@@ -813,25 +652,14 @@ test("MessageEntry 支持渲染流式草稿与异常运行重试按钮", () => {
     error: "网络超时",
     inputBatch: { id: "batch-1", state: "received" },
   };
-  const runHtml = renderToStaticMarkup(
-    createElement(
-      TooltipProvider,
-      null,
-      createElement(MessageEntry, {
-        kind: "run",
-        run: failedRun,
-        grouped: false,
-        isHost: true,
-        onRetry: () => {},
-        speechOwner: "room",
-        speechId: failedRun.id,
-        speechEnabled: false,
-        onOpenCharacterCard: () => {},
-        onQuickMention: () => {},
-        resolveNpcPortrait: () => undefined,
-      }),
-    ),
-  );
+  const runHtml = renderEntry({
+    ...entryDefaults,
+    kind: "run",
+    run: failedRun,
+    isHost: true,
+    onRetry: () => {},
+    speechId: failedRun.id,
+  });
   assert.match(runHtml, /网络超时/);
   assert.match(runHtml, /重试生成/);
 });

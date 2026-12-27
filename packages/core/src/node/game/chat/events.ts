@@ -32,18 +32,20 @@ export class ChatEvents {
         this.bytes -= this.events.shift()!.bytes;
       if (event.type === "stream") {
         if (event.stream) this.streams.set(event.stream.id, event.stream);
-        else {
-          for (const [id, stream] of this.streams)
-            if (stream.sourceRunId === event.sourceRunId) this.streams.delete(id);
-        }
+        else this.clearStreams(event.sourceRunId, event.draftId);
       } else if (event.type === "message") {
         this.streams.delete(event.message.id);
       } else if (event.type === "run" && event.run.status !== "running") {
-        for (const [id, stream] of this.streams)
-          if (stream.sourceRunId === event.run.id) this.streams.delete(id);
+        this.clearStreams(event.run.id);
       }
       if (event.type === "run") for (const listener of this.listeners) listener(event.run.id);
     }
+  }
+
+  private clearStreams(sourceRunId: string, draftId?: string) {
+    for (const [id, stream] of this.streams)
+      if (stream.sourceRunId === sourceRunId && (!draftId || id === draftId))
+        this.streams.delete(id);
   }
 
   after(streamId: string, cursor: number, limit: number): ChatEvent[] {

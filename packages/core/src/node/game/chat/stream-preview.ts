@@ -43,21 +43,23 @@ export class SubmitMessagePreview {
 
   constructor(
     private readonly run: AgentRun,
+    private readonly submitted: Set<string>,
     private readonly publish: (stream: StreamingMessage) => void,
-    private readonly clearStreams: (sourceRunId: string) => void,
+    private readonly clearStreams: (draftId?: string) => void,
   ) {}
 
   handle(raw: SubmitToolCallEvent, targets: readonly MentionTarget[]) {
     const { run } = this;
     const runId = run.runId ?? run.id;
     const operationId = messageOperationId(runId, raw.toolCall.id);
+    const args = raw.toolCall.arguments;
+    if (this.submitted.has(operationId) || typeof args.text !== "string" || !args.text.length)
+      return;
     let draft = this.drafts.get(operationId);
     if (!draft) {
       draft = createDraft(this.publish);
       this.drafts.set(operationId, draft);
     }
-    const args = raw.toolCall.arguments;
-    if (typeof args.text !== "string" || !args.text.length) return;
     const { author, intent } = resolveMessageDraft(run, targets, args, "preview");
     draft.push(
       {
@@ -75,17 +77,24 @@ export class SubmitMessagePreview {
     );
   }
 
-  claim(operationId: string): { id: string; createdAt?: string } {
+  get(operationId: string): Pick<StreamingMessage, "id" | "createdAt"> | undefined {
+    return this.drafts.get(operationId);
+  }
+
+  finish(operationId: string, messageId?: string) {
+    if (messageId) this.submitted.add(operationId);
     const draft = this.drafts.get(operationId);
-    if (!draft) return { id: randomUUID() };
+    if (!draft) return;
     draft.cancel();
     this.drafts.delete(operationId);
-    return { id: draft.id, createdAt: draft.createdAt };
+    // 同 ID 的正式消息会原位替换草稿。回滚、拒绝或命中另一条已落盘消息时单独撤销。
+    if (draft.id !== messageId) this.clearStreams(draft.id);
   }
 
   clear() {
+    if (!this.drafts.size) return;
     for (const draft of this.drafts.values()) draft.cancel();
     this.drafts.clear();
-    this.clearStreams(this.run.id);
+    this.clearStreams();
   }
 }

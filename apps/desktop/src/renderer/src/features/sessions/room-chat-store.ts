@@ -1,4 +1,4 @@
-import { sameStream } from "@jointarp/core/shared/agent-message";
+import { sameStreamMetadata } from "@jointarp/core/shared/agent-message";
 import type {
   AgentRun,
   ChatEvent,
@@ -262,19 +262,24 @@ export class RoomChatStore {
 
     const current = this.state.streams;
     const index = current.findIndex((item) => item.id === stream.id);
-    if (index >= 0 && sameStream(current[index]!, stream)) return;
+    const previous = current[index];
+    const textOnly = previous && sameStreamMetadata(previous, stream);
+    if (textOnly && previous.text === stream.text) return;
     const streams =
       index >= 0
         ? current.map((item, itemIndex) => (itemIndex === index ? stream : item))
         : current.concat(stream);
+    const patched = textOnly ? this.timeline.replaceStreamText(stream) : undefined;
     this.publish({
       streams,
-      timeline: this.timeline.update(this.state.messages, this.state.runs, streams),
+      timeline: patched ?? this.timeline.update(this.state.messages, this.state.runs, streams),
     });
   }
 
-  clearStreams(sourceRunId: string) {
-    const streams = this.state.streams.filter((stream) => stream.sourceRunId !== sourceRunId);
+  private clearStreams(sourceRunId: string, draftId?: string) {
+    const streams = this.state.streams.filter(
+      (stream) => stream.sourceRunId !== sourceRunId || (draftId && stream.id !== draftId),
+    );
     if (streams.length === this.state.streams.length) return;
     this.publish({
       streams,
@@ -300,7 +305,7 @@ export class RoomChatStore {
       return;
     }
     if (event.stream) this.acceptStream(event.stream);
-    else this.clearStreams(event.sourceRunId);
+    else this.clearStreams(event.sourceRunId, event.draftId);
   }
   async loadOlder(signal?: AbortSignal) {
     await this.refreshRequest;

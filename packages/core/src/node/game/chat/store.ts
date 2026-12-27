@@ -80,8 +80,8 @@ export class ChatStore {
     state.events.emit("chat");
   }
 
-  clearStreams(state: RoomState, sourceRunId: string) {
-    chatEvents(state.db).publish([{ type: "stream", sourceRunId, stream: null }]);
+  clearStreams(state: RoomState, sourceRunId: string, draftId?: string) {
+    chatEvents(state.db).publish([{ type: "stream", sourceRunId, draftId, stream: null }]);
     state.events.emit("chat");
   }
 

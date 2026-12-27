@@ -38,6 +38,8 @@ export interface Runtime {
     onContextTokens?: (tokens: number) => void;
     onHistory?: (reference: PiMessageReference) => void;
     onAgentEvent: (event: PublicAgentEvent) => void;
+    /** 工具参数校验可能在调用 submitMessage 之前失败。 */
+    onSubmitMessageError?: (toolCallId: string) => void;
     submitMessage?: (message: {
       operationId: string;
       text: string;

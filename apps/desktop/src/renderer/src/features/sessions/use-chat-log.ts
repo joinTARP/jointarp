@@ -15,6 +15,7 @@ import {
 } from "react";
 
 import { withCleanup } from "../../with-cleanup";
+import { marksChatUnread } from "./chat-timeline";
 import { errorMessage, type GameClient } from "./game-client";
 import { localRoomModuleLoader } from "./local-room-module";
 import { roomConnection } from "./room-connection";
@@ -76,12 +77,9 @@ export function useChatLog({
     };
     const off = shared.chat.subscribe(seed);
     const offChat = shared.onChat((event) => {
-      if (event.type === "message") {
-        if (!bottom.current) setUnread(true);
-        handleMessage(speechTracker, event.message);
-      } else if (event.type === "run") {
-        handleRun(event.run);
-      }
+      if (!bottom.current && marksChatUnread(event)) setUnread(true);
+      if (event.type === "message") handleMessage(speechTracker, event.message);
+      else if (event.type === "run") handleRun(event.run);
     });
     seed();
     const release = shared.retain();

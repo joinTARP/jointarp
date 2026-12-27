@@ -68,7 +68,7 @@ const recordSchema = z.object({
     z.object({
       companionId: z.string(),
       acted: z.boolean(),
-      messageId: z.string(),
+      runId: z.string().uuid(),
       after: snapshotSchema,
     }),
   ),
@@ -331,6 +331,7 @@ export class PlaytestService {
         ...(message.kind === "message"
           ? {
               author: message.author,
+              sourceRunId: message.sourceRunId,
               intent: message.intent,
               mentions: message.mentions,
               pendingAgent: message.pendingAgent,

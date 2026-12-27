@@ -2,7 +2,7 @@ import { test } from "bun:test";
 import { strict as assert } from "node:assert";
 import { randomUUID } from "node:crypto";
 
-import type { AgentRun, ChatMessage, RoomNotification } from "@jointarp/core/shared/game";
+import type { AgentRun, ChatEvent, ChatMessage } from "@jointarp/core/shared/game";
 import {
   createRoomReplica,
   createRoomBaseline,
@@ -29,7 +29,7 @@ function fixture() {
   const cursors: number[] = [];
   const streamId = randomUUID();
   const acknowledgments: number[] = [];
-  let nextMessages: RoomNotification[] = [];
+  let nextEvents: ChatEvent[] = [];
   const localModule = {
     resources: async () => {
       resources++;
@@ -81,7 +81,8 @@ function fixture() {
             delivery: { id, seq: 1 },
           };
           let seq = 1;
-          for (const message of nextMessages) yield { ...message, delivery: { id, seq: ++seq } };
+          for (const event of nextEvents)
+            yield { type: "chat", event, delivery: { id, seq: ++seq } };
           await new Promise<void>((resolve) => {
             options.signal.addEventListener("abort", () => resolve(), { once: true });
             if (options.signal.aborted) resolve();
@@ -101,8 +102,8 @@ function fixture() {
     get counts() {
       return { subscriptions, active, histories, resources };
     },
-    enqueue(messages: RoomNotification[]) {
-      nextMessages = messages;
+    enqueue(events: ChatEvent[]) {
+      nextEvents = events;
     },
   };
 }
@@ -126,7 +127,7 @@ test("多个面板共享一个订阅，最后离开取消并清除房间数据",
 test("重连从已应用聊天游标恢复，新状态快照不重置聊天，重复事件仍会确认", async () => {
   const f = fixture();
   const event = { type: "mode", cursor: 1, snapshot: { mode: "manual", revision: 1 } } as const;
-  f.enqueue([{ type: "chat", event, delivery: { id: randomUUID(), seq: 2 } }]);
+  f.enqueue([event]);
   const connection = new RoomConnection(f.client, f.state.sections.room.id, f.localModule);
   const release = connection.retain();
   try {
@@ -293,16 +294,8 @@ test("事件流过期后刷新已加载旧消息和离线新增消息，分页�
         messages = [...messages.slice(0, -1), updated];
         cursor = 2;
         f.enqueue([
-          {
-            type: "chat",
-            event: { type: "message", cursor: 1, message: updated },
-            delivery: { id: randomUUID(), seq: 2 },
-          },
-          {
-            type: "chat",
-            event: { type: "message", cursor: 2, message: staleMessage },
-            delivery: { id: randomUUID(), seq: 3 },
-          },
+          { type: "message", cursor: 1, message: updated },
+          { type: "message", cursor: 2, message: staleMessage },
         ]);
       }
     }
@@ -846,13 +839,11 @@ test("同步模组后显式重新加载资源，已打开的连接显示新模�
   }
 });
 
-test("自包含 run 快照与流式草稿按版本单调合并，并支持 stream: null 清理草稿", async () => {
+test("房间订阅直接应用运行和草稿快照，确认旧版本但不重复派发", async () => {
   const f = fixture();
   const roomId = f.state.sections.room.id;
-  const runId = randomUUID();
-  const attemptId = randomUUID();
-  const runningRun: AgentRun = {
-    id: runId,
+  const run: AgentRun = {
+    id: randomUUID(),
     roomId,
     sequence: 1,
     revision: 2,
@@ -861,104 +852,39 @@ test("自包含 run 快照与流式草稿按版本单调合并，并支持 strea
     senderId: "agent",
     nickname: "主持人",
     status: "running",
-    attemptId,
+    attemptId: randomUUID(),
     agentMessages: [],
   };
-  const staleRun: AgentRun = {
-    ...runningRun,
-    revision: 1,
-  };
-  const finishedRun: AgentRun = {
-    ...runningRun,
-    revision: 3,
-    status: "complete",
-    internal: true,
-  };
-  const streamId = randomUUID();
-  const getRunCalls: string[] = [];
-  f.client.chat.getRun = async (input) => {
-    getRunCalls.push(input.runId);
-    return runningRun;
+  const stream = {
+    id: randomUUID(),
+    roomId,
+    runId: run.id,
+    sourceRunId: run.id,
+    author: { kind: "host", id: "agent", label: "主持人" },
+    text: "正在讲述…",
+    intent: "chat",
+    createdAt: run.createdAt,
+  } as const;
+  let lookups = 0;
+  f.client.chat.getRun = async () => {
+    lookups++;
+    return run;
   };
   f.enqueue([
-    {
-      type: "chat",
-      event: {
-        type: "run",
-        cursor: 1,
-        run: runningRun,
-      },
-      delivery: { id: randomUUID(), seq: 2 },
-    },
-    {
-      type: "chat",
-      event: {
-        type: "run",
-        cursor: 2,
-        run: staleRun,
-      },
-      delivery: { id: randomUUID(), seq: 3 },
-    },
-    {
-      type: "chat",
-      event: {
-        type: "stream",
-        cursor: 3,
-        sourceRunId: runId,
-        stream: {
-          id: streamId,
-          roomId,
-          runId,
-          sourceRunId: runId,
-          author: { kind: "host", id: "agent", label: "主持人" },
-          text: "正在讲述…",
-          intent: "chat",
-          createdAt: new Date().toISOString(),
-        },
-      },
-      delivery: { id: randomUUID(), seq: 4 },
-    },
-    {
-      type: "chat",
-      event: {
-        type: "stream",
-        cursor: 4,
-        sourceRunId: runId,
-        stream: null,
-      },
-      delivery: { id: randomUUID(), seq: 5 },
-    },
-    {
-      type: "chat",
-      event: {
-        type: "run",
-        cursor: 5,
-        run: finishedRun,
-      },
-      delivery: { id: randomUUID(), seq: 6 },
-    },
+    { type: "run", cursor: 1, run },
+    { type: "run", cursor: 2, run: { ...run, revision: 1 } },
+    { type: "stream", cursor: 3, sourceRunId: run.id, stream },
+    { type: "stream", cursor: 4, sourceRunId: run.id, stream: null },
+    { type: "run", cursor: 5, run: { ...run, revision: 3, status: "complete", internal: true } },
   ]);
-
-  const seenEvents: Array<{ type: string; cleared?: boolean }> = [];
   const connection = new RoomConnection(f.client, roomId, f.localModule);
-  connection.onChat((event) =>
-    seenEvents.push(
-      event.type === "stream"
-        ? { type: event.type, cleared: event.stream === null }
-        : { type: event.type },
-    ),
-  );
+  const seen: number[] = [];
+  connection.onChat((event) => seen.push(event.cursor));
   const release = connection.retain();
   try {
     await until(() => f.acknowledgments.length === 6);
-    assert.deepEqual(getRunCalls, [], "自包含快照无需回源 chat.getRun");
-    // staleRun 被单调版本忽略，不会触发 onChat 派发
-    assert.deepEqual(seenEvents, [
-      { type: "run" },
-      { type: "stream", cleared: false },
-      { type: "stream", cleared: true },
-      { type: "run" },
-    ]);
+    assert.equal(lookups, 0);
+    assert.deepEqual(seen, [1, 3, 4, 5]);
     assert.equal(connection.getSnapshot().runs[0]?.status, "complete");
     assert.deepEqual(connection.getSnapshot().streams, []);
   } finally {

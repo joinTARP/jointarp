@@ -366,7 +366,7 @@ export class ChatService {
       if (generated.some((item) => ["failed", "cancelled", "interrupted"].includes(item.status)))
         throw new Error("队友生成未完成，请查看预演记录");
       const pending = this.queue.pendingMessages(state);
-      if (!pending.length) return { acted: false, messageId: companionRun.id };
+      if (!pending.length) return { acted: false, runId: companionRun.id };
       const hostAuth = await this.credentials(roomId);
       signal.throwIfAborted();
       const host = this.runs.followup(
@@ -381,7 +381,7 @@ export class ChatService {
       signal.throwIfAborted();
       if (this.store.run(state, host.id).status !== "complete")
         throw new Error("主持裁定未完成，请查看预演记录");
-      return { acted: true, messageId: host.id };
+      return { acted: true, runId: host.id };
     } finally {
       signal.removeEventListener("abort", cancel);
       finish();

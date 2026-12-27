@@ -27,16 +27,21 @@ function bucketFor(entry: ChatTimelineEntry): HeightBucket {
 /** 用已测量行高改善冷启动估算。真实 DOM 测量仍是最终值。 */
 export class VirtualHeightEstimator {
   private readonly samples = new Map<HeightBucket, number[]>();
+  private readonly estimates = new Map<HeightBucket, number>();
 
   estimate(entry: ChatTimelineEntry): number {
     const bucket = bucketFor(entry);
+    const cached = this.estimates.get(bucket);
+    if (cached !== undefined) return cached;
     const values = this.samples.get(bucket);
     if (!values?.length) return defaults[bucket];
     const sorted = values.slice().sort((a, b) => a - b);
     const middle = Math.floor(sorted.length / 2);
     const value = sorted.length % 2 ? sorted[middle]! : (sorted[middle - 1]! + sorted[middle]!) / 2;
     const [min, max] = limits[bucket];
-    return Math.min(max, Math.max(min, Math.round(value)));
+    const estimate = Math.min(max, Math.max(min, Math.round(value)));
+    this.estimates.set(bucket, estimate);
+    return estimate;
   }
 
   record(entry: ChatTimelineEntry, height: number) {
@@ -49,6 +54,7 @@ export class VirtualHeightEstimator {
     // 只保留最近样本，避免长时间运行后缓存无限增长。
     if (values.length > 31) values.splice(0, values.length - 31);
     this.samples.set(bucket, values);
+    this.estimates.delete(bucket);
   }
 }
 

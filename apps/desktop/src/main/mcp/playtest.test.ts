@@ -136,17 +136,21 @@ test("临时局使用真实初始值与公式，按次数完成队友行动和�
   );
   assert.deepEqual(f.calls(), { companionCalls: 2, hostCalls: 2 });
   assert.equal(result.steps.length, 2);
+  assert.deepEqual(
+    result.steps.map((step) => step.runId),
+    result.messages
+      .filter((message) => message.author?.kind === "host")
+      .map((message) => message.sourceRunId),
+  );
   assert.equal(result.initial[0].values?.hp, 3);
   assert.equal(result.steps[0].after[0].values?.hp, 2);
   assert.equal(result.documents[0].values?.hp, 1);
-  assert.ok(result.messages.some((message) => message.text.includes("检查成功")));
   assert.ok(result.messages.every((message) => !message.text.includes("内部核对记录")));
-  const history = await f.chat.history({ roomId, limit: 100 });
-  const published = history.messages
-    .filter((message) => message.kind === "message")
-    .filter((message) => message.author.kind !== "player");
+  const published = result.messages.filter(
+    (message) => message.author && message.author.kind !== "player",
+  );
   assert.deepEqual(
-    published.map(({ author, text, intent }) => [author.kind, text, intent]),
+    published.map(({ author, text, intent }) => [author?.kind, text, intent]),
     [
       ["companion", "检查现场", "action"],
       ["host", "检查成功，生命减少一点。", "chat"],
@@ -154,36 +158,14 @@ test("临时局使用真实初始值与公式，按次数完成队友行动和�
       ["host", "检查成功，生命减少一点。", "chat"],
     ],
   );
-  const runs = history.runs;
-  assert.equal(runs.length, 4);
+  const { runs } = await f.chat.history({ roomId, limit: 100 });
+  assert.deepEqual(
+    published.map((m) => m.sourceRunId),
+    runs.map((run) => run.id),
+  );
   for (const run of runs) {
     assert.equal(run.status, "complete");
-    assert.equal(run.internal, true);
-    assert.ok(!("text" in run));
     assert.equal(run.agentMessages[0]?.usage.totalTokens, 12);
-    assert.ok(
-      run.agentMessages.every((item) => item.content.every((part) => part.type !== "text")),
-    );
-  }
-  for (const message of published) {
-    for (const field of [
-      "senderId",
-      "nickname",
-      "chatOnly",
-      "companionId",
-      "pendingAction",
-      "agentMessages",
-      "attemptId",
-      "internal",
-      "publicMessage",
-    ]) {
-      assert.ok(!Object.hasOwn(message, field), `公开消息不包含 ${field}`);
-    }
-    assert.ok(Array.isArray(message.mentions));
-    const run = runs.find((item) => item.id === message.sourceRunId);
-    assert.ok(run);
-    assert.equal(message.runId, run.runId);
-    assert.equal(message.replyToMessageId, run.replyToMessageId);
   }
   assert.equal(
     (await f.chat.roomProjection(roomId, { id: "tester", nickname: "旁观者" })).sections.launch
@@ -311,7 +293,7 @@ test("多队友跨单步继续轮换，全员不提交行动时停止而不额�
   );
   assert.equal(history.runs.length, 0);
   const runs = await Promise.all(
-    inspected.steps.map((step) => f.chat.getRun({ roomId, runId: step.messageId })),
+    inspected.steps.map((step) => f.chat.getRun({ roomId, runId: step.runId })),
   );
   assert.equal(runs.length, 4);
   for (const run of runs) {

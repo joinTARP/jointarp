@@ -275,7 +275,8 @@ export const chatEventSchema = z.discriminatedUnion("type", [
     type: z.literal("stream"),
     cursor: z.number().int(),
     sourceRunId: z.string().uuid(),
-    /** null 表示清除该运行下的未提交流式草稿。 */
+    /** stream 为 null 时，指定 draftId 只撤销该草稿，省略则清空该分段。 */
+    draftId: z.string().uuid().optional(),
     stream: streamingMessageSchema.nullable(),
   }),
   z.object({

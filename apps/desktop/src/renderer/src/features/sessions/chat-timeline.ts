@@ -1,5 +1,6 @@
 import type {
   AgentRun,
+  ChatEvent,
   ChatMessage,
   PublicMessage,
   StreamingMessage,
@@ -66,6 +67,13 @@ function isActiveRun(run: AgentRun): boolean {
 
 function hiddenMessage(message: ChatMessage): boolean {
   return message.kind === "card" && message.card.type === "ready";
+}
+
+export function marksChatUnread(event: ChatEvent): boolean {
+  return (
+    (event.type === "message" && !hiddenMessage(event.message)) ||
+    (event.type === "run" && isAbnormalTerminal(event.run))
+  );
 }
 
 function asGroupable(message: ChatMessage): GroupableItem | undefined {
@@ -141,6 +149,19 @@ function groupedWithPrevious(
 export class ChatTimeline {
   private entries: ChatTimelineEntry[] = [];
   private previousByKey = new Map<string, ChatTimelineEntry>();
+
+  // 正文变化不影响相邻分组或运行详情归属。保留上一帧的快照。
+  replaceStreamText(stream: StreamingMessage) {
+    const previous = this.previousByKey.get(stream.id);
+    if (previous?.kind !== "stream") return;
+    const index = this.entries.lastIndexOf(previous);
+    if (index < 0) return;
+    const next = { ...previous, stream };
+    this.entries = this.entries.slice();
+    this.entries[index] = next;
+    this.previousByKey.set(stream.id, next);
+    return this.entries;
+  }
 
   update(
     messages: readonly ChatMessage[],

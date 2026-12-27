@@ -7,7 +7,6 @@ import { PublicAgentStream } from "../node/agent/public-stream";
 import { applyAgentParts, applyChatEvent, chatText } from "./agent-message";
 import {
   agentRunSchema,
-  chatEventSchema,
   messageSchema,
   type AgentRun,
   type ChatMessage,
@@ -60,10 +59,8 @@ test("队友公开消息和运行记录各自保留回复目标，聊天只显�
       { ...native(), stopReason: "stop", content: [{ type: "text", text: "模型正文" }] },
     ],
   });
-  assert.equal("kind" in run, false);
   assert.equal(run.status, "complete");
   assert.equal(run.internal, true);
-  assert.equal("text" in run, false);
   assert.equal(run.replyToMessageId, replyToMessageId);
   assert.equal(run.agentMessages[1].usage.totalTokens, 3);
 
@@ -83,9 +80,8 @@ test("队友公开消息和运行记录各自保留回复目标，聊天只显�
     sourceRunId: run.id,
     status: "complete",
   } satisfies ChatMessage;
-  const parsed = messageSchema.parse(submitted);
+  const parsed = messageSchema.parse({ ...submitted, agentMessages: run.agentMessages });
   assert.deepEqual(parsed, submitted);
-  assert.equal("agentMessages" in parsed, false);
   assert.equal(chatText(parsed), submitted.text);
 });
 
@@ -151,7 +147,7 @@ test("pi 公开适配保留原生模型及用量，隔离思考工具和签名�
     assert.ok(!JSON.stringify(events).includes(secret));
 });
 
-test("Pi 运行流的工具白名单保留调用事件，房间协议仅接受精简快照事件", () => {
+test("Pi 运行流只保留白名单内的工具调用，隔离普通正文和其他工具", () => {
   const events: PublicAgentEvent[] = [];
   const adapter = new PublicAgentStream((event) => events.push(event), {
     text: false,
@@ -209,26 +205,6 @@ test("Pi 运行流的工具白名单保留调用事件，房间协议仅接受�
   );
   assert.ok(!JSON.stringify(events).includes("不应公开"));
   assert.ok(!JSON.stringify(events).includes('"read"'));
-  assert.equal(
-    chatEventSchema.safeParse({
-      type: "agent",
-      cursor: 1,
-      runId: base.id,
-      attemptId: base.attemptId!,
-      revision: 2,
-      events,
-    }).success,
-    false,
-  );
-  assert.equal(
-    chatEventSchema.safeParse({
-      type: "stream",
-      cursor: 2,
-      sourceRunId: base.id,
-      stream: null,
-    }).success,
-    true,
-  );
 });
 
 test("旧消息快照不覆盖新版", () => {

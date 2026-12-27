@@ -14,7 +14,7 @@ import { companionCharacters, companionContext, readCompanions } from "../compan
 import type { ChatDice } from "./dice";
 import type { ChatInputBatches } from "./input-batches";
 import type { ChatMentionQueue } from "./mention-queue";
-import { resolveMessageDraft } from "./message-draft";
+import { messageOperationId, resolveMessageDraft } from "./message-draft";
 import type { ChatNarration } from "./narration";
 import type { ChatRunDiagnostics } from "./run-diagnostics";
 import { createRunEventBuffer } from "./run-events";
@@ -102,13 +102,16 @@ export class ChatRuns {
     state.events.emit("change");
     resources.metrics.start(runRecord, auth.config.provider, auth.config.model);
     running.done = (async () => {
+      const { store } = this.context;
+      const submittedOperations = new Set<string>();
       const createBuffer = (run: AgentRun) =>
         createRunEventBuffer(
-          this.context.store,
+          store,
           state,
           resources,
           run,
           abort,
+          submittedOperations,
           options.initializationOnly,
         );
       let buffer = createBuffer(runRecord);
@@ -154,7 +157,7 @@ export class ChatRuns {
           withdrawAction: options.companion
             ? async (messageId) => {
                 abort.signal.throwIfAborted();
-                const converted = this.context.store.transaction(state, () =>
+                const converted = store.transaction(state, () =>
                   this.context.queue.convertToChat(state, messageId, options.companion!.id),
                 );
                 withdrewAction = true;
@@ -235,6 +238,8 @@ export class ChatRuns {
             state.events.emit("change");
           },
           onAgentEvent: (event) => buffer.event(event, targets),
+          onSubmitMessageError: (id) =>
+            buffer.preview.finish(messageOperationId(running.runId, id)),
           submitMessage: options.initializationOnly
             ? undefined
             : (submitted) => {
@@ -242,64 +247,64 @@ export class ChatRuns {
                 const current = buffer.latest();
                 if (state.closed || completed || this.context.activity.running(state) !== running)
                   throw new Error("当前运行已结束");
-                const {
-                  author,
-                  intent,
-                  mentions: confirmed,
-                } = resolveMessageDraft(current, targets, submitted, "submit");
-                const action = intent === "action";
-                const payload = { sender: current.senderId, ...submitted };
-                buffer.markToolCall();
-                const claimed = buffer.claimMessage(submitted.operationId);
-                const result = this.context.store.transaction(
-                  state,
-                  () => {
-                    const existing = this.context.store.messageOperation(
-                      state,
-                      submitted.operationId,
-                      payload,
-                    );
-                    if (existing) return { messageId: existing, jobs: [] };
-                    if (withdrewAction) throw new Error("已撤回行动，请结束本轮");
-                    if (action) this.context.queue.replacePending(state, current.senderId);
-                    const saved = this.context.store.submitPublicMessage(state, {
-                      id: claimed.id,
-                      roomId: current.roomId,
-                      sourceRunId: current.id,
-                      runId: running.runId,
-                      replyToMessageId: current.replyToMessageId,
-                      createdAt: claimed.createdAt,
-                      author,
-                      draft: { text: submitted.text, intent, mentions: confirmed },
-                    });
-                    this.context.store.saveMessageOperation(
-                      state,
-                      submitted.operationId,
-                      saved.id,
-                      payload,
-                    );
-                    const jobs =
-                      confirmed.length &&
-                      !options.singleTurn &&
-                      !this.context.isClosing() &&
-                      isSessionActive(state.db)
-                        ? this.context.mentions.prepare(
-                            state,
-                            saved,
-                            targets,
-                            (mentionChain ??= this.context.mentions.chain(state)),
-                          )
-                        : [];
-                    return { messageId: saved.id, jobs, saved };
-                  },
-                  ({ jobs }) => this.context.mentions.register(state, jobs),
-                );
-                if (result.saved) {
-                  if (action) hostTurn = chatText(result.saved);
-                  if (!options.companion) for (const ref of confirmed) hostMentionedIds.add(ref.id);
+                const { operationId } = submitted;
+                let messageId: string | undefined;
+                try {
+                  const {
+                    author,
+                    intent,
+                    mentions: confirmed,
+                  } = resolveMessageDraft(current, targets, submitted, "submit");
+                  const action = intent === "action";
+                  const payload = { sender: current.senderId, ...submitted };
+                  buffer.markToolCall();
+                  const result = store.transaction(
+                    state,
+                    () => {
+                      const existing = store.messageOperation(state, operationId, payload);
+                      if (existing) return { messageId: existing, jobs: [] };
+                      if (withdrewAction) throw new Error("已撤回行动，请结束本轮");
+                      if (action) this.context.queue.replacePending(state, current.senderId);
+                      const draft = buffer.preview.get(operationId);
+                      const saved = store.submitPublicMessage(state, {
+                        id: draft?.id ?? randomUUID(),
+                        roomId: current.roomId,
+                        sourceRunId: current.id,
+                        runId: running.runId,
+                        replyToMessageId: current.replyToMessageId,
+                        createdAt: draft?.createdAt,
+                        author,
+                        draft: { text: submitted.text, intent, mentions: confirmed },
+                      });
+                      store.saveMessageOperation(state, operationId, saved.id, payload);
+                      const jobs =
+                        confirmed.length &&
+                        !options.singleTurn &&
+                        !this.context.isClosing() &&
+                        isSessionActive(state.db)
+                          ? this.context.mentions.prepare(
+                              state,
+                              saved,
+                              targets,
+                              (mentionChain ??= this.context.mentions.chain(state)),
+                            )
+                          : [];
+                      return { messageId: saved.id, jobs, saved };
+                    },
+                    ({ jobs }) => this.context.mentions.register(state, jobs),
+                  );
+                  messageId = result.messageId;
+                  if (result.saved) {
+                    // 插话后重放上一段的调用只返回原 ID，不能算作当前分段的回复。
+                    submittedPublicMessage = true;
+                    if (action) hostTurn = chatText(result.saved);
+                    if (!options.companion)
+                      for (const ref of confirmed) hostMentionedIds.add(ref.id);
+                  }
+                  return { messageId };
+                } finally {
+                  buffer.preview.finish(operationId, messageId);
                 }
-                submittedPublicMessage = true;
-                return { messageId: result.messageId };
               },
         });
         const handlesInputReceipt =
@@ -345,9 +350,9 @@ export class ChatRuns {
             this.context.queue.mode(state) === "manual" ||
             (readLaunchConfig(state.db) && readLaunchRoom(state.db).opening !== "complete")),
         );
-        latest = this.context.store.transaction(state, () => {
-          const anchorSequence = this.context.store.latestMessageSequence(state);
-          const saved = this.context.store.saveRun(state, {
+        latest = store.transaction(state, () => {
+          const anchorSequence = store.latestMessageSequence(state);
+          const saved = store.saveRun(state, {
             ...latest,
             anchorSequence,
             internal: true,
@@ -459,10 +464,10 @@ export class ChatRuns {
           buffer.flush();
           const latest = buffer.latest();
           const persistenceFailed = Boolean(buffer.error());
-          this.context.store.transaction(state, () =>
-            this.context.store.saveRun(state, {
+          store.transaction(state, () =>
+            store.saveRun(state, {
               ...latest,
-              anchorSequence: this.context.store.latestMessageSequence(state),
+              anchorSequence: store.latestMessageSequence(state),
               status: abort.signal.aborted && !persistenceFailed ? "cancelled" : "failed",
               ...(latest.inputBatch?.state !== "prepared" &&
               !abort.signal.aborted &&

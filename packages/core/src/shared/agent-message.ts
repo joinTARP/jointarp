@@ -32,12 +32,15 @@ export function publicAssistant(
 }
 
 export function sameStream(a: StreamingMessage, b: StreamingMessage): boolean {
+  return a.text === b.text && sameStreamMetadata(a, b);
+}
+
+export function sameStreamMetadata(a: StreamingMessage, b: StreamingMessage): boolean {
   return (
     a.id === b.id &&
     a.roomId === b.roomId &&
     a.runId === b.runId &&
     a.sourceRunId === b.sourceRunId &&
-    a.text === b.text &&
     a.intent === b.intent &&
     a.replyToMessageId === b.replyToMessageId &&
     a.createdAt === b.createdAt &&
