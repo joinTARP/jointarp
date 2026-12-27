@@ -1,16 +1,22 @@
-import { applyAgentEvent } from "@jointarp/core/shared/agent-message";
+import { sameStreamMetadata } from "@jointarp/core/shared/agent-message";
 import type {
+  AgentRun,
   ChatEvent,
   ChatMessage,
-  SubmissionModeSnapshot,
   SteeringSnapshot,
+  StreamingMessage,
+  SubmissionModeSnapshot,
 } from "@jointarp/core/shared/game";
 
 import { ChatTimeline, type ChatTimelineEntry } from "./chat-timeline";
-import { mergeMessages, type GameClient } from "./game-client";
+import { mergeMessages, mergeRuns, type GameClient } from "./game-client";
+
+const noStreams: StreamingMessage[] = [];
 
 export interface RoomChatSnapshot {
   messages: ChatMessage[];
+  runs: AgentRun[];
+  streams: StreamingMessage[];
   timeline: ChatTimelineEntry[];
   submissionMode: SubmissionModeSnapshot;
   pendingMessageIds: string[];
@@ -19,9 +25,12 @@ export interface RoomChatSnapshot {
   steering: SteeringSnapshot;
   isHost: boolean;
 }
+
 export function emptyRoomChat(): RoomChatSnapshot {
   return {
     messages: [],
+    runs: [],
+    streams: [],
     timeline: [],
     submissionMode: { mode: "auto", revision: 0 },
     pendingMessageIds: [],
@@ -32,15 +41,24 @@ export function emptyRoomChat(): RoomChatSnapshot {
   };
 }
 
-/** 消息、提交模式和待提交集合的唯一状态归属，统一合并通知、响应和历史。 */
+/** 消息、运行记录、流式草稿、提交模式和待提交集合的唯一状态归属，统一合并通知、响应和历史。 */
 export class RoomChatStore {
   private state = emptyRoomChat();
   private positions = new Map<string, number>();
+  private runPositions = new Map<string, number>();
   private timeline = new ChatTimeline();
+  // 关闭时只保留最新草稿，切回时无需等下一帧或重连。
+  private drafts: StreamingMessage[] = [];
+  private streamingOutput = false;
 
-  private reindex(messages: ChatMessage[]) {
+  private reindexMessages(messages: ChatMessage[]) {
     this.positions.clear();
     for (const [index, message] of messages.entries()) this.positions.set(message.id, index);
+  }
+
+  private reindexRuns(runs: AgentRun[]) {
+    this.runPositions.clear();
+    for (const [index, run] of runs.entries()) this.runPositions.set(run.id, index);
   }
 
   private submissionModeKnown = false;
@@ -56,6 +74,8 @@ export class RoomChatStore {
   ) {}
   getSnapshot = () => this.state;
   getMessagesSnapshot = () => this.state.messages;
+  getRunsSnapshot = () => this.state.runs;
+  getStreamsSnapshot = () => this.state.streams;
   getTimelineSnapshot = () => this.state.timeline;
   getPendingIdsSnapshot = () => this.state.pendingMessageIds;
   getInputSnapshot = () =>
@@ -70,13 +90,34 @@ export class RoomChatStore {
     this.state = { ...this.state, ...change };
     for (const listener of this.listeners) listener();
   }
+  private publishTimeline(change: Partial<RoomChatSnapshot>, textUpdate?: StreamingMessage) {
+    const streams = this.streamingOutput ? this.drafts : noStreams;
+    const patched = textUpdate && this.timeline.replaceStreamText(textUpdate);
+    const timeline =
+      patched ??
+      this.timeline.update(
+        change.messages ?? this.state.messages,
+        change.runs ?? this.state.runs,
+        streams,
+      );
+    this.publish({ ...change, streams, timeline });
+  }
+
+  setStreamingOutput(enabled: boolean) {
+    if (this.streamingOutput === enabled) return;
+    this.streamingOutput = enabled;
+    if (this.drafts.length) this.publishTimeline({});
+  }
+
   initialize(page: Omit<RoomChatSnapshot, "initialized" | "timeline">) {
-    this.reindex(page.messages);
+    this.reindexMessages(page.messages);
+    this.reindexRuns(page.runs);
+    this.drafts = page.streams.filter((stream) => !this.positions.has(stream.id));
     this.beforeSequence = page.messages[0]?.sequence;
     const submissionMode = this.acceptSubmissionMode(page.submissionMode);
-    this.publish({
+    this.publishTimeline({
       messages: page.messages,
-      timeline: this.timeline.update(page.messages),
+      runs: page.runs,
       submissionMode,
       pendingMessageIds: page.pendingMessageIds,
       hasMore: page.hasMore,
@@ -93,7 +134,9 @@ export class RoomChatStore {
     this.beforeSequence = undefined;
     this.submissionModeKnown = false;
     this.positions.clear();
+    this.runPositions.clear();
     this.timeline = new ChatTimeline();
+    this.drafts = [];
     this.publish(emptyRoomChat());
   }
   async refresh(signal: AbortSignal) {
@@ -105,6 +148,7 @@ export class RoomChatStore {
       signal.throwIfAborted();
       let page = first;
       const older: ChatMessage[] = [];
+      const olderRuns: AgentRun[] = [];
       while (
         oldestLoaded !== undefined &&
         page.hasMore &&
@@ -126,10 +170,12 @@ export class RoomChatStore {
         if (page.messages[0].sequence >= beforeSequence)
           throw new Error("聊天历史分页未向前推进，请重新同步");
         older.push(...page.messages);
+        olderRuns.push(...page.runs);
       }
       if (epoch === this.historyEpoch) {
         const messages = older.length ? mergeMessages(first.messages, older) : first.messages;
-        this.initialize({ ...first, messages, hasMore: page.hasMore });
+        const runs = olderRuns.length ? mergeRuns(first.runs, olderRuns) : first.runs;
+        this.initialize({ ...first, messages, runs, hasMore: page.hasMore });
       }
       return first;
     })();
@@ -154,34 +200,19 @@ export class RoomChatStore {
     return snapshot;
   }
 
-  private publishMessages(
-    messages: ChatMessage[],
-    changedIds: readonly string[],
-    start: number | undefined,
-    hasMore = this.state.hasMore,
-  ) {
+  private nextPendingMessageIds(messages: ChatMessage[], changedIds: readonly string[]) {
     const pending = new Set(this.state.pendingMessageIds);
     for (const id of changedIds) {
       const message = messages[this.positions.get(id)!];
-      if (message.pendingAgent) pending.add(id);
+      if (message.kind === "message" && message.pendingAgent) pending.add(id);
       else pending.delete(id);
     }
     const previous = this.state.pendingMessageIds;
-    const pendingMessageIds =
-      pending.size === previous.length && previous.every((id) => pending.has(id))
-        ? previous
-        : [...pending];
-    this.publish({
-      messages,
-      timeline: this.timeline.update(
-        messages,
-        start,
-        start === undefined ? undefined : this.state.messages[start],
-      ),
-      pendingMessageIds,
-      hasMore,
-    });
+    return pending.size === previous.length && previous.every((id) => pending.has(id))
+      ? previous
+      : [...pending];
   }
+
   acceptMessage(message: ChatMessage) {
     const current = this.state.messages;
     const index = this.positions.get(message.id);
@@ -189,24 +220,75 @@ export class RoomChatStore {
     if (previous && previous.revision >= message.revision) return;
 
     let messages: ChatMessage[];
-    let start: number | undefined = index ?? current.length;
     if (previous && previous.sequence === message.sequence) {
       messages = current.slice();
-      messages[start] = message;
+      messages[index!] = message;
     } else if (
       !previous &&
-      (!current.length || message.sequence >= current[current.length - 1].sequence)
+      (!current.length || message.sequence >= current[current.length - 1]!.sequence)
     ) {
       messages = current.concat(message);
-      this.positions.set(message.id, start);
+      this.positions.set(message.id, current.length);
     } else {
       // 迟到的旧行动或次序修订可能改变后续所有位置。
       messages = mergeMessages(current, [message]);
-      this.reindex(messages);
-      start = undefined;
+      this.reindexMessages(messages);
     }
-    this.publishMessages(messages, [message.id], start);
+    this.removeDrafts((stream) => stream.id === message.id);
+    this.publishTimeline({
+      messages,
+      pendingMessageIds: this.nextPendingMessageIds(messages, [message.id]),
+    });
   }
+
+  acceptRun(run: AgentRun) {
+    const current = this.state.runs;
+    const index = this.runPositions.get(run.id);
+    const previous = index === undefined ? undefined : current[index];
+    if (previous && previous.revision >= run.revision) return;
+
+    let runs: AgentRun[];
+    if (previous && previous.sequence === run.sequence) {
+      runs = current.slice();
+      runs[index!] = run;
+    } else if (
+      !previous &&
+      (!current.length || run.sequence >= current[current.length - 1]!.sequence)
+    ) {
+      runs = current.concat(run);
+      this.runPositions.set(run.id, current.length);
+    } else {
+      runs = mergeRuns(current, [run]);
+      this.reindexRuns(runs);
+    }
+    if (run.status !== "running") this.removeDrafts((stream) => stream.sourceRunId === run.id);
+    this.publishTimeline({ runs });
+  }
+
+  acceptStream(stream: StreamingMessage) {
+    if (this.positions.has(stream.id)) return;
+    const runIndex = this.runPositions.get(stream.sourceRunId);
+    const sourceRun = runIndex === undefined ? undefined : this.state.runs[runIndex];
+    if (sourceRun && sourceRun.status !== "running") return;
+
+    const current = this.drafts;
+    const index = current.findIndex((item) => item.id === stream.id);
+    const previous = current[index];
+    const textOnly = previous && sameStreamMetadata(previous, stream);
+    if (textOnly && previous.text === stream.text) return;
+    this.drafts =
+      index >= 0
+        ? current.map((item, itemIndex) => (itemIndex === index ? stream : item))
+        : current.concat(stream);
+    if (this.streamingOutput) this.publishTimeline({}, textOnly ? stream : undefined);
+  }
+
+  private removeDrafts(matches: (stream: StreamingMessage) => boolean) {
+    if (!this.drafts.some(matches)) return false;
+    this.drafts = this.drafts.filter((stream) => !matches(stream));
+    return true;
+  }
+
   applyEvent(event: ChatEvent) {
     if (event.type === "steering") {
       this.acceptSteering(event.snapshot);
@@ -220,10 +302,19 @@ export class RoomChatStore {
       this.acceptMessage(event.message);
       return;
     }
-    const index = this.positions.get(event.messageId);
-    const previous = index === undefined ? undefined : this.state.messages[index];
-    const updated = applyAgentEvent(previous, event);
-    if (updated !== previous) this.acceptMessage(updated);
+    if (event.type === "run") {
+      this.acceptRun(event.run);
+      return;
+    }
+    if (event.stream) this.acceptStream(event.stream);
+    else {
+      const removed = this.removeDrafts(
+        (stream) =>
+          stream.sourceRunId === event.sourceRunId &&
+          (!event.draftId || stream.id === event.draftId),
+      );
+      if (removed && this.streamingOutput) this.publishTimeline({});
+    }
   }
   async loadOlder(signal?: AbortSignal) {
     await this.refreshRequest;
@@ -240,13 +331,19 @@ export class RoomChatStore {
       if (signal?.aborted || epoch !== this.historyEpoch) return [];
       this.beforeSequence = page.messages[0]?.sequence;
       const messages = mergeMessages(this.state.messages, page.messages);
-      this.reindex(messages);
-      this.publishMessages(
+      const runs = mergeRuns(this.state.runs, page.runs);
+      this.reindexMessages(messages);
+      this.reindexRuns(runs);
+      const pendingMessageIds = this.nextPendingMessageIds(
         messages,
         page.messages.map((message) => message.id),
-        undefined,
-        page.hasMore,
       );
+      this.publishTimeline({
+        messages,
+        runs,
+        pendingMessageIds,
+        hasMore: page.hasMore,
+      });
       return page.messages;
     })();
     this.historyRequest = request;

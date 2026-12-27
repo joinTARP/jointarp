@@ -423,23 +423,7 @@ export class RoomConnection {
               continue;
             }
             const previousChat = this.chat.getSnapshot();
-            try {
-              this.chat.applyEvent(event);
-            } catch {
-              const messageId =
-                event.type === "message"
-                  ? event.message.id
-                  : event.type === "agent"
-                    ? event.messageId
-                    : undefined;
-              if (!messageId) throw new Error("无法还原聊天通知");
-              const message = await this.client.chat.get(
-                { roomId: this.roomId, messageId },
-                { signal },
-              );
-              if (signal.aborted) return;
-              this.chat.acceptMessage(message);
-            }
+            this.chat.applyEvent(event);
             this.cursor = event.cursor;
             if (this.chat.getSnapshot() !== previousChat)
               for (const listener of this.eventListeners) listener(event);

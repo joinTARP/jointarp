@@ -167,6 +167,13 @@ test("聊天输入区按房主与客机权限区分开场继续、手动继续�
     showPendingBanner: false,
   });
   expect(autoHandoffHtml).not.toContain("已标记 1 条消息");
+
+  const pendingInputHtml = renderComposer(true, {
+    pendingInput: { runId: "run-1", batchId: "batch-1" },
+  });
+  expect(pendingInputHtml).toContain("上次行动尚未送达主持");
+  expect(pendingInputHtml).toContain("重试提交");
+  expect(pendingInputHtml).toContain("放弃该批次");
 });
 
 test("悬浮托盘占位仅统计激活高度并扣除渐隐区，常态零预留", () => {

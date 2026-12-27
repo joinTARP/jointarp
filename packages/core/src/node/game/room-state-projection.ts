@@ -316,7 +316,7 @@ export function projectLaunch(
     types: _types,
     characters,
     references: _references,
-    openingMessage: _openingMessage,
+    openingRun: _openingRun,
     ...state
   } = launch;
   const sanitizeDraft = (draft: NonNullable<typeof state.progress.draft>) => ({

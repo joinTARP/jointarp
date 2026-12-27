@@ -8,6 +8,8 @@ export { appThemes, appThemeStorageKey, defaultAppTheme, type AppTheme };
 export const appConfigSchema = z
   .object({
     theme: z.enum(appThemes).optional(),
+    fontSize: z.enum(["small", "normal", "large"]).optional(),
+    streamingOutput: z.boolean().optional(),
     modulesPath: z.string().min(1).optional(),
   })
   .strict();

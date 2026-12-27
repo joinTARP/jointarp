@@ -3,13 +3,16 @@ import { randomInt, randomUUID } from "node:crypto";
 import { ORPCError } from "@orpc/server";
 
 import { diceOptionsSchema, parseDice, type DiceOptions } from "../../../shared/dice";
-import { messageSchema } from "../../../shared/game";
-import type { ChatMessage, Player } from "../../../shared/game";
+import { messageSchema, publicMessageSchema } from "../../../shared/game";
+import type { AgentRun, ChatMessage, Player } from "../../../shared/game";
+import { readAdventureState } from "../../sessions/adventure-state";
+import { readCharacters } from "../../sessions/character-db";
 import { assertSessionActive } from "../../sessions/session-store";
 import { chatField } from "../../storage/session-database";
 import { readCompanions } from "../companion";
 import type { ChatContext, RoomState } from "./types";
-type DiceContext = Pick<ChatContext, "state" | "store">;
+
+type DiceContext = Pick<ChatContext, "state" | "store" | "activity">;
 
 /** 权威掷骰、超时结算与运行等待。 */
 export class ChatDice {
@@ -26,12 +29,12 @@ export class ChatDice {
   }
 
   failPending(state: RoomState, runId?: string) {
-    const pending = this.context.store.runningMessages(state, "dice").filter((message) => {
+    const pending = this.context.store.runningDice(state).filter((message) => {
       if (message.kind !== "dice") return false;
       if (!runId) return !this.timers(state).has(message.id);
-      if (!message.dice.sourceMessageId) return false;
-      const source = this.context.store.message(state, message.dice.sourceMessageId);
-      return (source.runId ?? source.id) === runId;
+      if (!message.dice.sourceRunId) return false;
+      const source = this.context.store.findRun(state, message.dice.sourceRunId);
+      return source ? (source.runId ?? source.id) === runId : false;
     });
     if (!pending.length) return;
     this.context.store.transaction(state, () => {
@@ -54,8 +57,7 @@ export class ChatDice {
 
   async requestAndWaitForDice(
     state: RoomState,
-    message: ChatMessage,
-    latest: ChatMessage,
+    latest: AgentRun,
     options: DiceOptions,
     abort: AbortController,
   ): Promise<ChatMessage> {
@@ -64,14 +66,14 @@ export class ChatDice {
     if (readCompanions(state.db).some((item) => item.id === options.targetPlayerId))
       options = { ...options, targetPlayerId: undefined };
     const requested = await this.requestAgentDice(
-      { ...options, roomId: message.roomId, requestId: randomUUID() },
+      { ...options, roomId: latest.roomId, requestId: randomUUID() },
       {
-        sourceMessageId: latest.id,
+        sourceRunId: latest.id,
         sourceAttemptId: latest.attemptId,
-        afterMessageIndex: latest.kind === "assistant" ? latest.agentMessages.length - 1 : -1,
+        afterMessageIndex: latest.agentMessages.length - 1,
       },
     );
-    if (abort.signal.aborted) this.failPending(state, message.runId ?? message.id);
+    if (abort.signal.aborted) this.failPending(state, latest.runId ?? latest.id);
     while (true) {
       abort.signal.throwIfAborted();
       const result = this.context.store.message(state, requested.id);
@@ -150,9 +152,45 @@ export class ChatDice {
     });
   }
 
+  private resolveTargetNickname(state: RoomState, playerId: string): string | undefined {
+    const online = this.context.activity.players(state).find((item) => item.id === playerId);
+    if (online) return online.nickname;
+    const member = readAdventureState(state.db).party.members.find((item) => item.id === playerId);
+    if (member) return member.nickname;
+    const target = state.db.get(
+      state.db.query
+        .selectFrom("chat_messages")
+        .select("data")
+        .where(chatField("author.kind"), "=", "player")
+        .where(chatField("author.id"), "=", playerId)
+        .orderBy("sequence", "desc")
+        .limit(1),
+    );
+    if (target) return publicMessageSchema.parse(JSON.parse(String(target.data))).author.label;
+    const ready = state.db.get(
+      state.db.query
+        .selectFrom("chat_messages")
+        .select("data")
+        .where(chatField("card.type"), "=", "ready")
+        .orderBy("sequence", "desc")
+        .limit(1),
+    );
+    if (ready) {
+      const card = messageSchema.parse(JSON.parse(String(ready.data)));
+      if (card.kind === "card" && card.card.type === "ready") {
+        const listed = card.card.players.find((item) => item.id === playerId);
+        if (listed) return listed.nickname;
+      }
+    }
+    const owned = readCharacters(state.db).some(
+      (character) => character.playerId === playerId && !character.retired,
+    );
+    return owned ? "玩家" : undefined;
+  }
+
   async requestAgentDice(
     input: DiceOptions & { roomId: string; requestId: string },
-    origin?: { sourceMessageId: string; sourceAttemptId?: string; afterMessageIndex: number },
+    origin?: { sourceRunId: string; sourceAttemptId?: string; afterMessageIndex: number },
   ) {
     const options = diceOptionsSchema.parse(input);
     const state = await this.context.state(input.roomId);
@@ -174,24 +212,14 @@ export class ChatDice {
     }
     let targetNickname: string | undefined;
     if (options.targetPlayerId) {
-      const target = state.db.get(
-        state.db.query
-          .selectFrom("chat_messages")
-          .select("data")
-          .where(chatField("kind"), "=", "player")
-          .where(chatField("senderId"), "=", options.targetPlayerId)
-          .orderBy("sequence", "desc")
-          .limit(1),
-      );
-      targetNickname = target
-        ? messageSchema.parse(JSON.parse(String(target.data))).nickname
-        : undefined;
+      targetNickname = this.resolveTargetNickname(state, options.targetPlayerId);
       if (!targetNickname)
         throw new ORPCError("BAD_REQUEST", { message: "指定玩家尚未加入该房间" });
     }
-    const source = origin && this.context.store.message(state, origin.sourceMessageId);
+    const source = origin && this.context.store.findRun(state, origin.sourceRunId);
     const expired =
-      source && (source.status !== "running" || source.attemptId !== origin?.sourceAttemptId);
+      origin &&
+      (!source || source.status !== "running" || source.attemptId !== origin.sourceAttemptId);
     const message = this.context.store.transaction(state, () =>
       this.context.store.save(state, {
         id: input.requestId,

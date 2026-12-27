@@ -5,18 +5,21 @@ import { Migrator } from "kysely/migration";
 
 import { chatMessagesMigration } from "./migrations/001-chat-messages";
 import { chatIndexesMigration } from "./migrations/002-chat-indexes";
+import { messageOperationsMigration } from "./migrations/003-message-operations";
 import { SqliteDatabase, type SqliteOptions } from "./sqlite";
 
 interface SessionSchema {
   chat_messages: { sequence: Generated<number>; id: string; data: string };
-  chat_input_batches: { id: string; message_id: string; data: string };
+  chat_runs: { sequence: Generated<number>; id: string; data: string };
+  chat_input_batches: { id: string; run_id: string; data: string };
   chat_requests: {
     player_id: string;
     operation: "send" | "continue" | "retry";
     request_id: string;
     fingerprint: string;
-    message_id: string;
+    target_id: string;
   };
+  chat_message_operations: { operation_id: string; message_id: string; data: string };
   steering_requests: {
     sequence: Generated<number>;
     id: string;
@@ -85,6 +88,7 @@ export class SessionDatabase {
         getMigrations: async () => ({
           "001-chat-messages": chatMessagesMigration,
           "002-chat-indexes": chatIndexesMigration,
+          "003-message-operations": messageOperationsMigration,
         }),
       },
     });

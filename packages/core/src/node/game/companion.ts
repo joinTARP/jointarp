@@ -1,11 +1,11 @@
 import { documentIdentity } from "@jointarp/module/document-path";
 
-import { chatText, publicAssistantText, visibleAgentMessages } from "../../shared/agent-message";
+import { chatText } from "../../shared/agent-message";
 import { companionSchema, type Companion } from "../../shared/companion";
 import { messageSchema } from "../../shared/game";
 import type { Player } from "../../shared/game";
 import { HOST_MENTION_ID, type Mention, type MentionTarget } from "../../shared/mentions";
-import { parseNarrative } from "../../shared/narrative";
+import type { PublicMessageAuthor } from "../../shared/public-message";
 import { readAdventureState } from "../sessions/adventure-state";
 import { readCharacters } from "../sessions/character-db";
 import { isPlayableCharacter, selectionOwner } from "../sessions/character-ownership";
@@ -99,12 +99,13 @@ export async function publicMentionTargets(
   }
   const rows = db.sqlite
     .prepare(
-      "SELECT data FROM chat_messages WHERE sequence IN (SELECT max(sequence) FROM chat_messages WHERE json_extract(data,'$.kind')='player' GROUP BY json_extract(data,'$.senderId'))",
+      "SELECT data FROM chat_messages WHERE sequence IN (SELECT max(sequence) FROM chat_messages WHERE json_extract(data,'$.author.kind')='player' GROUP BY json_extract(data,'$.author.id'))",
     )
     .all() as { data: string }[];
   for (const row of rows) {
     const message = messageSchema.parse(JSON.parse(row.data));
-    players.set(message.senderId, { id: message.senderId, nickname: message.nickname });
+    if (message.kind === "message")
+      players.set(message.author.id, { id: message.author.id, nickname: message.author.label });
   }
   for (const member of readAdventureState(db).party.members) players.set(member.id, member);
   for (const player of online) players.set(player.id, player);
@@ -158,7 +159,7 @@ export async function companionContext(
     trigger?: {
       id: string;
       authorId: string;
-      authorKind?: "host" | "player" | "companion";
+      authorKind?: PublicMessageAuthor["kind"];
       text: string;
       mentions: Mention[];
     };
@@ -179,7 +180,7 @@ export async function companionContext(
     db.query
       .selectFrom("chat_messages")
       .select("data")
-      .where(chatField("senderId"), "=", companion.id)
+      .where(chatField("author.id"), "=", companion.id)
       .where(chatField<number>("pendingAgent"), "=", 1)
       .orderBy("sequence", "desc")
       .limit(1),
@@ -205,18 +206,15 @@ export async function companionContext(
     )
     .reverse()
     .map((row) => messageSchema.parse(JSON.parse(String(row.data))))
-    .filter(
-      (message) =>
-        message.status === "complete" &&
-        (message.kind !== "assistant" || !message.internal) &&
-        message.kind !== "card",
-    )
+    .filter((message) => message.status === "complete" && message.kind !== "card")
     .map((message) => ({
       id: message.id,
-      speaker: message.nickname,
+      speaker: message.kind === "message" ? message.author.label : message.nickname,
       author:
-        message.kind === "player" || (message.kind === "assistant" && message.companionId)
-          ? byId.get(message.senderId)
+        message.kind === "message"
+          ? message.author.kind === "npc"
+            ? { kind: "npc", name: message.author.label }
+            : byId.get(message.author.id)
           : message.kind === "scripted" && message.speakerPath
             ? (byPath.get(documentIdentity(message.speakerPath)) ?? {
                 kind: "npc",
@@ -224,18 +222,9 @@ export async function companionContext(
               })
             : { kind: "host" },
       text: chatText(message),
-      mentions: message.mentions ?? [],
-      chatOnly:
-        message.kind === "player" || message.kind === "assistant" ? message.chatOnly : undefined,
-      pendingAgent: Boolean(message.pendingAgent),
-      publicNpcs:
-        message.kind === "assistant" && !message.companionId
-          ? visibleAgentMessages(message).flatMap((item) =>
-              parseNarrative(publicAssistantText(item)).flatMap((part) =>
-                part.kind === "npc" ? [{ kind: "npc", name: part.name, text: part.text }] : [],
-              ),
-            )
-          : [],
+      mentions: message.kind === "message" ? message.mentions : [],
+      chatOnly: message.kind === "message" ? message.intent === "chat" : undefined,
+      pendingAgent: message.kind === "message" && Boolean(message.pendingAgent),
     }));
   return JSON.stringify({
     character: {
@@ -249,7 +238,7 @@ export async function companionContext(
       : undefined,
     trigger: interaction?.trigger,
     identityGuidance:
-      "participants 中 kind=host 是主持人，kind=player 是真人玩家，kind=companion 是独立 AI 玩家；characterId/characterName 是其控制角色。点名在正文写 [@名称](#mention/身份id)，使用 participants 中的 id；普通 @名字、代码或引用中的链接不建立点名。点名主持用于场外聊天，不提交角色行动。NPC 由主持扮演；不要凭名字猜控制身份。",
+      "participants 中 kind=host 是主持人，kind=player 是真人玩家，kind=companion 是独立 AI 玩家；characterId/characterName 是其控制角色。需要点名时通过 submit_message 的 mentions 数组填写参与者对象（每项只填 id），使用 participants 中的 id；正文中的普通 @名字 或链接不会触发点名调度。点名主持用于场外聊天，不提交角色行动。NPC 由主持扮演；不要凭名字猜控制身份。",
     knowledgeGuidance:
       "events 是玩家共同可见的公开交流。角色的位置、参与情况和已知信息依据模组资料及主持已裁定的事实判断，不从固定场景结构推断。可以像同桌玩家一样跨场景接话、讨论和声明意图，但玩家读到的其他场景描述不自动成为角色亲历或已获知的信息。角色的行动受实际位置、已知信息和主持裁定约束，不因接话自动移动或远程介入。",
     events,

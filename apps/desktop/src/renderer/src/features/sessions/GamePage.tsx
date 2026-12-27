@@ -1,14 +1,7 @@
 import type { Character } from "@jointarp/module/character";
 import { useQuery } from "@tanstack/react-query";
 import { Link, Outlet, useMatch, useNavigate, useParams } from "@tanstack/react-router";
-import {
-  Archive,
-  BookOpen,
-  Settings,
-  NotebookText,
-  PanelRightClose,
-  PanelRightOpen,
-} from "lucide-react";
+import { Archive, BookOpen, NotebookText, PanelRightClose, PanelRightOpen } from "lucide-react";
 import { useCallback, useEffect, useId, useRef, useState } from "react";
 
 import { GameSidebar } from "../../components/GameSidebar";
@@ -39,6 +32,7 @@ import { GameToolDialog } from "./GameToolDialog";
 import { LanRoom, ReconnectRoom, RoomLanBanner } from "./LanRoom";
 import { RoomDocumentScope } from "./room-document";
 import { RoomNotes } from "./RoomNotes";
+import { SessionQuickSettings } from "./SessionQuickSettings";
 import { useRoomLaunch, useRoomSession } from "./use-room-state";
 import { WorldStateCard } from "./WorldStateCard";
 
@@ -325,19 +319,14 @@ export function GamePage() {
                 >
                   <NotebookText className="size-5" />
                 </Button>
-                <Button
-                  variant="ghost"
-                  size="icon"
-                  className={`h-11 w-full rounded-xl ${settingsPage ? "bg-sidebar-accent text-sidebar-accent-foreground hover:bg-sidebar-accent active:bg-sidebar-accent" : "text-muted-foreground hover:bg-sidebar-accent/60 active:bg-sidebar-accent hover:text-sidebar-accent-foreground"}`}
-                  aria-label="冒险设置"
-                  tooltip={lan.data?.remote ? "冒险设置 · 仅房主可管理" : "冒险设置"}
-                  aria-haspopup="dialog"
-                  aria-expanded={settingsPage}
-                  onClick={openRoomSettings}
-                  disabled={!session.data || lan.data?.remote !== false}
-                >
-                  <Settings className="size-5" />
-                </Button>
+                <SessionQuickSettings
+                  roomId={roomId}
+                  isHost={lan.data?.remote === false}
+                  ready={Boolean(session.data)}
+                  sidebarHidden={sidebarHidden}
+                  roomSettingsOpen={settingsPage}
+                  onOpenRoomSettings={openRoomSettings}
+                />
               </nav>
               <Dialog open={confirmLeave} onOpenChange={setConfirmLeave}>
                 <DialogContent className="z-[100]" overlayClassName="z-[100]">

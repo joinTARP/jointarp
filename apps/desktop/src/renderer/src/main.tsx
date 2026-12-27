@@ -7,7 +7,7 @@ import { SplashScreen } from "./components/SplashScreen";
 import { ThemeProvider } from "./components/ThemeProvider";
 import { TooltipProvider } from "./components/ui/tooltip";
 import { WindowsTitleBar } from "./components/WindowsTitleBar";
-import { desktopRpc, queryClient } from "./desktop-rpc";
+import { desktopOrpc, queryClient } from "./desktop-rpc";
 import { listenForModuleSync } from "./features/sessions/room-module-sync";
 import { desktopReady } from "./native-bridge";
 import { router } from "./router";
@@ -28,7 +28,10 @@ function isAppTheme(value: string): value is AppTheme {
 
 async function loadInitialTheme(): Promise<AppTheme> {
   try {
-    const theme = (await desktopRpc.config.get()).theme;
+    const { theme } = await queryClient.fetchQuery({
+      ...desktopOrpc.config.get.queryOptions(),
+      retry: false,
+    });
     if (theme && isAppTheme(theme)) return theme;
   } catch (error) {
     console.error("读取应用配置失败", error);

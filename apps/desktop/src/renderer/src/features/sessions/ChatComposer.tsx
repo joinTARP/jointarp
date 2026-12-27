@@ -230,8 +230,8 @@ export function ChatComposer({
   const stopLabel = stopping ? "正在停止生成" : "停止生成";
   const submissionModeLabel = submissionMode === "auto" ? "自动提交" : "手动提交";
   function stop() {
-    const messageId = activeMessage?.runId ?? composer.queuedMessage?.messageId;
-    if (messageId) void actOnRun(messageId);
+    const runId = activeMessage?.runId ?? composer.queuedMessage?.id;
+    if (runId) void actOnRun(runId);
   }
   if (relay)
     return (

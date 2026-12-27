@@ -1,5 +1,5 @@
 import type { AgentDetail } from "../../../shared/agent-details";
-import type { ChatMessage } from "../../../shared/game";
+import type { AgentRun } from "../../../shared/game";
 import { PiHistory } from "../../agent/pi-history";
 import { roomDirectoryForDatabase } from "../../sessions/session-paths";
 import { RoomMetrics } from "../room-metrics";
@@ -29,19 +29,21 @@ export class ChatRunDiagnostics {
     }
     return resources;
   }
-  async details(state: RoomState, message: ChatMessage): Promise<AgentDetail[]> {
-    if (message.kind !== "assistant") return [];
+  async details(state: RoomState, run: AgentRun): Promise<AgentDetail[]> {
     const resources = this.resources(state);
-    const live = resources.liveDetails.get(message.id);
-    if (message.status === "running") return [...(live?.values() ?? [])];
-    const saved = await resources.piHistory.details(roomDirectoryForDatabase(state.db), message);
+    const live = resources.liveDetails.get(run.id);
+    if (run.status === "running") return [...(live?.values() ?? [])];
+    const saved = await resources.piHistory.details(roomDirectoryForDatabase(state.db), run);
     if (!live) return saved;
     const merged = new Map(saved.map((detail) => [detail.id, detail]));
     for (const detail of live.values()) merged.set(detail.id, detail);
     return [...merged.values()];
   }
-  recover(state: RoomState, message: Extract<ChatMessage, { kind: "assistant" }>) {
-    return this.history.recover(roomDirectoryForDatabase(state.db), message);
+  recover(state: RoomState, run: AgentRun) {
+    return this.history.recover(roomDirectoryForDatabase(state.db), run);
+  }
+  summary(state: RoomState, run: AgentRun) {
+    return this.history.summary(roomDirectoryForDatabase(state.db), run);
   }
   metrics(state: RoomState) {
     return this.resources(state).metrics.read();

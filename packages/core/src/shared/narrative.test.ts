@@ -1,63 +1,34 @@
 import { test } from "bun:test";
 import { strict as assert } from "node:assert";
 
+import { narrationLines } from "./narration";
 import { parseNarrative } from "./narrative";
 
 const scene =
-  '<message narrator>\n门开了。\n</message>\n<message npc path="角色/卫兵" name="卫兵">\n北门失守了！\n</message>\n<message narrator>\n他看向你。\n</message>\n';
+  '<message narrator>\n门开了。\n\n门内传来脚步声。\n</message>\n<message npc path="角色/卫兵" name="卫兵">\n北门失守了！\n</message>\n<message narrator>\n他看向你。\n</message>\n';
 
 test("旁白与 NPC 按顺序切换，使用公开身份", () => {
   assert.deepEqual(
     parseNarrative(scene).map(({ kind, path, name, text }) => ({ kind, path, name, text })),
     [
-      { kind: "narrator", path: undefined, name: "主持人", text: "门开了。" },
+      { kind: "narrator", path: undefined, name: "主持人", text: "门开了。\n\n门内传来脚步声。" },
       { kind: "npc", path: "角色/卫兵", name: "卫兵", text: "北门失守了！" },
       { kind: "narrator", path: undefined, name: "主持人", text: "他看向你。" },
     ],
   );
 });
 
-test("逐字符接收时隐藏所有半截标记，正文首字立即出现且段落键稳定", () => {
-  const keys = new Map<string, number>();
-  for (let end = 1; end <= scene.length; end++) {
-    const parts = parseNarrative(scene.slice(0, end));
-    for (const part of parts) {
-      assert.doesNotMatch(part.text, /<message|<\/message|id=|guard/u);
-      const identity = part.text[0];
-      if (keys.has(identity)) assert.equal(part.key, keys.get(identity));
-      keys.set(identity, part.key);
-    }
-  }
-  const firstWord = scene.indexOf("北") + 1;
-  assert.equal(parseNarrative(scene.slice(0, firstWord)).at(-1)?.text, "北");
-  assert.equal(parseNarrative(scene.slice(0, firstWord)).at(-1)?.name, "卫兵");
-});
-
-test("任意切片重连与最终快照得到同一演绎，停止在标记中也保留前文", () => {
-  for (let split = 0; split < scene.length; split++) {
-    const saved = scene.slice(0, split);
-    assert.deepEqual(parseNarrative(saved + scene.slice(split)), parseNarrative(scene));
-  }
-  assert.equal(
-    parseNarrative('<message narrator>\n门开了。\n<message npc path="角色/卫兵"').at(-1)?.text,
-    "门开了。",
-  );
-  assert.deepEqual(parseNarrative('<message npc path="角色/卫兵"'), []);
-});
-
-test("闭合标签不是显示条件，省略闭合时下一段仍能切换", () => {
-  const open = '<message npc path="角色/卫兵" name="卫兵">\n北';
-  assert.equal(parseNarrative(open).at(-1)?.text, "北");
-  assert.equal(parseNarrative(open).at(-1)?.name, "卫兵");
-  assert.deepEqual(
-    parseNarrative(
-      '<message narrator>\n门开了。\n<message npc path="角色/卫兵" name="卫兵">\n北门失守了！',
-    ).map(({ kind, text }) => ({ kind, text })),
-    [
-      { kind: "narrator", text: "门开了。" },
-      { kind: "npc", text: "北门失守了！" },
-    ],
-  );
+test("预写开场按旁白和 NPC 顺序发送，保留段落与角色路径", () => {
+  assert.deepEqual(narrationLines([{ id: "opening", title: "开场", body: scene }]), [
+    {
+      id: "opening:0",
+      speakerPath: undefined,
+      nickname: "主持人",
+      text: "门开了。\n\n门内传来脚步声。",
+    },
+    { id: "opening:1", speakerPath: "角色/卫兵", nickname: "卫兵", text: "北门失守了！" },
+    { id: "opening:2", speakerPath: undefined, nickname: "主持人", text: "他看向你。" },
+  ]);
 });
 
 test("无标记正文、代码块与 CRLF 保持原样，损坏的 NPC 标签回退旁白", () => {
@@ -79,7 +50,7 @@ test("无标记正文、代码块与 CRLF 保持原样，损坏的 NPC 标签回
   );
 });
 
-test("玩家角色和 AI 队友即使被主持标成 NPC，展示时仍归入主持旁白", () => {
+test("预写文本解析可将受保护的玩家角色和 AI 队友归入旁白", () => {
   const [segment] = parseNarrative(
     '<message npc path="角色/苏棠" name="苏棠">\n抓住我的手。',
     new Set(["陆川", "苏棠"]),

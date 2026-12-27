@@ -20,7 +20,10 @@ import {
 } from "@earendil-works/pi-coding-agent";
 import { createTestModule } from "@jointarp/module/testing/test-module";
 
+import { applyAgentParts } from "../../shared/agent-message";
 import type { CompactionRole } from "../../shared/compaction-settings";
+import type { PublicAgentEvent } from "../../shared/game";
+import type { Runtime } from "../game/chat/types";
 import { initializeRoomSettings } from "../sessions/room-settings";
 import { createSession, openSessionDatabase } from "../sessions/session-store";
 import { inputBatchCustomType } from "./input-batch";
@@ -281,7 +284,7 @@ test.each([undefined, "compact"] as const)(
       runtime.run({
         operation,
         roomDirectory: f.directory,
-        messageId: randomUUID(),
+        runId: randomUUID(),
         text: "继续冒险。",
         config: { provider: f.provider.provider.id, model: f.provider.getModel().id },
         companion: { id: companionId, personality: "谨慎的队友" },
@@ -318,7 +321,7 @@ test("运行时手动压缩只生成摘要，保留历史并在重新打开后�
   const args = {
     operation: "compact" as const,
     roomDirectory: f.directory,
-    messageId: randomUUID(),
+    runId: randomUUID(),
     text: "",
     config: { provider: f.provider.provider.id, model: f.provider.getModel().id },
     companion: { id: companionId, personality: "谨慎的队友" },
@@ -359,7 +362,7 @@ test("主持配置损坏时在调用模型前报错，修复后同一运行器�
   const runtime = createPiRuntime({ modelRuntime: async () => f.modelRuntime });
   const args = {
     roomDirectory,
-    messageId: randomUUID(),
+    runId: randomUUID(),
     text: "继续冒险。",
     config: { provider: f.provider.provider.id, model: f.provider.getModel().id },
     signal: new AbortController().signal,
@@ -385,7 +388,7 @@ test("主持配置损坏时在调用模型前报错，修复后同一运行器�
   }
 });
 
-test("主持会话在行动与场外聊天间切换，聊天只暴露查阅工具，下一次行动恢复裁定能力", async () => {
+test("主持会话在行动与场外聊天间切换，两种模式均可提交公开回复", async () => {
   const f = await fixture("host", undefined, 100_000);
   const source = await createTestModule();
   onTestFinished(source.cleanup);
@@ -393,40 +396,58 @@ test("主持会话在行动与场外聊天间切换，聊天只暴露查阅工�
   const roomDirectory = join(source.sessions, room.id);
   const runtime = createPiRuntime({ modelRuntime: async () => f.modelRuntime });
   onTestFinished(() => runtime.closeRoom!(roomDirectory));
+  const submitted: Parameters<NonNullable<Parameters<Runtime["run"]>[0]["submitMessage"]>>[0][] =
+    [];
+  const modes = [false, true, false];
+  const playerId = randomUUID();
+  const reply = (chat: boolean) => (chat ? "这是规则解释，不改变游戏状态。" : "等待玩家行动。");
   f.provider.setResponses(
-    [false, true, false].map((chat) => (context: TranscriptContext) => {
-      const tools = new Map<string, { description?: string }>();
-      for (const message of context.messages) {
-        if (message.role !== "system") continue;
-        for (const tool of message.toolsRemoved ?? []) tools.delete(tool.name);
-        for (const tool of message.toolsAdded ?? []) tools.set(tool.name, tool);
-      }
-      expect(tools.has("read")).toBe(true);
-      for (const name of [
-        "write",
-        "update",
-        "batch_update",
-        "end_adventure",
-        "roll_dice",
-        "codemode",
-      ])
-        expect(tools.has(name), name).toBe(!chat);
-      const prompt = getCurrentSystemPrompt(context.messages);
-      expect(prompt.includes("本轮是点名主持的场外聊天")).toBe(chat);
-      expect(prompt).not.toMatch(/真人玩家|AI 队友|独立 AI|队友席位|排队回应/);
-      if (!chat) {
-        expect(tools.get("roll_dice")?.description).toContain("playerId 作为 targetPlayerId");
-        expect(tools.get("roll_dice")?.description).not.toMatch(/真人|AI|点击|立即结算|调度/);
-      }
-      expect(prompt).toContain("主动在旁白或 NPC 发言正文中使用 [@名称](#mention/玩家ID) 点名");
-      expect(prompt).toContain("已明确的行动直接裁定，不为点名重复确认");
-      return fauxAssistantMessage(chat ? "这是规则解释，不改变游戏状态。" : "等待玩家行动。");
-    }),
+    modes.flatMap((chat, index) => [
+      (context: TranscriptContext) => {
+        const tools = new Map<string, { description?: string }>();
+        for (const message of context.messages) {
+          if (message.role !== "system") continue;
+          for (const tool of message.toolsRemoved ?? []) tools.delete(tool.name);
+          for (const tool of message.toolsAdded ?? []) tools.set(tool.name, tool);
+        }
+        expect(tools.has("read")).toBe(true);
+        expect(tools.has("submit_message")).toBe(true);
+        for (const name of [
+          "write",
+          "update",
+          "batch_update",
+          "end_adventure",
+          "roll_dice",
+          "codemode",
+        ])
+          expect(tools.has(name), name).toBe(!chat);
+        const prompt = getCurrentSystemPrompt(context.messages);
+        expect(prompt.includes("本轮是点名主持的场外聊天")).toBe(chat);
+        expect(prompt).not.toMatch(/真人玩家|AI 队友|独立 AI|队友席位|排队回应/);
+        if (!chat) {
+          expect(tools.get("roll_dice")?.description).toContain("playerId 作为 targetPlayerId");
+          expect(tools.get("roll_dice")?.description).not.toMatch(/真人|AI|点击|立即结算|调度/);
+        }
+        expect(prompt).toMatch(/submit_message.*mentions.*playerId/u);
+        expect(prompt).toContain("已明确的行动直接裁定，不为点名重复确认");
+        return fauxAssistantMessage(
+          fauxToolCall(
+            "submit_message",
+            { text: reply(chat), speaker: { kind: "narrator" }, mentions: [{ id: playerId }] },
+            { id: `host-submit-${index}` },
+          ),
+          { stopReason: "toolUse" },
+        );
+      },
+      fauxAssistantMessage("提交后的模型正文。"),
+    ]),
   );
-  for (const hostChat of [false, true, false]) {
+  for (const [index, hostChat] of modes.entries()) {
+    const runId = randomUUID();
+    const events: PublicAgentEvent[] = [];
     await runtime.run({
       roomDirectory,
-      messageId: randomUUID(),
+      runId,
       hostChat,
       text: hostChat ? "这个规则怎么理解？" : "我观察门口",
       config: { provider: f.provider.provider.id, model: f.provider.getModel().id },
@@ -434,10 +455,26 @@ test("主持会话在行动与场外聊天间切换，聊天只暴露查阅工�
       rollDice: async () => {
         throw new Error("本次不应掷骰");
       },
-      onAgentEvent: () => {},
+      onAgentEvent: (event) => events.push(event),
+      submitMessage: (message) => {
+        submitted.push(message);
+        return { messageId: randomUUID() };
+      },
+    });
+    const parts = applyAgentParts([], events).flatMap((message) => message.content);
+    expect(parts.every((part) => part.type === "toolCall" && part.name === "submit_message")).toBe(
+      true,
+    );
+    expect(parts).toHaveLength(1);
+    expect(submitted).toHaveLength(index + 1);
+    expect(submitted[index]).toEqual({
+      operationId: `${runId}:host-submit-${index}`,
+      speaker: { kind: "narrator" },
+      mentions: [{ id: playerId }],
+      text: reply(hostChat),
     });
   }
-  expect(f.provider.state.callCount).toBe(3);
+  expect(f.provider.state.callCount).toBe(6);
 });
 
 test("主持输入原文与接收标记同条落盘，连续请求保持已有历史前缀", async () => {
@@ -456,11 +493,11 @@ test("主持输入原文与接收标记同条落盘，连续请求保持已有�
   );
   const receipts: string[] = [];
   const invoke = async (text: string) => {
-    const messageId = randomUUID();
+    const runId = randomUUID();
     const id = randomUUID();
     await runtime.run({
       roomDirectory,
-      messageId,
+      runId,
       text,
       config: { provider: f.provider.provider.id, model: f.provider.getModel().id },
       inputBatch: {
@@ -506,7 +543,7 @@ test("主持输入原文与接收标记同条落盘，连续请求保持已有�
   await expect(
     runtime.run({
       roomDirectory,
-      messageId: randomUUID(),
+      runId: randomUUID(),
       text: "确认失败但已写入的行动",
       config: { provider: f.provider.provider.id, model: f.provider.getModel().id },
       inputBatch: {
@@ -528,7 +565,7 @@ test("主持输入原文与接收标记同条落盘，连续请求保持已有�
   ).toContain(failedId);
 });
 
-test("队友撤回工具保存结果后直接结束回合，撤回失败时允许继续发言", async () => {
+test("队友撤回工具保存结果后直接结束回合", async () => {
   const f = await fixture("companion");
   await mkdir(join(f.directory, "game"));
   const companionId = randomUUID();
@@ -538,13 +575,13 @@ test("队友撤回工具保存结果后直接结束回合，撤回失败时允�
     fauxAssistantMessage(fauxToolCall("companion_withdraw_action", { messageId: pendingId }), {
       stopReason: "toolUse",
     }),
-    fauxAssistantMessage("<message chat>\n不会再继续调用\n</message>"),
+    fauxAssistantMessage("不会再继续调用"),
   ]);
   const runtime = createPiRuntime({ modelRuntime: async () => f.modelRuntime });
   const signal = new AbortController().signal;
   await runtime.run({
     roomDirectory: f.directory,
-    messageId: randomUUID(),
+    runId: randomUUID(),
     text: "判断是否行动",
     config: { provider: f.provider.provider.id, model: f.provider.getModel().id },
     companion: { id: companionId, personality: "谨慎的队友" },
@@ -556,14 +593,13 @@ test("队友撤回工具保存结果后直接结束回合，撤回失败时允�
         roomId: randomUUID(),
         sequence: 1,
         revision: 1,
-        kind: "assistant",
-        senderId: companionId,
-        companionId,
-        nickname: "队友",
+        kind: "message",
+        author: { kind: "companion", id: companionId, label: "队友" },
+        text: "我先观察门口。",
+        intent: "chat",
+        mentions: [],
         createdAt: new Date().toISOString(),
         status: "complete",
-        chatOnly: true,
-        agentMessages: [],
       };
     },
     signal,
@@ -585,30 +621,67 @@ test("队友撤回工具保存结果后直接结束回合，撤回失败时允�
   ).toBe(true);
 });
 
-test("撤回失败不会提前结束队友回合，模型可继续按分段协议发言", async () => {
+test("被点名队友撤回失败且提交缺少 intent 时补问一次，随后可提交消息", async () => {
   const f = await fixture("companion");
   await mkdir(join(f.directory, "game"));
+  const runId = randomUUID();
+  const playerId = randomUUID();
+  const submitted: unknown[] = [];
+  const events: PublicAgentEvent[] = [];
   f.provider.setResponses([
     fauxAssistantMessage(fauxToolCall("companion_withdraw_action", { messageId: randomUUID() }), {
       stopReason: "toolUse",
     }),
-    fauxAssistantMessage("<message chat>\n我先等你的决定。\n</message>"),
+    fauxAssistantMessage(fauxToolCall("submit_message", { text: "缺少发言意图" }), {
+      stopReason: "toolUse",
+    }),
+    fauxAssistantMessage("未提交的模型正文。"),
+    (context) => {
+      expect(JSON.stringify(context.messages.at(-1))).toContain("你被明确点名了");
+      return fauxAssistantMessage(
+        fauxToolCall(
+          "submit_message",
+          { text: "我先等你的决定。", intent: "action", mentions: [{ id: playerId }] },
+          { id: "companion-submit" },
+        ),
+        { stopReason: "toolUse" },
+      );
+    },
+    fauxAssistantMessage(""),
   ]);
   const runtime = createPiRuntime({ modelRuntime: async () => f.modelRuntime });
   await runtime.run({
     roomDirectory: f.directory,
-    messageId: randomUUID(),
+    runId,
     text: "判断是否行动",
     config: { provider: f.provider.provider.id, model: f.provider.getModel().id },
     companion: { id: randomUUID(), personality: "谨慎的队友" },
-    mentionTargets: [{ id: "player", kind: "player", nickname: "玩家", label: "玩家" }],
+    requireResponse: true,
+    mentionTargets: [{ id: playerId, kind: "player", nickname: "玩家", label: "玩家" }],
     withdrawAction: async () => {
       throw new Error("该行动已开始提交");
     },
     signal: new AbortController().signal,
-    onAgentEvent: () => {},
+    onAgentEvent: (event) => events.push(event),
+    submitMessage: (message) => {
+      submitted.push(message);
+      return { messageId: randomUUID() };
+    },
   });
-  expect(f.provider.state.callCount).toBe(2);
+  expect(f.provider.state.callCount).toBe(5);
+  expect(submitted).toEqual([
+    {
+      operationId: `${runId}:companion-submit`,
+      text: "我先等你的决定。",
+      intent: "action",
+      mentions: [{ id: playerId }],
+    },
+  ]);
+  const parts = applyAgentParts([], events).flatMap((message) => message.content);
+  expect(parts.every((part) => part.type === "toolCall" && part.name === "submit_message")).toBe(
+    true,
+  );
+  expect(parts).toHaveLength(2);
 });
 
 test("队友增量输入跨重开和压缩保留接收记录，事件更新重送，取消不吞掉新事件", async () => {
@@ -636,12 +709,12 @@ test("队友增量输入跨重开和压缩保留接收记录，事件更新重�
         expect(input.events).toEqual(expected);
         expect(input.scene).toEqual({ id: "door" });
         if (cancel) controller.abort();
-        return fauxAssistantMessage("<message silent>\n</message>");
+        return fauxAssistantMessage("");
       },
     ]);
     const result = runtime.run({
       roomDirectory: f.directory,
-      messageId: randomUUID(),
+      runId: randomUUID(),
       text:
         JSON.stringify({ character: { id: companionId }, scene: { id: "door" }, events }) +
         "\n请判断。",
@@ -712,7 +785,7 @@ test("主持资料索引移出 SystemPrompt，按变更及压缩边界增量附�
     ]);
     const run = runtime.run({
       roomDirectory,
-      messageId: randomUUID(),
+      runId: randomUUID(),
       text,
       config: { provider: f.provider.provider.id, model: f.provider.getModel().id },
       signal: controller.signal,

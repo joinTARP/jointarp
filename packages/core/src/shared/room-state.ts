@@ -63,11 +63,11 @@ export interface RoomEntityOverlay {
 }
 export type RoomLaunchState = Omit<
   LaunchState,
-  "config" | "types" | "references" | "characters" | "openingMessage"
+  "config" | "types" | "references" | "characters" | "openingRun"
 > & { characterIds: string[] };
 
 const chatResponseActivitySchema = z.object({
-  messageId: z.string().uuid(),
+  id: z.string().uuid(),
   nickname: z.string(),
   companionId: identityIdSchema.optional(),
   chatOnly: z.boolean().optional(),
@@ -76,7 +76,7 @@ const chatResponseActivitySchema = z.object({
 /** 运行和排队控制独立于聊天历史分页，正文仍通过聊天流读取。 */
 export const chatActivitySchema = z.object({
   pendingInput: z
-    .object({ messageId: z.string().uuid(), batchId: z.string().uuid() })
+    .object({ runId: z.string().uuid(), batchId: z.string().uuid() })
     .nullable()
     .optional(),
   handoff: z.boolean().optional(),

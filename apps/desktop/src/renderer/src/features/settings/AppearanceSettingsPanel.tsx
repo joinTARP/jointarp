@@ -3,7 +3,16 @@ import { cn } from "cn";
 import { Check } from "lucide-react";
 
 import { PageToolbarHeader } from "../../components/StickyPageToolbar";
+import { Button } from "../../components/ui/button";
 import { ThemePreview, type ThemeChoice } from "./ThemePreview";
+import { useAppPreferences } from "./use-streaming-output";
+
+const fontSizes = [
+  { value: "small", label: "小" },
+  { value: "normal", label: "标准" },
+  { value: "large", label: "大" },
+] as const;
+
 interface AppearanceSettingsPanelProps {
   readonly theme: ThemeChoice | undefined;
   readonly currentThemeLabel: string;
@@ -20,12 +29,13 @@ export function AppearanceSettingsPanel({
   themeOptions,
   onThemeChange,
 }: AppearanceSettingsPanelProps) {
+  const { config, disabled, save, error } = useAppPreferences();
   return (
     <>
       <PageToolbarHeader
         widthClassName="max-w-4xl"
         title="外观"
-        description={`调整 ${productName} 的颜色主题，让工作区适合你的创作环境。`}
+        description={`设置本机 ${productName} 的颜色主题和字体大小。`}
       />
       <div className="mx-auto w-full max-w-4xl px-9">
         <section className="mt-12" aria-labelledby="theme-heading">
@@ -71,6 +81,31 @@ export function AppearanceSettingsPanel({
             })}
           </div>
         </section>
+        <fieldset className="mt-10" disabled={disabled}>
+          <legend className="text-base font-semibold">字体大小</legend>
+          <div className="mt-4 flex gap-2">
+            {fontSizes.map(({ value, label }) => {
+              const selected = (config?.fontSize ?? "normal") === value;
+              return (
+                <Button
+                  key={value}
+                  type="button"
+                  className="min-w-20"
+                  variant={selected ? "default" : "outline"}
+                  aria-pressed={selected}
+                  onClick={() => !selected && save({ fontSize: value })}
+                >
+                  {label}
+                </Button>
+              );
+            })}
+          </div>
+          {error && (
+            <p className="text-destructive mt-2 text-sm" role="alert">
+              {error}
+            </p>
+          )}
+        </fieldset>
       </div>
     </>
   );

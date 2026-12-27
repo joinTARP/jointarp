@@ -11,7 +11,7 @@ import { documentFormat, sameDocumentIdentity } from "@jointarp/module/document-
 import { advanceFlow, backFlow, currentNode, finishIntroductionRun } from "@jointarp/module/flow";
 import type { ModuleDocument } from "@jointarp/module/module-document";
 
-import { messageSchema } from "../../shared/game";
+import { agentRunSchema } from "../../shared/game";
 import { launchActionSchema, type LaunchAction, type LaunchState } from "../../shared/launch";
 import { createIdentityId } from "../identity";
 import type { SessionDatabase } from "../storage/session-database";
@@ -184,17 +184,12 @@ export async function launchState(
         });
       }
     }
-    const message = room.openingMessageId
-      ? db.get(
-          db.query
-            .selectFrom("chat_messages")
-            .select("data")
-            .where("id", "=", room.openingMessageId),
-        )
+    const run = room.openingRunId
+      ? db.get(db.query.selectFrom("chat_runs").select("data").where("id", "=", room.openingRunId))
       : undefined;
     return {
       workbench,
-      openingMessage: message ? messageSchema.parse(JSON.parse(String(message.data))) : undefined,
+      openingRun: run ? agentRunSchema.parse(JSON.parse(String(run.data))) : undefined,
       draftView: draftView
         ? {
             ...draftView,
@@ -254,7 +249,7 @@ export async function advanceLaunch(root: string, input: LaunchAction, playerId:
         setup.playerId !== playerId ||
         setup.stage === "complete" ||
         room.opening !== "pending" ||
-        room.openingMessageId
+        room.openingRunId
       )
         throw new Error("当前不能选择开局队友");
       if (a.action === "chooseCompanions" && setup.stage !== "prompt")
@@ -468,7 +463,7 @@ export async function advanceLaunch(root: string, input: LaunchAction, playerId:
         p.characterId = characterId;
         delete p.draft;
         room.locked = true;
-        if (!room.characterId && room.opening === "pending" && !room.openingMessageId)
+        if (!room.characterId && room.opening === "pending" && !room.openingRunId)
           room.companionSetup = {
             playerId,
             stage: hasAvailableCompanion(db) ? "prompt" : "complete",

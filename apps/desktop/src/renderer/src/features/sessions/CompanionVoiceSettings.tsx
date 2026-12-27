@@ -169,7 +169,7 @@ export function CompanionVoiceSettings({
       </div>
       {!settings.data?.hasKey && !settings.isPending ? (
         <p className="text-muted-foreground text-xs">
-          可先保存声音；试听前请在应用设置 → 语音供应商中连接服务。
+          可先保存声音；试听前请在应用设置 → 语音服务中连接服务。
         </p>
       ) : null}
       {save.isSuccess && draft === undefined ? (

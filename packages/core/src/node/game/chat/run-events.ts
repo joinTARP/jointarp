@@ -1,31 +1,55 @@
+import type { AssistantMessage } from "@earendil-works/pi-ai";
+
 import { agentDetailSchema, type AgentDetail } from "../../../shared/agent-details";
-import { publicAgentEventSchema } from "../../../shared/game";
-import type { PublicAgentEvent, ChatMessage, PiMessageReference } from "../../../shared/game";
+import { publicAssistantSchema } from "../../../shared/game";
+import type { AgentRun, PublicAgentEvent, PiMessageReference } from "../../../shared/game";
+import type { MentionTarget } from "../../../shared/mentions";
 import type { RunResources } from "./run-diagnostics";
 import type { ChatStore } from "./store";
+import { SubmitMessagePreview } from "./stream-preview";
 import type { RoomState } from "./types";
+
 export function createRunEventBuffer(
   store: ChatStore,
   state: RoomState,
   resources: RunResources,
-  message: ChatMessage,
+  run: AgentRun,
   abort: AbortController,
+  submitted: Set<string>,
+  initializationOnly = false,
 ) {
-  let latest = message;
-  let pendingEvents: PublicAgentEvent[] = [];
+  const preview = new SubmitMessagePreview(
+    run,
+    submitted,
+    (stream) => {
+      if (!abort.signal.aborted && !state.closed) store.publishStream(state, stream);
+    },
+    (draftId) => store.clearStreams(state, run.id, draftId),
+  );
+  let latest = run;
+  let dirtyMessages: AssistantMessage[] | undefined;
+  let dirtyAffectsRoomState = false;
   let timer: ReturnType<typeof setTimeout> | undefined;
   let persistenceError: unknown;
   const toolIds = new Set<string>();
   let hasToolCall = false;
+
   const flush = () => {
     if (timer) clearTimeout(timer);
     timer = undefined;
-    if (pendingEvents.length && latest.kind === "assistant") {
-      const events = pendingEvents;
-      latest = store.appendAgentEvents(state, latest, events);
-      pendingEvents = [];
-    }
+    if (!dirtyMessages) return;
+    const agentMessages = dirtyMessages;
+    const notify = dirtyAffectsRoomState ? "change" : "chat";
+    dirtyMessages = undefined;
+    dirtyAffectsRoomState = false;
+    latest = store.transaction(
+      state,
+      () => store.saveRun(state, { ...latest, agentMessages }),
+      undefined,
+      { notify },
+    );
   };
+
   const schedule = () => {
     if (timer) return;
     timer = setTimeout(() => {
@@ -37,28 +61,36 @@ export function createRunEventBuffer(
       }
     }, 100);
   };
-  const update = (change: Partial<Extract<ChatMessage, { kind: "assistant" }>>) => {
+
+  const update = (change: Partial<AgentRun>) => {
     try {
       flush();
-      if (latest.kind !== "assistant") return;
-      const next = { ...latest, ...change };
-      latest = store.transaction(state, () => store.save(state, next));
+      const next: AgentRun = { ...latest, ...change };
+      latest = store.transaction(state, () => store.saveRun(state, next));
     } catch (error) {
       persistenceError = error;
       abort.abort();
       throw error;
     }
   };
+
+  const markToolCall = () => {
+    if (hasToolCall) return;
+    if (!latest.companionId) update({ retryable: false });
+    hasToolCall = true;
+  };
+
   return {
+    preview,
     reload: () => {
       flush();
-      latest = store.message(state, latest.id);
+      latest = store.run(state, latest.id);
     },
     history: (pi: PiMessageReference) => update({ pi }),
     model: (provider: string, model: string, contextWindow?: number) =>
       update({
         modelInfo: {
-          ...(latest.kind === "assistant" ? latest.modelInfo : undefined),
+          ...latest.modelInfo,
           provider,
           model,
           ...(contextWindow !== undefined ? { contextWindow } : {}),
@@ -67,7 +99,7 @@ export function createRunEventBuffer(
     contextTokens: (provider: string, model: string, contextTokens: number) =>
       update({
         modelInfo: {
-          ...(latest.kind === "assistant" ? latest.modelInfo : undefined),
+          ...latest.modelInfo,
           provider,
           model,
           contextTokens,
@@ -76,45 +108,54 @@ export function createRunEventBuffer(
     flush,
     latest: () => latest,
     error: () => persistenceError,
-    reveal: () => {
-      flush();
-      if (latest.kind !== "assistant" || !latest.internal) return;
-      const assistant = latest;
-      latest = store.transaction(state, () => store.save(state, { ...assistant, internal: false }));
-    },
+    markToolCall,
     detail: (raw: AgentDetail) => {
       const detail = agentDetailSchema.parse(raw);
       const firstTool = detail.kind === "tool" && !toolIds.has(detail.id);
-      resources.liveDetails.set(message.id, detail);
+      resources.liveDetails.set(run.id, detail);
       if (firstTool) {
+        markToolCall();
         toolIds.add(detail.id);
-        resources.metrics.recordTool(message.id);
+        resources.metrics.recordTool(run.id);
       }
       if (firstTool) state.events.emit("change");
     },
-    event: (raw: PublicAgentEvent, validated = false) => {
-      if (raw.type === "toolcall_start" || raw.type === "toolcall_end") hasToolCall = true;
-      const event = validated ? raw : publicAgentEventSchema.parse(raw);
-      if (event.type === "usage") {
-        pendingEvents = pendingEvents.filter(
-          (pending) => pending.type !== "usage" || pending.messageIndex !== event.messageIndex,
-        );
+    event: (raw: PublicAgentEvent, targets: readonly MentionTarget[]) => {
+      if (abort.signal.aborted) return;
+      if ("toolCall" in raw) {
+        if (raw.type !== "toolcall_delta") markToolCall();
+        if (!initializationOnly && !state.closed && raw.toolCall.name === "submit_message")
+          preview.handle(raw, targets);
+        return;
       }
-      const last = pendingEvents.at(-1);
-      if (
-        event.type === "text_delta" &&
-        last?.type === "text_delta" &&
-        event.messageIndex === last.messageIndex &&
-        event.contentIndex === last.contentIndex
-      )
-        last.delta += event.delta;
-      else pendingEvents.push(event);
-      if (event.type === "message_end") flush();
-      else schedule();
+      if (raw.type !== "message_start" && raw.type !== "message_end" && raw.type !== "usage")
+        return;
+      const messages = [...(dirtyMessages ?? latest.agentMessages)];
+      if (raw.type === "usage") {
+        const current = messages[raw.messageIndex];
+        if (!current) return;
+        messages[raw.messageIndex] = { ...current, usage: structuredClone(raw.usage) };
+      } else {
+        // 正常结束后工具还要执行。异常结束或下一次生成开始时，剩下的草稿才失效。
+        if (
+          raw.type === "message_start" ||
+          raw.message.stopReason === "error" ||
+          raw.message.stopReason === "aborted"
+        )
+          preview.clear();
+        messages[raw.messageIndex] = publicAssistantSchema.parse({ ...raw.message, content: [] });
+      }
+      dirtyMessages = messages;
+      if (raw.type === "message_end") flush();
+      else {
+        dirtyAffectsRoomState = true;
+        schedule();
+      }
     },
     close: () => {
       if (timer) clearTimeout(timer);
+      preview.clear();
     },
-    hasToolCall: () => hasToolCall || toolIds.size > 0,
+    hasToolCall: () => hasToolCall,
   };
 }

@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto";
 
 import { chatText } from "../../../shared/agent-message";
-import type { ChatMessage, Player } from "../../../shared/game";
+import type { AgentRun, Player, PublicMessage } from "../../../shared/game";
 import { mentionReplyLimitSchema, type MentionTarget } from "../../../shared/mentions";
 import { readRoomSettings, updateRoomSettings } from "../../sessions/room-settings";
 import { roomDirectoryForDatabase } from "../../sessions/session-paths";
@@ -9,10 +9,9 @@ import { publicMentionTargets, readCompanions } from "../companion";
 import { playerTurnPrompt } from "../player-turn";
 import type { ChatContext, RoomState, RunOptions, ChatAuth, MentionChain } from "./types";
 
-type Reply = Extract<ChatMessage, { kind: "assistant" }>;
 interface Job {
   priority: "human" | "automatic";
-  message?: Reply;
+  runRecord?: AgentRun;
   run: (alive: () => boolean) => Promise<void>;
 }
 interface Queue {
@@ -27,7 +26,7 @@ export class ChatMentionQueue {
   private rooms = new WeakMap<RoomState, Queue>();
   private start!: (
     state: RoomState,
-    message: ChatMessage,
+    run: AgentRun,
     prompt: string,
     auth: ChatAuth,
     options: RunOptions,
@@ -74,39 +73,39 @@ export class ChatMentionQueue {
   /** 与触发消息共用写事务；提交前不注册或启动内存任务。 */
   prepare(
     state: RoomState,
-    source: ChatMessage,
+    source: PublicMessage,
     targets: readonly MentionTarget[],
     chain = this.chain(state),
   ) {
     const jobs: Job[] = [];
     const byId = new Map(targets.map((target) => [target.id, target]));
-    // 只调度由正文身份链接解析并经主机确认的点名目标。
-    for (const mention of source.mentions ?? []) {
+    // 只调度经主机确认的点名目标。
+    for (const mention of source.mentions) {
       const target = byId.get(mention.id);
       if (!target) continue;
-      if (target.kind === "player" || target.id === source.senderId) continue;
+      if (target.kind === "player" || target.id === source.author.id) continue;
       const hostChat = target.kind === "host";
-      const message = this.context.store.save(state, {
+      const runRecord = this.context.store.saveRun(state, {
         id: randomUUID(),
         roomId: source.roomId,
         sequence: 0,
         revision: 0,
+        anchorSequence: source.sequence,
         senderId: target.id,
         ...(hostChat ? { chatOnly: true } : { companionId: target.id }),
         nickname: target.characterName ?? target.nickname,
         createdAt: new Date().toISOString(),
-        kind: "assistant",
         agentMessages: [],
         status: "queued",
         replyToMessageId: source.id,
         attemptId: randomUUID(),
-      }) as Reply;
+      });
       const job: Job = {
-        priority: source.kind === "player" ? "human" : "automatic",
-        message,
+        priority: source.author.kind === "player" ? "human" : "automatic",
+        runRecord,
         run: async (alive) => {
           if (chain.started >= chain.limit) {
-            this.finishQueued(state, message, "已达到本轮连续响应上限。请发送新消息继续交流。");
+            this.finishQueued(state, runRecord, "已达到本轮连续响应上限。请发送新消息继续交流。");
             return;
           }
           if (hostChat) {
@@ -114,12 +113,16 @@ export class ChatMentionQueue {
             if (!alive()) return;
             chain.started++;
             const running = this.context.store.transaction(state, () =>
-              this.context.store.save(state, { ...message, status: "running" }),
+              this.context.store.saveRun(state, {
+                ...runRecord,
+                anchorSequence: this.context.store.latestMessageSequence(state),
+                status: "running",
+              }),
             );
             this.start(
               state,
               running,
-              `本轮输入用途：主持场外聊天，不提交角色行动。\n${playerTurnPrompt([{ playerId: source.senderId, text: chatText(source) }])}`,
+              `本轮输入用途：主持场外聊天，不提交角色行动。\n${playerTurnPrompt([{ playerId: source.author.id, text: chatText(source) }])}`,
               auth,
               { hostChat: true, requestId: source.id, mentionChain: chain },
             );
@@ -131,14 +134,18 @@ export class ChatMentionQueue {
           const companion = readCompanions(state.db).find((item) => item.id === target.id);
           if (!alive()) return;
           if (!current || !companion) {
-            this.finishQueued(state, message, "队友已不可用，取消本次响应。");
+            this.finishQueued(state, runRecord, "队友已不可用，取消本次响应。");
             return;
           }
           const auth = await this.context.credentials(source.roomId, companion.model);
           if (!alive()) return;
           chain.started++;
           const running = this.context.store.transaction(state, () =>
-            this.context.store.save(state, { ...message, status: "running" }),
+            this.context.store.saveRun(state, {
+              ...runRecord,
+              anchorSequence: this.context.store.latestMessageSequence(state),
+              status: "running",
+            }),
           );
           this.start(state, running, "", auth, {
             companion,
@@ -171,16 +178,23 @@ export class ChatMentionQueue {
   }
   owns(state: RoomState, id: string) {
     const queue = this.queue(state);
-    return queue.working?.message?.id === id || queue.jobs.some((job) => job.message?.id === id);
+    return (
+      queue.working?.runRecord?.id === id || queue.jobs.some((job) => job.runRecord?.id === id)
+    );
   }
   private finishQueued(
     state: RoomState,
-    message: Reply,
+    runRecord: AgentRun,
     error?: string,
     status: "cancelled" | "failed" = "cancelled",
   ) {
     this.context.store.transaction(state, () =>
-      this.context.store.save(state, { ...message, status, error }),
+      this.context.store.saveRun(state, {
+        ...runRecord,
+        anchorSequence: this.context.store.latestMessageSequence(state),
+        status,
+        error,
+      }),
     );
   }
   cancel(state: RoomState) {
@@ -188,8 +202,8 @@ export class ChatMentionQueue {
     const hadPending = Boolean(queue.jobs.length || queue.working);
     queue.epoch++;
     for (const job of [...queue.jobs, ...(queue.working ? [queue.working] : [])])
-      if (job.message && this.context.store.message(state, job.message.id).status === "queued")
-        this.finishQueued(state, job.message);
+      if (job.runRecord && this.context.store.run(state, job.runRecord.id).status === "queued")
+        this.finishQueued(state, job.runRecord);
     queue.jobs = [];
     if (hadPending) state.events.emit("change");
   }
@@ -231,11 +245,11 @@ export class ChatMentionQueue {
         try {
           await job.run(alive);
         } catch {
-          if (alive() && job.message)
+          if (alive() && job.runRecord)
             this.finishQueued(
               state,
-              job.message,
-              `无法启动${job.message.companionId ? "队友" : "主持"}响应，请检查模型连接后重新点名。`,
+              job.runRecord,
+              `无法启动${job.runRecord.companionId ? "队友" : "主持"}响应，请检查模型连接后重新点名。`,
               "failed",
             );
         } finally {

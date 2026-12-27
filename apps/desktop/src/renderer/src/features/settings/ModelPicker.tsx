@@ -227,7 +227,7 @@ export function ModelPicker({
         </p>
         {onConnect ? (
           <Button variant="ghost" disabled={busy} onClick={onConnect}>
-            管理应用模型配置
+            管理模型服务
           </Button>
         ) : null}
       </div>

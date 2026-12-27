@@ -54,6 +54,7 @@ export const gameRouter = game.router({
       return context.chat.setMentionReplyLimit(input.roomId, input.limit);
     }),
     get: game.chat.get.handler(({ context, input }) => context.chat.get(input)),
+    getRun: game.chat.getRun.handler(({ context, input }) => context.chat.getRun(input)),
     send: game.chat.send.handler(({ context, input }) => context.chat.send(input, context.player)),
     convertToChat: game.chat.convertToChat.handler(({ context, input }) =>
       context.chat.convertToChat(input, context.player),
@@ -104,7 +105,7 @@ export const gameRouter = game.router({
   agent: {
     cancel: game.agent.cancel.handler(({ context, input }) => {
       assertHost(context.isHost === true);
-      return context.chat.cancel(input.roomId, input.messageId);
+      return context.chat.cancel(input.roomId, input.runId);
     }),
   },
 });

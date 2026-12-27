@@ -24,3 +24,9 @@ export const queryClient = new QueryClient({
     },
   },
 });
+
+// 当前窗口直接更新缓存，其余窗口收到通知后重新读取本机配置。
+export const configChannel = new BroadcastChannel("tarp-app-config");
+configChannel.onmessage = () =>
+  void queryClient.invalidateQueries(desktopOrpc.config.get.queryOptions());
+window.addEventListener("unload", () => configChannel.close(), { once: true });

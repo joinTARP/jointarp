@@ -9,7 +9,7 @@ import { flowAnswerSchema, flowRunSchema, type LaunchConfig } from "@jointarp/mo
 import type { ModuleDocument } from "@jointarp/module/module-document";
 import { z } from "zod";
 
-import type { ChatMessage } from "./game";
+import type { AgentRun } from "./game";
 import { identityIdSchema } from "./identity";
 
 export const launchProgressSchema = z.strictObject({
@@ -29,7 +29,7 @@ export const launchRoomSchema = z.strictObject({
   startId: z.string().min(1).optional(),
   locked: z.boolean(),
   opening: z.enum(["pending", "running", "complete"]),
-  openingMessageId: z.string().min(1).optional(),
+  openingRunId: z.string().min(1).optional(),
   companionSetup: z
     .strictObject({
       playerId: z.string().min(1),
@@ -43,7 +43,7 @@ export type LaunchRoom = z.infer<typeof launchRoomSchema>;
 export interface LaunchState {
   workbench?: WorkbenchView;
   draftView?: Character;
-  openingMessage?: ChatMessage;
+  openingRun?: AgentRun;
   config: LaunchConfig;
   room: LaunchRoom;
   progress: LaunchProgress;

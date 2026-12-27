@@ -26,7 +26,7 @@ export function GeneralSettingsPanel({
       <PageToolbarHeader
         widthClassName="max-w-4xl"
         title="常规"
-        description="设置玩家昵称和模组文件的默认保存位置。"
+        description="设置玩家昵称、模组保存位置、应用更新和隐私选项。"
       />
       <div className="mx-auto w-full max-w-4xl px-9">
         <PlayerSettings />

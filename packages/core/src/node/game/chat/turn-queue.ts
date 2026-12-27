@@ -1,7 +1,6 @@
 import { ORPCError } from "@orpc/server";
 
-import { chatText } from "../../../shared/agent-message";
-import { messageSchema } from "../../../shared/game";
+import { publicMessageSchema } from "../../../shared/game";
 import type { ChatMessage, SubmissionMode, SubmissionModeSnapshot } from "../../../shared/game";
 import { readCharacters } from "../../sessions/character-db";
 import { movementPrompt } from "../../sessions/map-description";
@@ -41,7 +40,7 @@ export class ChatTurnQueue {
     this.context.store.publishSubmissionMode(state, snapshot);
     return snapshot;
   }
-  pendingMessages(state: RoomState): ChatMessage[] {
+  pendingMessages(state: RoomState) {
     return state.db
       .all(
         state.db.query
@@ -50,43 +49,38 @@ export class ChatTurnQueue {
           .where(chatField<number>("pendingAgent"), "=", 1)
           .orderBy("sequence", "asc"),
       )
-      .map((row) => messageSchema.parse(JSON.parse(String(row.data))));
+      .map((row) => publicMessageSchema.parse(JSON.parse(String(row.data))));
   }
   pendingTurns(state: RoomState, pending: readonly ChatMessage[]): PlayerTurn[] {
     const names = new Map(readCharacters(state.db).map((item) => [item.playerId, item.name]));
-    return pending.flatMap((message) => {
-      if (message.kind === "player")
-        return [
-          {
-            playerId: message.senderId,
-            characterName: names.get(message.senderId),
-            text: chatText(message),
-            ...(message.movement
-              ? { movement: movementPrompt(state.db, message.id, message.movement) }
-              : {}),
-          },
-        ];
-      if (message.kind === "assistant" && message.companionId && message.pendingAction)
-        return [
-          {
-            playerId: message.companionId,
-            characterName: message.nickname,
-            text: message.pendingAction,
-          },
-        ];
-      return [];
-    });
+    return pending.flatMap((message) =>
+      message.kind === "message"
+        ? [
+            {
+              playerId: message.author.id,
+              characterName:
+                message.author.kind === "companion"
+                  ? message.author.label
+                  : names.get(message.author.id),
+              text: message.text,
+              ...(message.movement
+                ? { movement: movementPrompt(state.db, message.id, message.movement) }
+                : {}),
+            },
+          ]
+        : [],
+    );
   }
   /** 在调用方的写事务内转为聊天；按消息 ID 幂等，不影响后来的新行动。 */
   convertToChat(state: RoomState, messageId: string, authorId: string): ChatMessage {
     const message = this.context.store.message(state, messageId);
     if (
-      message.senderId !== authorId ||
-      (message.kind !== "player" &&
-        !(message.kind === "assistant" && message.companionId === authorId))
+      message.kind !== "message" ||
+      message.author.id !== authorId ||
+      !["player", "companion"].includes(message.author.kind)
     )
       throw new ORPCError("FORBIDDEN", { message: "只能将自己的待提交行动改为聊天" });
-    if (message.chatOnly) return message;
+    if (message.intent === "chat") return message;
     if (
       !message.pendingAgent ||
       message.status !== "complete" ||
@@ -97,27 +91,23 @@ export class ChatTurnQueue {
       });
     return this.context.store.save(state, {
       ...message,
-      chatOnly: true,
+      intent: "chat",
       pendingAgent: undefined,
-      ...(message.kind === "assistant" ? { pendingAction: undefined } : {}),
     });
   }
   /** 新行动只替换本人尚未进入主持输入批次的行动，旧正文仍作为聊天保留。 */
   replacePending(state: RoomState, authorId: string) {
     for (const message of this.pendingMessages(state))
-      if (message.senderId === authorId && !this.context.inputs.isPreparedSource(state, message.id))
+      if (
+        message.author.id === authorId &&
+        !this.context.inputs.isPreparedSource(state, message.id)
+      )
         this.convertToChat(state, message.id, authorId);
   }
   consumePending(state: RoomState, pending: readonly ChatMessage[]) {
-    for (const message of pending) {
-      if (message.kind === "assistant")
-        this.context.store.save(state, {
-          ...message,
-          pendingAgent: undefined,
-          pendingAction: undefined,
-        });
-      else this.context.store.save(state, { ...message, pendingAgent: undefined });
-    }
+    for (const message of pending)
+      if (message.kind === "message")
+        this.context.store.save(state, { ...message, pendingAgent: undefined });
   }
   hostPrompt(_state: RoomState, turns: readonly PlayerTurn[], _pending: readonly ChatMessage[]) {
     return playerTurnPrompt(turns);

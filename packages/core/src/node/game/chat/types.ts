@@ -27,7 +27,7 @@ export interface Runtime {
   run(args: {
     operation?: "compact";
     roomDirectory: string;
-    messageId: string;
+    runId: string;
     requestId?: string;
     text: string;
     inputBatch?: HostInputBatch;
@@ -38,6 +38,15 @@ export interface Runtime {
     onContextTokens?: (tokens: number) => void;
     onHistory?: (reference: PiMessageReference) => void;
     onAgentEvent: (event: PublicAgentEvent) => void;
+    /** 工具参数校验可能在调用 submitMessage 之前失败。 */
+    onSubmitMessageError?: (toolCallId: string) => void;
+    submitMessage?: (message: {
+      operationId: string;
+      text: string;
+      speaker?: { kind: "narrator" | "npc"; path?: string; name?: string };
+      intent?: "chat" | "action";
+      mentions?: { id: string; label?: string }[];
+    }) => { messageId: string };
     onDetail?: (detail: AgentDetail) => void;
     rollDice?: (options: DiceOptions) => Promise<ChatMessage>;
     signal: AbortSignal;
@@ -76,11 +85,12 @@ export interface CompanionChain {
   beforeHost?: { source: ChatMessage };
 }
 export interface RunOptions {
+  initializationOnly?: boolean;
   hostChat?: boolean;
   /** MCP 预演逐次驱动，不自动接续队友、点名或主持。 */
   singleTurn?: boolean;
   mentionChain?: MentionChain;
-  triggerMessage?: ChatMessage;
+  triggerMessage?: import("../../../shared/game").PublicMessage;
   steeringBatch?: SteeringBatch;
   requestId?: string;
   companion?: Companion;

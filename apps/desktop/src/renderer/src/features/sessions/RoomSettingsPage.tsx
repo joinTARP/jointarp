@@ -46,25 +46,25 @@ const settingsGroups = [
         id: "chat",
         label: "对话与上下文",
         icon: MessagesSquare,
-        description: "配置主持插话、文档字段订阅和上下文压缩。",
+        description: "配置当前冒险的主持插话、文档字段订阅和上下文压缩。",
       },
       {
         id: "party",
         label: "冒险小队",
         icon: Users,
-        description: "管理同伴、点名交流和新加入队友的默认配置。",
+        description: "管理当前冒险的同伴、点名交流和新加入队友的默认配置。",
       },
       {
         id: "voice",
         label: "语音朗读",
         icon: AudioLines,
-        description: "设置本局的默认声音、自动朗读和主持音色。",
+        description: "设置当前冒险的默认声音、自动朗读和主持音色。",
       },
       {
         id: "display",
         label: "显示与调试",
         icon: Eye,
-        description: "调整推理细节和模组资料的可见范围。",
+        description: "调整当前冒险的推理细节和模组资料可见范围。",
       },
     ],
   },
@@ -105,7 +105,7 @@ export function RoomSettingsPage() {
         <DialogContent className="flex h-[85dvh] flex-col gap-0 overflow-hidden rounded-2xl p-0 sm:max-w-6xl">
           <DialogTitle className="sr-only">冒险设置</DialogTitle>
           <DialogDescription className="sr-only">
-            按分类管理当前冒险的主持、小队、语音、状态和存档。
+            按分类管理当前冒险的模型、主持、小队、语音、显示和存档。
           </DialogDescription>
           {lan.data?.remote === false ? (
             <RoomSettingsContent key={roomId} roomId={roomId} />
