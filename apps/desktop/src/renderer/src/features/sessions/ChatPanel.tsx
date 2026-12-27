@@ -115,7 +115,10 @@ function chatMentionTargetIds(
 
 function latestPlayerSequence(messages: readonly ChatMessage[]) {
   for (let i = messages.length - 1; i >= 0; i--) {
-    if (messages[i].kind === "player") return messages[i].sequence;
+    {
+      const m = messages[i];
+      if (m.kind === "message" && m.author.kind === "player") return m.sequence;
+    }
   }
   return 0;
 }
@@ -149,7 +152,6 @@ function RoomChat({
   const messageList = useRef<ChatMessageListHandle>(null);
   const bottom = useRef(true);
   const speech = useSpeech(roomId);
-  const speechPlayerNames = new Set(roles.map((role) => role.name));
   const speechPlayerPaths = new Set(
     roles.flatMap((role) => (role.path ? [documentIdentity(role.path)] : [])),
   );
@@ -169,11 +171,11 @@ function RoomChat({
     bottom,
     onAssistantSettled,
     onSpeechMessage,
-    playerCharacterNames: speechPlayerNames,
     playerCharacterPaths: speechPlayerPaths,
   });
   const {
     messages,
+    streams,
     error,
     reportError,
     connection,
@@ -199,12 +201,12 @@ function RoomChat({
   const openCharacter =
     characters.find((item) => item.id === openCharacterId) ??
     party.data?.characters.find((item) => item.id === openCharacterId)?.card;
-  const npcViews = useRoomNpcDocuments(roomId, messages, session.documents, speechPlayerNames);
-  const narrativePlayerNames = new Set(Array.from(roleMap.values(), (role) => role.name));
-  const narrativePlayerPaths = new Set(
-    Array.from(roleMap.values()).flatMap((role) =>
-      role.path ? [documentIdentity(role.path)] : [],
-    ),
+  const npcViews = useRoomNpcDocuments(
+    roomId,
+    messages,
+    session.documents,
+    speechPlayerPaths,
+    streams,
   );
   const resolveNpcPortrait = createNpcPortraitResolver(npcViews);
   const timeline = log.timeline;
@@ -258,14 +260,14 @@ function RoomChat({
     },
   });
   const retry = useMutation({
-    mutationFn: ({ messageId }: { messageId: string }) =>
-      client.chat.retry({ roomId, messageId, clientRequestId: crypto.randomUUID() }),
-    onSuccess: (message) => log.actions.acceptMessage(message),
+    mutationFn: ({ runId }: { runId: string }) =>
+      client.chat.retry({ roomId, runId, clientRequestId: crypto.randomUUID() }),
+    onSuccess: (run) => log.actions.acceptRun(run),
     onError: (reason) => log.reportError(`重试失败：${errorMessage(reason)}`),
   });
   const retryMutate = retry.mutate;
-  const handleRetry = useStableCallback((messageId: string) => {
-    retryMutate({ messageId });
+  const handleRetry = useStableCallback((runId: string) => {
+    retryMutate({ runId });
   });
   const { convertToChat } = composer;
   const handleConvertToChat = useStableCallback((id: string) => {
@@ -274,9 +276,9 @@ function RoomChat({
   const handleLoadOlder = useStableCallback(() => {
     void loadOlder();
   });
-  const retryingMessageId = retry.isPending ? retry.variables?.messageId : undefined;
+  const retryingRunId = retry.isPending ? retry.variables?.runId : undefined;
   const retryDisabled = retry.isPending || Boolean(log.chatActivity?.running);
-  const emptyState = !messages.length ? (
+  const emptyState = !timeline.length ? (
     <div className="flex min-h-72 flex-col items-center justify-center py-16 text-center">
       <BookOpen className="text-ring mx-auto mb-5 size-8" strokeWidth={1.3} />
       <h3 className="text-xl font-semibold">{ready ? "开始这场冒险" : "正在加载消息"}</h3>
@@ -286,32 +288,32 @@ function RoomChat({
     </div>
   ) : null;
   const { chatStatus, quickMention, convertingMessageId } = composer;
-  const renderMessage = useStableCallback(
-    ({ message, key, grouped, detailsMessage }: ChatTimelineEntry) => {
-      if (message.kind === "card")
+  const renderMessage = useStableCallback((entry: ChatTimelineEntry) => {
+    const detailsRun = showReasoning ? entry.detailsRun : undefined;
+    if (entry.kind === "message") {
+      if (entry.message.kind === "card")
         return (
           <LaunchCard
-            message={message}
+            message={entry.message}
             roomId={roomId}
             isHost={log.isHost}
             onOpenCharacterCard={setOpenCharacterId}
           />
         );
-      if (message.kind === "dice")
-        return <DiceCard message={message} player={player} client={client} />;
+      if (entry.message.kind === "dice")
+        return <DiceCard message={entry.message} player={player} client={client} />;
       return (
         <MessageEntry
-          playerCharacterNames={narrativePlayerNames}
-          playerCharacterPaths={narrativePlayerPaths}
+          kind="message"
+          message={entry.message}
           currentPlayerId={player?.id}
           speechOwner={roomId}
-          speechId={`${roomId}:${key}`}
+          speechId={`${roomId}:${entry.key}`}
           speechEnabled={speech.available}
-          message={message}
           hostName={session.module.hostName}
           hostAvatar={session.module.hostAvatar}
           resolveNpcPortrait={resolveNpcPortrait}
-          grouped={grouped}
+          grouped={entry.grouped}
           onOpenCharacterCard={setOpenCharacterId}
           onQuickMention={quickMention}
           mentionTargetIds={mentionTargetIds}
@@ -319,13 +321,55 @@ function RoomChat({
           convertingMessageId={convertingMessageId}
           isHost={log.isHost}
           onRetry={handleRetry}
-          retryingMessageId={retryingMessageId}
+          retryingRunId={retryingRunId}
           retryDisabled={retryDisabled}
-          detailsMessage={showReasoning ? detailsMessage : undefined}
+          detailsRun={detailsRun}
         />
       );
-    },
-  );
+    }
+    if (entry.kind === "stream")
+      return (
+        <MessageEntry
+          kind="stream"
+          stream={entry.stream}
+          currentPlayerId={player?.id}
+          speechOwner={roomId}
+          speechId={`${roomId}:${entry.key}`}
+          speechEnabled={speech.available}
+          hostName={session.module.hostName}
+          hostAvatar={session.module.hostAvatar}
+          resolveNpcPortrait={resolveNpcPortrait}
+          grouped={entry.grouped}
+          onOpenCharacterCard={setOpenCharacterId}
+          onQuickMention={quickMention}
+          mentionTargetIds={mentionTargetIds}
+          isHost={log.isHost}
+          detailsRun={detailsRun}
+        />
+      );
+    return (
+      <MessageEntry
+        kind="run"
+        run={entry.run}
+        currentPlayerId={player?.id}
+        speechOwner={roomId}
+        speechId={`${roomId}:${entry.key}`}
+        speechEnabled={speech.available}
+        hostName={session.module.hostName}
+        hostAvatar={session.module.hostAvatar}
+        resolveNpcPortrait={resolveNpcPortrait}
+        grouped={entry.grouped}
+        onOpenCharacterCard={setOpenCharacterId}
+        onQuickMention={quickMention}
+        mentionTargetIds={mentionTargetIds}
+        isHost={log.isHost}
+        onRetry={handleRetry}
+        retryingRunId={retryingRunId}
+        retryDisabled={retryDisabled}
+        detailsRun={detailsRun}
+      />
+    );
+  });
   useImperativeHandle(actionsRef, () => ({ mention: quickMention }), [quickMention]);
   const storyStarted = messages.some(
     (message) =>
@@ -341,8 +385,8 @@ function RoomChat({
     return () => {
       active = false;
     };
-  });
-  const needMarkdown = !showLobby && messages.length > 0;
+  }, []);
+  const needMarkdown = !showLobby && (messages.length > 0 || streams.length > 0);
   const contentReady = viewReady && (!needMarkdown || markdownReady);
   useComposerFocus(
     composer.mentionField,

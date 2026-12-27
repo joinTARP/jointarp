@@ -322,7 +322,7 @@ export function useRoomLaunch(roomId: string) {
             ),
           }
         : {}),
-      openingMessage: undefined,
+      openingRun: undefined,
       characters,
       references,
     };

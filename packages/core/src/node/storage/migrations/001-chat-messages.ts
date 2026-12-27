@@ -13,9 +13,15 @@ export const chatMessagesMigration: Migration = {
     await sql`CREATE INDEX chat_messages_kind_status
       ON chat_messages(json_extract(data,'$.kind'),json_extract(data,'$.status'))`.execute(db);
     await db.schema
+      .createTable("chat_runs")
+      .addColumn("sequence", "integer", (column) => column.primaryKey().autoIncrement())
+      .addColumn("id", "text", (column) => column.notNull().unique())
+      .addColumn("data", "text", (column) => column.notNull())
+      .execute();
+    await db.schema
       .createTable("chat_input_batches")
       .addColumn("id", "text", (c) => c.primaryKey())
-      .addColumn("message_id", "text", (c) => c.notNull().unique())
+      .addColumn("run_id", "text", (c) => c.notNull().unique())
       .addColumn("data", "text", (c) => c.notNull())
       .execute();
     await db.schema
@@ -24,7 +30,7 @@ export const chatMessagesMigration: Migration = {
       .addColumn("operation", "text", (c) => c.notNull())
       .addColumn("request_id", "text", (c) => c.notNull())
       .addColumn("fingerprint", "text", (c) => c.notNull())
-      .addColumn("message_id", "text", (c) => c.notNull())
+      .addColumn("target_id", "text", (c) => c.notNull())
       .addPrimaryKeyConstraint("chat_request_identity", ["player_id", "operation", "request_id"])
       .execute();
     await db.schema
@@ -60,6 +66,7 @@ export const chatMessagesMigration: Migration = {
     await db.schema.dropTable("steering_meta").execute();
     await db.schema.dropTable("chat_input_batches").execute();
     await db.schema.dropTable("chat_requests").execute();
+    await db.schema.dropTable("chat_runs").execute();
     await db.schema.dropTable("chat_messages").execute();
   },
 };

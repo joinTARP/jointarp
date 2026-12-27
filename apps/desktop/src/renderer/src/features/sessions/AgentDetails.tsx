@@ -1,4 +1,4 @@
-import type { ChatMessage } from "@jointarp/core/shared/game";
+import type { AgentRun } from "@jointarp/core/shared/game";
 import { useQuery } from "@tanstack/react-query";
 import { Brain, ChevronRight, Wrench } from "lucide-react";
 import { AnimatePresence, motion, useReducedMotion } from "motion/react";
@@ -10,17 +10,17 @@ import { desktopRpc } from "../../desktop-rpc";
 
 const accordionEase = [0.22, 1, 0.36, 1] as const;
 
-export function AgentDetails({ message }: { message: ChatMessage }) {
+export function AgentDetails({ run }: { run: AgentRun }) {
   const [open, setOpen] = useState(false);
   const contentId = useId();
   const reducedMotion = Boolean(useReducedMotion());
-  const running = message.status === "running";
+  const running = run.status === "running";
   const [mountedWhileRunning] = useState(running);
   const details = useQuery({
     // 结束状态重新读取 Pi 会话，补齐最后一批事件。
-    queryKey: ["agent-details", message.roomId, message.id, message.status],
-    queryFn: () => desktopRpc.sessions.details({ roomId: message.roomId, messageId: message.id }),
-    enabled: message.kind === "assistant" && Boolean(message.attemptId),
+    queryKey: ["agent-details", run.roomId, run.id, run.status],
+    queryFn: () => desktopRpc.sessions.details({ roomId: run.roomId, messageId: run.id }),
+    enabled: Boolean(run.attemptId || run.pi),
     staleTime: running ? 0 : Infinity,
     // 状态切换时保留已读取的详情，避免结束生成时入口闪烁。
     placeholderData: (previous) => previous,

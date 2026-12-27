@@ -5,11 +5,7 @@ import type { ToolDefinition } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
 
 import type { AgentDetail } from "../../shared/agent-details";
-import {
-  companionInstructions,
-  companionWithdrawalSchema,
-  parseCompanionOutput,
-} from "../../shared/companion";
+import { companionInstructions, companionWithdrawalSchema } from "../../shared/companion";
 import { diceOptionsSchema } from "../../shared/dice";
 import { publicAssistantSchema, type PublicAgentEvent } from "../../shared/game";
 import { identityIdSchema } from "../../shared/identity";
@@ -20,7 +16,7 @@ import { AcpMcpBridge } from "./acp-mcp-bridge";
 import { createCompanionDocumentTools } from "./companion-document-tools";
 import { filterCompanionInput } from "./companion-input";
 import { ContextSubscriptions } from "./context-subscriptions";
-import { createGameTools } from "./game-tools";
+import { createGameTools, createSubmitMessageTool } from "./game-tools";
 import {
   hashFolderIndex,
   readOpeningBackground,
@@ -494,24 +490,10 @@ export interface AcpEventStreamOptions {
   readonly text?: boolean;
   /** 允许写入公开消息的工具名集合；为空时不向公开消息写入 toolCall。 */
   readonly toolNames?: ReadonlySet<string>;
-  /**
-   * 协议前置播报隔离模式：
-   * - `narrative`（主持）：等待 `<message narrator>` / `<message npc>` 后再流式公开；工具前播报归入细节，无标签正常结束时兜底公开。
-   * - `companion`（队友）：等待 `<message chat>` / `<message action>` / `<message silent>` 后再流式公开；无标签文本永不兜底公开。
-   */
-  readonly preambleMode?: "narrative" | "companion";
   /** 当前上下文已用 token 回调（来自 ACP usage_update.used）。 */
   readonly onContextTokens?: (tokens: number) => void;
   /** 将 ACP usage_update 的累计会话费用（USD）换算为本轮增量。 */
   readonly consumeSessionCost?: (cumulativeUsd: number) => number;
-}
-
-const narrativeMarkerPattern = /<message\s+(?:narrator\s*|npc(?:\s+[^>\r\n]*)?)>/u;
-const companionMarkerPattern = /<message\s+(?:chat\s*|action\s*|silent\s*\/?)>/u;
-
-function findProtocolMarkerStart(text: string, mode: "narrative" | "companion"): number {
-  const match = (mode === "companion" ? companionMarkerPattern : narrativeMarkerPattern).exec(text);
-  return match ? match.index : -1;
 }
 
 export function eventStream(
@@ -530,7 +512,6 @@ export function eventStream(
   const emitAllToolCalls = options === true;
   const allowText = streamOptions.text !== false;
   const allowedToolNames = streamOptions.toolNames;
-  const preambleMode = allowText ? streamOptions.preambleMode : undefined;
   const onContextTokens = streamOptions.onContextTokens;
   const consumeSessionCost = streamOptions.consumeSessionCost;
 
@@ -545,9 +526,6 @@ export function eventStream(
   let currentText = "";
   let contentParts: Array<{ index: number; part: any }> = [];
   let activeSourceMessageId: string | undefined;
-  let protocolUnlocked = !preambleMode;
-  let pendingPreamble = "";
-
   const emittedTexts: string[] = [];
   const toolCalls: Array<{ type: "toolCall"; id: string; name: string; arguments: any }> = [];
 
@@ -569,19 +547,6 @@ export function eventStream(
     }
     activeThinkingId = undefined;
     activeThinkingText = "";
-  };
-
-  const emitThinkingNote = (note: string, status: "complete" | "failed" = "complete") => {
-    const trimmed = note.trim();
-    if (!trimmed) return;
-    finishThinking("complete");
-    const id = `thinking:${thinkingSequence++}`;
-    onDetail?.({
-      id,
-      kind: "thinking",
-      text: trimmed,
-      status,
-    });
   };
 
   const startMessage = () => {
@@ -673,19 +638,11 @@ export function eventStream(
     contentParts = [];
   };
 
-  const flushPreambleToThinking = (status: "complete" | "failed" = "complete") => {
-    if (!pendingPreamble) return;
-    const preamble = pendingPreamble;
-    pendingPreamble = "";
-    emitThinkingNote(preamble, status);
-  };
-
   const onToolBoundary = () => {
     finishThinking("complete");
-    flushPreambleToThinking("complete");
+
     if (allowText && textStarted) closeActiveMessage("stop");
     activeSourceMessageId = undefined;
-    if (preambleMode) protocolUnlocked = false;
   };
 
   const recordToolDetail = (activity: {
@@ -729,25 +686,9 @@ export function eventStream(
               : undefined;
           if (incomingId && activeSourceMessageId && incomingId !== activeSourceMessageId) {
             if (textStarted) closeActiveMessage("stop");
-            if (preambleMode && !protocolUnlocked && pendingPreamble) {
-              if (!pendingPreamble.endsWith("\n")) pendingPreamble += "\n";
-            }
           }
           if (incomingId) activeSourceMessageId = incomingId;
-          if (!preambleMode || protocolUnlocked) {
-            emitTextDelta(activity.delta);
-          } else {
-            pendingPreamble += activity.delta;
-            const markerIndex = findProtocolMarkerStart(pendingPreamble, preambleMode);
-            if (markerIndex >= 0) {
-              const preamble = pendingPreamble.slice(0, markerIndex);
-              const payload = pendingPreamble.slice(markerIndex);
-              pendingPreamble = "";
-              if (preamble.trim()) emitThinkingNote(preamble, "complete");
-              protocolUnlocked = true;
-              emitTextDelta(payload);
-            }
-          }
+          emitTextDelta(activity.delta);
         } else if (activity.type === "thought") {
           if (!activeThinkingId) {
             activeThinkingId = `thinking:${thinkingSequence++}`;
@@ -797,19 +738,6 @@ export function eventStream(
           const settled: AgentDetail = { ...detail, status: detailStatus };
           toolDetails.set(detail.id, settled);
           onDetail?.(settled);
-        }
-      }
-      if (pendingPreamble) {
-        if (
-          allowText &&
-          preambleMode !== "companion" &&
-          (stopReason === "stop" || stopReason === "length")
-        ) {
-          const fallback = pendingPreamble;
-          pendingPreamble = "";
-          if (fallback.trim()) emitTextDelta(fallback);
-        } else {
-          flushPreambleToThinking(detailStatus);
         }
       }
       if (turnCostUsd > 0) {
@@ -1028,6 +956,7 @@ export function createAcpRuntime(options: AcpRuntimeOptions): Runtime {
           )
         : `${resources.getSystemPrompt()}\n\n${resources.getAppendSystemPrompt().join("\n\n")}`;
       let companionActionWithdrawn = false;
+      const submitted: string[] = [];
       const tools = args.companion
         ? createCompanionTools(args, args.signal, () => {
             companionActionWithdrawn = true;
@@ -1037,6 +966,8 @@ export function createAcpRuntime(options: AcpRuntimeOptions): Runtime {
               ["read", "find", "grep", "ls"].includes(tool.name),
             )
           : await createGameTools(room, args.signal);
+      if (args.submitMessage)
+        tools.push(createSubmitMessageTool(args, (text) => submitted.push(text)));
       if (!args.companion && !args.hostChat) {
         tools.push({
           name: "roll_dice",
@@ -1233,8 +1164,7 @@ export function createAcpRuntime(options: AcpRuntimeOptions): Runtime {
             args.onContextWindow?.(size);
           },
           {
-            text: true,
-            preambleMode: args.companion ? "companion" : "narrative",
+            text: false,
             onContextTokens: args.onContextTokens,
             consumeSessionCost: (cumulativeUsd) => {
               const delta = Math.max(0, cumulativeUsd - activeSession.reportedCostUsd);
@@ -1295,7 +1225,7 @@ export function createAcpRuntime(options: AcpRuntimeOptions): Runtime {
           if (args.inputBatch && args.onInputReceived) {
             args.onInputReceived({
               batchId: args.inputBatch.id,
-              messageId: args.messageId,
+              runId: args.runId,
               reference: {
                 sessionId: `acp:${activeSessionId}`,
                 beforeEntryId: null,
@@ -1331,20 +1261,11 @@ export function createAcpRuntime(options: AcpRuntimeOptions): Runtime {
             return;
           }
           if (args.companion) {
-            const checkDecision = () => {
-              const parsed = parseCompanionOutput(stream.collectedText());
-              const responded = companionActionWithdrawn || parsed.segments.length > 0;
-              const silent = !responded && parsed.silent;
-              return { responded, silent };
-            };
-            let decision = checkDecision();
-            if (!decision.responded && (args.requireResponse || !decision.silent)) {
+            if (args.requireResponse && !companionActionWithdrawn && !submitted.length) {
               stream.nextTurn();
               response = await connection.prompt(
                 activeSessionId,
-                args.requireResponse
-                  ? "你被明确点名了。请按分段协议输出 <message chat> 或 <message action> 回应刚才 trigger 中的消息，或在确需撤回自己待提交行动时调用 companion_withdraw_action；不要保持沉默。"
-                  : "本轮尚未收到有效决定。需要发言或行动时按分段协议输出 <message chat> 或 <message action>；需要撤回自己待提交的行动时调用 companion_withdraw_action；没有新的贡献时输出 <message silent>，无需说明原因。",
+                "你被明确点名了。请调用 submit_message 回应 trigger，或按需调用 companion_withdraw_action。",
                 args.signal,
               );
               const retryMetrics = extractAcpPromptMetrics(response);
@@ -1355,8 +1276,7 @@ export function createAcpRuntime(options: AcpRuntimeOptions): Runtime {
                 stream.finish("aborted");
                 return;
               }
-              decision = checkDecision();
-              if (args.requireResponse && !decision.responded) {
+              if (!companionActionWithdrawn && !submitted.length) {
                 stream.finish("stop");
                 throw new NoCompanionResponseError();
               }
@@ -1364,6 +1284,7 @@ export function createAcpRuntime(options: AcpRuntimeOptions): Runtime {
           }
           const result = stream.finish(response.stopReason === "max_tokens" ? "length" : "stop");
           const assistant =
+            submitted.join("\n\n") ||
             result.text ||
             (result.toolCalls.length ? `工具调用：${JSON.stringify(result.toolCalls)}` : "");
           current.prompts = [

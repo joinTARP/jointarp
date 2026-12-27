@@ -43,8 +43,7 @@ export class ChatLaunch {
     let room = readLaunchRoom(state.db);
     if (
       room.opening === "complete" ||
-      (room.openingMessageId &&
-        this.context.activity.running(state)?.messageId === room.openingMessageId)
+      (room.openingRunId && this.context.activity.running(state)?.id === room.openingRunId)
     )
       return;
     if (this.context.activity.running(state)) throw new Error("主持人正在运行");
@@ -68,32 +67,35 @@ export class ChatLaunch {
     if (state.closed) throw new ORPCError("UNAVAILABLE", { message: "冒险正在关闭，请稍后重试" });
     room = readLaunchRoom(state.db);
     if (room.opening === "complete" || this.context.activity.running(state)) return;
-    const openingTask = room.openingMessageId
+    const openingTask = room.openingRunId
       ? `上次开场运行中断。先读取当前游戏文件，核对已完成的初始化与状态变化；只完成尚未完成的部分，不重复写入或重播已完成的内容。\n初始化要求：${start.opening.instructions || "无"}\n${start.opening.mode === "ai" ? `开场要求：${start.opening.prompt}` : "仅完成初始化，之后系统播放预写开场。"}`
       : `执行一次性开局。\n已确认角色：${JSON.stringify(readCharacters(state.db).filter((c) => c.playerId))}\n初始化要求：${start.opening.instructions || "无"}\n${start.opening.mode === "ai" ? `开场要求：${start.opening.prompt}` : "仅执行初始化，不讲述剧情。完成后只简短确认初始化完成，之后系统播放预写开场。"}\n使用 read/write/update 检查并保存角色与世界状态；工具成功后才能声称修改完成。`;
     const prompt = `开局方案：${start.name}\n开局背景：${start.description || "无"}\n${openingTask}`;
-    const message = this.context.store.transaction(state, () => {
-      const message = this.context.store.save(state, {
+    const run = this.context.store.transaction(state, () => {
+      const run = this.context.store.saveRun(state, {
         id: randomUUID(),
         sequence: 0,
         revision: 0,
+        anchorSequence: 0,
         roomId,
         senderId: "agent",
         nickname: "主持人",
         createdAt: new Date().toISOString(),
-        kind: "assistant",
         agentMessages: [],
         status: "running",
         attemptId: randomUUID(),
         ...(start.opening.mode === "scripted" ? { internal: true } : {}),
       });
-      room.openingMessageId = message.id;
+      room.openingRunId = run.id;
       room.opening = "running";
       room.revision++;
       saveLaunchRoom(state.db, room);
-      return message;
+      return run;
     });
-    this.context.runs.start(state, message, prompt, auth, { requestId: `opening:${start.id}` });
+    this.context.runs.start(state, run, prompt, auth, {
+      requestId: `opening:${start.id}`,
+      initializationOnly: start.opening.mode === "scripted",
+    });
   }
 
   async syncLaunch(roomId: string, player: Player): Promise<void> {
@@ -110,33 +112,32 @@ export class ChatLaunch {
       progress.confirmed &&
       room.opening === "pending" &&
       (!room.companionSetup || room.companionSetup.stage === "complete") &&
-      !room.openingMessageId &&
+      !room.openingRunId &&
       !this.context.activity.running(state)
     ) {
       try {
         await this.openLaunch(roomId, player);
       } catch {
         const current = readLaunchRoom(state.db);
-        if (current.opening !== "pending" || current.openingMessageId) return;
+        if (current.opening !== "pending" || current.openingRunId) return;
         const noted = state.db.get(
           state.db.query
-            .selectFrom("chat_messages")
+            .selectFrom("chat_runs")
             .select("id")
-            .where(chatField("kind"), "=", "assistant")
             .where(chatField("attemptId"), "is", null)
             .where(chatField("status"), "=", "failed"),
         );
         if (noted) return;
         this.context.store.transaction(state, () =>
-          this.context.store.save(state, {
+          this.context.store.saveRun(state, {
             id: randomUUID(),
             sequence: 0,
             revision: 0,
+            anchorSequence: 0,
             roomId,
             senderId: "agent",
             nickname: "主持人",
             createdAt: new Date().toISOString(),
-            kind: "assistant",
             agentMessages: [],
             status: "failed",
             error: "开场没有开始，请检查模型配置后继续开场。",

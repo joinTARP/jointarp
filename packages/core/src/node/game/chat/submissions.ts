@@ -2,7 +2,7 @@ import { createHash, randomUUID } from "node:crypto";
 
 import { ORPCError } from "@orpc/server";
 
-import type { ChatMessage, Player, SendInput } from "../../../shared/game";
+import type { AgentRun, ChatMessage, Player, SendInput } from "../../../shared/game";
 import type { MovementIntent } from "../../../shared/map";
 import { parseMentionRefs, resolveMentionRefs } from "../../../shared/mentions";
 import { assertPlayerReady, readCharacters } from "../../sessions/character-db";
@@ -29,21 +29,22 @@ type SubmissionContext = Pick<
   inputs: ChatInputBatches;
 };
 
-interface Request {
+interface Request<T> {
   fingerprint: string;
-  pending: Promise<ChatMessage>;
+  pending: Promise<T>;
 }
 
 /** 玩家提交、幂等请求与待处理行动。 */
 export class ChatSubmissions {
-  private requests = new WeakMap<RoomState, Map<string, Request>>();
+  private requests = new WeakMap<RoomState, Map<string, Request<unknown>>>();
   constructor(private readonly context: SubmissionContext) {}
 
-  private request(
+  private request<T>(
     state: RoomState,
     request: SubmissionRequest,
-    execute: () => Promise<ChatMessage>,
-  ): Promise<ChatMessage> {
+    lookup: () => T | undefined,
+    execute: () => Promise<T>,
+  ): Promise<T> {
     let requests = this.requests.get(state);
     if (!requests) this.requests.set(state, (requests = new Map()));
     const key = JSON.stringify([request.operation, request.playerId, request.requestId]);
@@ -51,9 +52,9 @@ export class ChatSubmissions {
     if (existing) {
       if (existing.fingerprint !== request.fingerprint)
         throw new ORPCError("CONFLICT", { message: "重复请求的内容不同" });
-      return existing.pending;
+      return existing.pending as Promise<T>;
     }
-    const saved = this.context.store.submissionResult(state, request);
+    const saved = lookup();
     if (saved) return Promise.resolve(saved);
     const cache = requests;
     const pending = Promise.resolve()
@@ -71,7 +72,12 @@ export class ChatSubmissions {
       requestId: input.clientRequestId,
       fingerprint: "",
     };
-    return this.request(state, request, () => this.continueOnce(state, input, player, request));
+    return this.request(
+      state,
+      request,
+      () => this.context.store.submissionRunResult(state, request),
+      () => this.continueOnce(state, input, player, request),
+    );
   }
 
   private async continueOnce(
@@ -79,7 +85,7 @@ export class ChatSubmissions {
     input: { roomId: string; clientRequestId: string },
     player: Player,
     request: SubmissionRequest,
-  ) {
+  ): Promise<AgentRun> {
     assertSessionActive(state.db);
     if (this.context.activity.running(state) || this.context.activity.isConfiguring(state))
       throw new ORPCError("CONFLICT", { message: "请等待当前生成结束后继续。" });
@@ -95,7 +101,7 @@ export class ChatSubmissions {
       });
     }
     const auth = await this.context.credentials(input.roomId);
-    const repeated = this.context.store.submissionResult(state, request);
+    const repeated = this.context.store.submissionRunResult(state, request);
     if (repeated) return repeated;
     assertSessionActive(state.db);
     if (
@@ -114,46 +120,45 @@ export class ChatSubmissions {
       this.context.queue.pendingTurns(state, current),
       current,
     );
-    const next = this.context.runs.followup(state, source, prompt, auth, {
+    return this.context.runs.followup(state, source.roomId, source.id, prompt, auth, {
       requestId: input.clientRequestId,
       companionChain: this.context.runs.afterActionChain(state),
       consumePending: current,
       submission: request,
     });
-    return next;
   }
 
   async resolveInput(
-    input: { roomId: string; messageId: string; batchId: string; action: "retry" | "abandon" },
+    input: { roomId: string; runId: string; batchId: string; action: "retry" | "abandon" },
     player: Player,
-  ) {
+  ): Promise<AgentRun> {
     const state = await this.context.state(input.roomId);
     const running = this.context.activity.running(state);
-    if (running?.messageId === input.messageId && input.action === "retry")
-      return this.context.store.message(state, input.messageId);
+    if (running?.id === input.runId && input.action === "retry")
+      return this.context.store.run(state, input.runId);
     if (running || this.context.activity.isConfiguring(state))
       throw new ORPCError("CONFLICT", { message: "请等待当前生成结束后处理未送达行动" });
     await this.context.inputs.recover(state);
-    let message = this.context.store.message(state, input.messageId);
-    if (message.kind !== "assistant" || message.inputBatch?.id !== input.batchId)
+    let run = this.context.store.run(state, input.runId);
+    if (run.inputBatch?.id !== input.batchId)
       throw new ORPCError("NOT_FOUND", { message: "提交批次不存在" });
-    if (input.action === "abandon") return this.context.inputs.abandon(state, message);
-    if (message.inputBatch.state !== "prepared") return message;
+    if (input.action === "abandon") return this.context.inputs.abandon(state, run);
+    if (run.inputBatch.state !== "prepared") return run;
     assertSessionActive(state.db);
     assertPlayerReady(state.db, player.id);
     const auth = await this.context.credentials(input.roomId);
     this.assertAvailable(state);
     const active = this.context.activity.running(state);
-    if (active?.messageId === input.messageId)
-      return this.context.store.message(state, input.messageId);
+    if (active?.id === input.runId) return this.context.store.run(state, input.runId);
     if (active || this.context.activity.isConfiguring(state))
       throw new ORPCError("CONFLICT", { message: "请等待当前生成结束" });
-    message = this.context.store.message(state, input.messageId);
-    if (message.kind !== "assistant" || message.inputBatch?.state !== "prepared") return message;
-    const batch = this.context.inputs.get(state, message.inputBatch.id);
+    run = this.context.store.run(state, input.runId);
+    if (run.inputBatch?.state !== "prepared") return run;
+    const batch = this.context.inputs.get(state, run.inputBatch.id);
     const next = this.context.store.transaction(state, () =>
-      this.context.store.save(state, {
-        ...message,
+      this.context.store.saveRun(state, {
+        ...run,
+        anchorSequence: this.context.store.latestMessageSequence(state),
         status: "running",
         error: undefined,
         agentMessages: [],
@@ -168,34 +173,35 @@ export class ChatSubmissions {
   }
 
   async retry(
-    input: { roomId: string; messageId: string; clientRequestId: string },
+    input: { roomId: string; runId: string; clientRequestId: string },
     player: Player,
-  ) {
+  ): Promise<AgentRun> {
     const state = await this.context.state(input.roomId);
     const request: SubmissionRequest = {
       operation: "retry",
       playerId: player.id,
       requestId: input.clientRequestId,
-      fingerprint: input.messageId,
+      fingerprint: input.runId,
     };
-    return this.request(state, request, () => this.retryOnce(state, input, player, request));
+    return this.request(
+      state,
+      request,
+      () => this.context.store.submissionRunResult(state, request),
+      () => this.retryOnce(state, input, player, request),
+    );
   }
 
   private async retryOnce(
     state: RoomState,
-    input: { roomId: string; messageId: string; clientRequestId: string },
+    input: { roomId: string; runId: string; clientRequestId: string },
     player: Player,
     request: SubmissionRequest,
-  ) {
+  ): Promise<AgentRun> {
     assertSessionActive(state.db);
     if (this.context.activity.running(state) || this.context.activity.isConfiguring(state))
       throw new ORPCError("CONFLICT", { message: "请等待当前生成结束后重试。" });
-    let failed = this.context.store.message(state, input.messageId);
-    if (
-      failed.kind !== "assistant" ||
-      failed.companionId ||
-      !["failed", "interrupted"].includes(failed.status)
-    )
+    let failed = this.context.store.run(state, input.runId);
+    if (failed.companionId || !["failed", "interrupted"].includes(failed.status))
       throw new ORPCError("PRECONDITION_FAILED", { message: "只有失败的主持人回复可以重试。" });
     if (!failed.retryable || !failed.inputBatch || failed.inputBatch.state === "prepared")
       throw new ORPCError("PRECONDITION_FAILED", {
@@ -206,20 +212,18 @@ export class ChatSubmissions {
     assertPlayerReady(state.db, player.id);
     const auth = await this.context.credentials(input.roomId);
     this.assertAvailable(state);
-    const repeated = this.context.store.submissionResult(state, request);
+    const repeated = this.context.store.submissionRunResult(state, request);
     if (repeated) return repeated;
     const next = this.context.store.transaction(state, () => {
-      failed = this.context.store.message(state, input.messageId);
-      if (
-        failed.kind !== "assistant" ||
-        (failed.status !== "failed" && failed.status !== "interrupted")
-      )
-        throw new ORPCError("CONFLICT", { message: "失败消息状态已变化，请刷新后重试。" });
-      const message = this.context.store.save(state, {
+      failed = this.context.store.run(state, input.runId);
+      if (failed.status !== "failed" && failed.status !== "interrupted")
+        throw new ORPCError("CONFLICT", { message: "失败运行状态已变化，请刷新后重试。" });
+      const run = this.context.store.saveRun(state, {
         ...failed,
         id: randomUUID(),
         sequence: 0,
         revision: 0,
+        anchorSequence: 0,
         createdAt: new Date().toISOString(),
         agentMessages: [],
         inputBatch: batch,
@@ -229,9 +233,9 @@ export class ChatSubmissions {
         error: undefined,
         retryable: undefined,
       });
-      this.context.inputs.save(state, message.id, batch);
-      this.context.store.saveSubmission(state, request, message.id);
-      return message;
+      this.context.inputs.save(state, run.id, batch);
+      this.context.store.saveSubmission(state, request, run.id);
+      return run;
     });
     this.context.runs.start(state, next, this.context.inputs.prompt(batch), auth, {
       inputBatch: batch,
@@ -250,7 +254,12 @@ export class ChatSubmissions {
         .update(JSON.stringify([input.text, input.chatOnly, input.movement ?? null]))
         .digest("hex"),
     };
-    return this.request(state, request, () => this.sendOnce(state, input, player, request));
+    return this.request(
+      state,
+      request,
+      () => this.context.store.submissionMessageResult(state, request),
+      () => this.sendOnce(state, input, player, request),
+    );
   }
 
   async convertToChat(input: { roomId: string; messageId: string }, player: Player) {
@@ -299,8 +308,8 @@ export class ChatSubmissions {
     this.assertAvailable(state);
     const currentRun = this.context.activity.running(state);
     if (!only && currentRun) {
-      const current = this.context.store.message(state, currentRun.messageId);
-      if (current.kind === "assistant" && !current.companionId)
+      const current = this.context.store.run(state, currentRun.id);
+      if (!current.companionId)
         throw new ORPCError("CONFLICT", {
           message: "主持人正在回复，请使用插话队列或聊天模式，输入已保留",
         });
@@ -317,7 +326,7 @@ export class ChatSubmissions {
     this.assertAvailable(state);
     if (!only && this.context.queue.mode(state) === "auto") await prepareCredentials();
     this.assertAvailable(state);
-    const repeated = this.context.store.submissionResult(state, request);
+    const repeated = this.context.store.submissionMessageResult(state, request);
     if (repeated) return repeated;
     // 同一请求共用执行结果；凭据与队友资料读取后仍需重新检查房间状态。
     if (!only && this.context.activity.isConfiguring(state))
@@ -332,8 +341,8 @@ export class ChatSubmissions {
     try {
       const running = this.context.activity.running(state);
       if (!only && running) {
-        const active = this.context.store.message(state, running.messageId);
-        if (active.kind === "assistant" && active.companionId) {
+        const active = this.context.store.run(state, running.id);
+        if (active.companionId) {
           // 交接期间保留玩家优先权，队友结束后的 kick 需等待本次提交完成。
           release = this.context.activity.beginHandoff(state);
           running.abort.abort();
@@ -346,7 +355,7 @@ export class ChatSubmissions {
         await prepareCredentials();
         this.assertAvailable(state);
       }
-      const saved = this.context.store.submissionResult(state, request);
+      const saved = this.context.store.submissionMessageResult(state, request);
       if (saved) return saved;
       let movement: MovementIntent | undefined;
       if (input.movement)
@@ -374,7 +383,7 @@ export class ChatSubmissions {
           : undefined;
       const pending = this.context.queue
         .pendingMessages(state)
-        .filter((message) => only || message.senderId !== player.id);
+        .filter((message) => only || message.author.id !== player.id);
       const companions = only ? [] : this.context.runs.actionCompanions(state);
       const hostRun = Boolean(auth) && !companions.length;
       const character = readCharacters(state.db).find((item) => item.playerId === player.id);
@@ -390,48 +399,40 @@ export class ChatSubmissions {
           ]
         : [];
       const prompt = hostRun ? this.context.queue.hostPrompt(state, turns, pending) : "";
-      let assistant: ChatMessage | undefined;
+      let assistant: AgentRun | undefined;
       let jobs: ReturnType<ChatMentionQueue["prepare"]> = [];
       let created = false;
       const message = this.context.store.transaction(
         state,
         () => {
-          const existing = this.context.store.submissionResult(state, request);
+          const existing = this.context.store.submissionMessageResult(state, request);
           if (existing) return existing;
           created = true;
           if (!only) this.context.inputs.assertResolved(state);
           if (!only) this.context.queue.replacePending(state, player.id);
           if (hostRun) this.context.queue.consumePending(state, pending);
-          const message = this.context.store.save(state, {
+          const message = this.context.store.submitPublicMessage(state, {
             id: messageId,
-            sequence: 0,
-            revision: 0,
             roomId: input.roomId,
-            senderId: player.id,
-            nickname: player.nickname,
-            createdAt: new Date().toISOString(),
-            kind: "player",
-            text,
-            ...(mentioned.length ? { mentions: mentioned } : {}),
-            chatOnly: only,
-            ...(movement ? { movement } : {}),
-            ...(!only && (manual || companions.length) ? { pendingAgent: true } : {}),
-            status: "complete",
+            author: { kind: "player", id: player.id, label: player.nickname },
+            draft: { text, intent: only ? "chat" : "action", mentions: mentioned },
+            movement,
+            pendingAgent: manual || companions.length > 0,
           });
           if (auth && hostRun) {
             options.inputBatch = this.context.inputs.create(
               [...pending.map((item) => item.id), message.id],
               turns,
             );
-            assistant = this.context.store.save(state, {
+            assistant = this.context.store.saveRun(state, {
               id: randomUUID(),
               sequence: 0,
               revision: 0,
+              anchorSequence: message.sequence,
               roomId: input.roomId,
               senderId: options.companion?.id ?? "agent",
               nickname: "主持人",
               createdAt: new Date().toISOString(),
-              kind: "assistant",
               agentMessages: [],
               inputBatch: options.inputBatch,
               attemptId: randomUUID(),

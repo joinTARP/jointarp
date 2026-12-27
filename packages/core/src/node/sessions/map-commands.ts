@@ -253,7 +253,8 @@ function intentOf(db: SessionDatabase, messageId: string) {
     db.query.selectFrom("chat_messages").select("data").where("id", "=", messageId),
   );
   const message = row ? messageSchema.parse(JSON.parse(String(row.data))) : undefined;
-  if (message?.kind !== "player" || !message.movement) throw new Error("该消息没有移动意图");
+  if (message?.kind !== "message" || message.author.kind !== "player" || !message.movement)
+    throw new Error("该消息没有移动意图");
   return message.movement;
 }
 

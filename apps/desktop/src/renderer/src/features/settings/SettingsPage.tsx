@@ -9,6 +9,7 @@ import { desktopOrpc } from "../../desktop-rpc";
 import { AiSettingsPanel } from "./AiSettingsPanel";
 import { AppearanceSettingsPanel } from "./AppearanceSettingsPanel";
 import { useFlushSettingsNow } from "./AutosaveScope";
+import { ChatSettingsPanel } from "./ChatSettingsPanel";
 import { GameDefaultsSettingsPanel } from "./GameDefaultsSettingsPanel";
 import { GeneralSettingsPanel } from "./GeneralSettingsPanel";
 import { McpSettingsPanel } from "./McpSettingsPanel";
@@ -16,11 +17,19 @@ import { settingsNavGroups, SettingsNavigation } from "./SettingsNavigation";
 import type { ThemeChoice } from "./ThemePreview";
 import { TtsSettingsPanel } from "./TtsSettingsPanel";
 
-type SettingsSectionId = "general" | "appearance" | "ai" | "game-defaults" | "tts" | "developer";
+type SettingsSectionId =
+  | "general"
+  | "appearance"
+  | "chat"
+  | "ai"
+  | "game-defaults"
+  | "tts"
+  | "developer";
 
 const settingsSectionIds: readonly SettingsSectionId[] = [
   "general",
   "appearance",
+  "chat",
   "ai",
   "game-defaults",
   "tts",
@@ -54,6 +63,7 @@ export default function SettingsPage() {
   useEffect(() => {
     void Promise.allSettled([
       queryClient.prefetchQuery(desktopOrpc.player.get.queryOptions()),
+      queryClient.prefetchQuery(desktopOrpc.config.get.queryOptions()),
       queryClient.prefetchQuery(desktopOrpc.updates.get.queryOptions()),
       queryClient.prefetchQuery(desktopOrpc.ai.get.queryOptions()),
       queryClient.prefetchQuery(desktopOrpc.ai.providers.queryOptions()),
@@ -108,33 +118,46 @@ export default function SettingsPage() {
                 "隐私",
                 "政策",
               ]
-            : item.id === "ai"
-              ? [item.label, "模型", "服务商", "API Key", "兼容服务", "订阅", "ChatGPT", "登录"]
-              : item.id === "game-defaults"
+            : item.id === "chat"
+              ? [item.label, "聊天", "流式输出", "消息", "回复", "本机"]
+              : item.id === "ai"
                 ? [
                     item.label,
-                    "游戏默认配置",
-                    "主持",
-                    "默认",
-                    "指令",
-                    "prompt",
-                    "插话",
-                    "压缩",
-                    "上下文",
+                    "模型服务",
+                    "模型配置",
+                    "模型",
+                    "服务商",
+                    "API Key",
+                    "兼容服务",
                     "订阅",
-                    "Token",
-                    "提交",
-                    "队友",
-                    "声音",
-                    "朗读",
-                    "推理",
-                    "显示",
+                    "ChatGPT",
+                    "登录",
                   ]
-                : item.id === "tts"
-                  ? [item.label, "TTS", "MiMo", "音色", "朗读", "语音", "API Key"]
-                  : item.id === "developer"
-                    ? [item.label, "MCP", "Agent", "预演", "模组测试", "托管", "连接"]
-                    : [item.label],
+                : item.id === "game-defaults"
+                  ? [
+                      item.label,
+                      "游戏默认配置",
+                      "主持",
+                      "默认",
+                      "指令",
+                      "prompt",
+                      "插话",
+                      "压缩",
+                      "上下文",
+                      "订阅",
+                      "Token",
+                      "提交",
+                      "队友",
+                      "声音",
+                      "朗读",
+                      "推理",
+                      "显示",
+                    ]
+                  : item.id === "tts"
+                    ? [item.label, "TTS", "MiMo", "音色", "朗读", "语音", "API Key"]
+                    : item.id === "developer"
+                      ? [item.label, "MCP", "Agent", "预演", "模组测试", "托管", "连接"]
+                      : [item.label],
         ),
       }))
       .filter((group) => group.items.length > 0);
@@ -205,6 +228,8 @@ export default function SettingsPage() {
                     />
                   ) : id === "ai" ? (
                     <AiSettingsPanel />
+                  ) : id === "chat" ? (
+                    <ChatSettingsPanel />
                   ) : id === "tts" ? (
                     <TtsSettingsPanel />
                   ) : id === "game-defaults" ? (

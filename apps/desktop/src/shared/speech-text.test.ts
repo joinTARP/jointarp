@@ -6,51 +6,56 @@ import type { ChatMessage } from "@jointarp/core/shared/game";
 import { AutomaticSpeechTracker, speechText, splitSpeechText } from "./speech-text";
 import { ttsTextLimit } from "./tts";
 
-const message = (id: string, status: "running" | "complete" = "complete") =>
-  ({
-    id,
-    status,
-    kind: "scripted",
-    text: "故事开始了。",
-    roomId: "room",
-    sequence: 1,
-    revision: 0,
-    senderId: "agent",
-    nickname: "主持人",
-    createdAt: "2026-09-29",
-  }) as ChatMessage;
+const messageBase = (id: string) => ({
+  id,
+  roomId: "room",
+  sequence: 1,
+  revision: 0,
+  createdAt: "2026-09-29",
+  status: "complete" as const,
+});
+
+const scripted = (
+  id: string,
+  status: "running" | "complete" = "complete",
+): Extract<ChatMessage, { kind: "scripted" }> => ({
+  ...messageBase(id),
+  status,
+  kind: "scripted",
+  text: "故事开始了。",
+  senderId: "agent",
+  nickname: "主持人",
+});
 
 test("自动朗读跳过历史和重放，允许进入房间时仍在生成的消息在完成后播报", () => {
   const tracker = new AutomaticSpeechTracker();
-  tracker.seed([message("old"), message("running", "running")]);
-  assert.equal(tracker.takeParts(message("old")), undefined);
-  assert.equal(tracker.takeParts(message("running", "running")), undefined);
+  tracker.seed([scripted("old"), scripted("running", "running")]);
+  assert.equal(tracker.takeParts(scripted("old")), undefined);
+  assert.equal(tracker.takeParts(scripted("running", "running")), undefined);
   assert.equal(
     tracker
-      .takeParts(message("running"))
+      .takeParts(scripted("running"))
       ?.map((part) => part.text)
       .join(""),
     "故事开始了。",
   );
-  assert.equal(tracker.takeParts(message("running")), undefined);
+  assert.equal(tracker.takeParts(scripted("running")), undefined);
   assert.equal(
     tracker
-      .takeParts(message("new"))
+      .takeParts(scripted("new"))
       ?.map((part) => part.text)
       .join(""),
     "故事开始了。",
   );
-  const internal = {
-    ...message("private"),
-    kind: "assistant",
-    internal: true,
-    agentMessages: [],
-  } as ChatMessage;
-  assert.equal(tracker.takeParts(internal), undefined);
-  assert.equal(
-    tracker.takeParts({ ...message("player"), kind: "player" } as ChatMessage),
-    undefined,
-  );
+  const player: ChatMessage = {
+    ...messageBase("player"),
+    kind: "message",
+    author: { kind: "player", id: "player", label: "玩家" },
+    text: "故事开始了。",
+    intent: "chat",
+    mentions: [],
+  };
+  assert.equal(tracker.takeParts(player), undefined);
 });
 
 test("清理展示标记、代码和图片，仅朗读正文；分块不损坏中文与代理对", () => {
@@ -74,32 +79,53 @@ test("清理展示标记、代码和图片，仅朗读正文；分块不损坏�
   assert.deepEqual(splitSpeechText("  \n "), []);
 });
 
-test("公开主持回复按叙述标签分段，NPC 和主持人得到不同声音身份", () => {
-  const message = {
-    id: "host-message",
-    roomId: "123e4567-e89b-42d3-a456-426614174000",
-    kind: "assistant",
-    status: "complete",
-    agentMessages: [
-      {
-        role: "assistant",
-        content: [
-          {
-            type: "text",
-            text: '<message narrator>\n门打开了。\n</message>\n<message npc path="角色/老板娘" name="老板娘">\n欢迎光临。\n</message>',
-          },
-        ],
-      },
-    ],
-  } as unknown as ChatMessage;
+test("分别朗读主持、NPC 与队友的公开消息，跳过骰子与卡片", () => {
+  const dice: Extract<ChatMessage, { kind: "dice" }> = {
+    ...messageBase("dice"),
+    kind: "dice",
+    senderId: "agent",
+    nickname: "主持人",
+    dice: {
+      expression: "1d20",
+      reason: "察觉",
+      deadline: 0,
+      rolls: [12],
+      total: 12,
+      sourceRunId: "run-1",
+    },
+  };
   const tracker = new AutomaticSpeechTracker();
-  const parts = tracker.takeParts(message)!;
+  assert.equal(tracker.takeParts(dice), undefined);
+
+  const utterances = [
+    { author: { kind: "host", id: "agent", label: "主持人" }, text: "门打开了。" },
+    {
+      author: { kind: "npc", id: "角色/老板娘", label: "老板娘", path: "角色/老板娘" },
+      text: "**欢迎光临。**",
+    },
+    { author: { kind: "companion", id: "guide", label: "向导" }, text: "我来开路。" },
+  ] as const;
+  const parts = utterances.flatMap(({ author, text }, index) => {
+    const message: ChatMessage = {
+      ...messageBase(`speech-${index}`),
+      sequence: index + 2,
+      kind: "message",
+      author,
+      text,
+      intent: "chat",
+      mentions: [],
+      sourceRunId: "run-1",
+    };
+    const speech = tracker.takeParts(message);
+    assert.equal(tracker.takeParts(message), undefined);
+    return speech ?? [];
+  });
   assert.deepEqual(
     parts.map((part) => [part.speaker.kind, part.speaker.id, part.text]),
     [
       ["host", "", "门打开了。"],
       ["npc", "角色/老板娘", "欢迎光临。"],
+      ["companion", "guide", "我来开路。"],
     ],
   );
-  assert.equal(tracker.takeParts(message), undefined);
 });

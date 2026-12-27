@@ -2,7 +2,7 @@ import { createHash } from "node:crypto";
 
 import { ORPCError } from "@orpc/server";
 
-import type { ChatMessage, Player } from "../../../shared/game";
+import type { AgentRun, Player } from "../../../shared/game";
 import type { ChatActivitySnapshot, RoomBaseline, RoomReplica } from "../../../shared/room-state";
 import type { RoomProjection } from "../../../shared/room-state";
 import { updateAdventureState, readAdventureState } from "../../sessions/adventure-state";
@@ -79,26 +79,26 @@ export class ChatSync {
   }
 
   private chatActivity(state: RoomState): ChatActivitySnapshot {
-    const describe = (message: ChatMessage) => ({
-      messageId: message.id,
-      nickname: message.nickname,
-      companionId: message.kind === "assistant" ? message.companionId : undefined,
-      ...(message.kind === "assistant" && message.chatOnly ? { chatOnly: true } : {}),
-      internal: message.kind === "assistant" && Boolean(message.internal),
+    const describe = (run: AgentRun) => ({
+      id: run.id,
+      nickname: run.nickname,
+      companionId: run.companionId,
+      ...(run.chatOnly ? { chatOnly: true } : {}),
+      internal: Boolean(run.internal),
     });
     const run = this.context.activity.running(state);
-    const queued = this.context.store.firstQueuedMessage(state);
+    const queued = this.context.store.firstQueuedRun(state);
     const pending = this.context.inputs.prepared(state)[0];
     const handoff =
       !run && (this.context.activity.isHandoff(state) || this.context.mentions.hasPending(state));
     return {
       ...(!run && pending
-        ? { pendingInput: { messageId: pending.id, batchId: pending.inputBatch!.id } }
+        ? { pendingInput: { runId: pending.id, batchId: pending.inputBatch!.id } }
         : {}),
       ...(handoff ? { handoff: true } : {}),
       running: run
         ? {
-            ...describe(this.context.store.message(state, run.messageId)),
+            ...describe(this.context.store.run(state, run.id)),
             runId: run.runId,
           }
         : null,

@@ -1,4 +1,4 @@
-import type { gameContract, ChatMessage } from "@jointarp/core/shared/game";
+import type { AgentRun, ChatMessage, gameContract } from "@jointarp/core/shared/game";
 import type { ContractRouterClient } from "@orpc/contract";
 
 export type GameClient = ContractRouterClient<typeof gameContract>;
@@ -11,6 +11,16 @@ export function mergeMessages(current: ChatMessage[], incoming: ChatMessage[]): 
     if (!previous || previous.revision <= message.revision) messages.set(message.id, message);
   }
   return [...messages.values()].sort((a, b) => a.sequence - b.sequence);
+}
+
+/** 合并历史快照或增量还原的运行记录，避免旧版本覆盖新内容并保留未变化的对象。 */
+export function mergeRuns(current: AgentRun[], incoming: AgentRun[]): AgentRun[] {
+  const runs = new Map(current.map((run) => [run.id, run]));
+  for (const run of incoming) {
+    const previous = runs.get(run.id);
+    if (!previous || previous.revision <= run.revision) runs.set(run.id, run);
+  }
+  return [...runs.values()].sort((a, b) => a.sequence - b.sequence);
 }
 
 function stockOrpcMessage(code: string) {

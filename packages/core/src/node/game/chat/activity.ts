@@ -2,7 +2,7 @@ import type { Player } from "../../../shared/game";
 import type { RoomState } from "./types";
 
 export interface RunningChat {
-  messageId: string;
+  id: string;
   readonly runId: string;
   readonly abort: AbortController;
   done: Promise<void>;

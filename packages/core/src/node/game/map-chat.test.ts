@@ -84,7 +84,10 @@ test("行动消息可只携带移动意图卡，主持输入附带幕后路线�
     { roomId: room.id, clientMessageId: randomUUID(), text: "", chatOnly: false, movement },
     player,
   );
-  assert.equal(sent.kind === "player" && sent.movement?.length, 10);
+  assert.equal(sent.kind, "message");
+  assert.equal(sent.author.kind, "player");
+  assert.equal(sent.intent, "action");
+  assert.equal(sent.movement?.length, 10);
   await waitFor(() => assert.equal(prompts.length, 1));
   assert.match(prompts[0]!, /<movement>移动意图（旅人\[角色\/旅人\]/);
   assert.match(prompts[0]!, new RegExp(`intent: "${sent.id}"`));

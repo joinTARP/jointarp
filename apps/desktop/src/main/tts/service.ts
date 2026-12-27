@@ -267,7 +267,7 @@ export class TtsService {
       const provider = this.provider(config.provider);
       const apiKey = preview?.apiKey || this.key(value, config.provider);
       if (!apiKey)
-        throw new TtsError("当前冒险的语音供应商未连接，请在设置 → 语音供应商中填写 API Key。");
+        throw new TtsError("当前冒险的语音供应商未连接，请在应用设置 → 语音服务中填写 API Key。");
       return {
         config,
         apiKey,

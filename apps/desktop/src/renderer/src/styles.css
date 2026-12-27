@@ -47,6 +47,15 @@
     ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC",
     "Hiragino Sans GB", "Microsoft YaHei", sans-serif;
   --font-serif: var(--font-sans);
+  --text-chat: 0.9375rem;
+}
+
+:root[data-font-size="small"] {
+  font-size: 93.75%;
+}
+
+:root[data-font-size="large"] {
+  font-size: 112.5%;
 }
 
 /* 亮色参考 Codex 的中性灰白层次：白色内容区、浅灰侧栏和淡灰边框。

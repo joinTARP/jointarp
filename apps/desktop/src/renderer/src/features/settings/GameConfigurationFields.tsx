@@ -371,7 +371,7 @@ export function VoiceConfiguration({
           />
           <div className="[&>div+div]:border-border/40 space-y-5 [&>div+div]:border-t [&>div+div]:pt-5">
             <ConfigurationChoice
-              label="语音供应商"
+              label="语音服务商"
               value={current.tts.config.provider}
               options={catalog.data?.map((item) => ({ id: item.id, name: item.name })) ?? []}
               disabled={disabled}
