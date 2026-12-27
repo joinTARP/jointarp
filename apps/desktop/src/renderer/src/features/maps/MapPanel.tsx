@@ -185,6 +185,7 @@ export function MapDialog({ roomId }: { roomId: string }) {
   const displayPlanning = retainedPlanning ?? false;
   if (!selected) return null;
   const unit = selected.resource.grid.unit;
+  const canSubmitPlan = Boolean(plan && ("location" in plan || plan.waypoints.length > 0));
 
   const addWaypoint = (point: [number, number]) => {
     if (!own) return;
@@ -233,11 +234,13 @@ export function MapDialog({ roomId }: { roomId: string }) {
                 {warning ||
                   (summary
                     ? summary.location
-                      ? `前往「${summary.location.name}」`
+                      ? `已选择「${summary.location.name}」 · 主持将裁定路线和耗时`
                       : plan && !("location" in plan)
                         ? `${plan.waypoints.length} 个路点 · ${distanceText(summary.length, unit, summary.explore)}`
                         : "已选择地点"
-                    : "点击地图添加路点")}
+                    : selected.resource.type === "overview"
+                      ? "点击固定地点"
+                      : "点击地图添加路点")}
               </span>
               <Button
                 variant="ghost"
@@ -272,13 +275,15 @@ export function MapDialog({ roomId }: { roomId: string }) {
               </Button>
               <Button
                 size="sm"
-                disabled={!plan || summary?.blocked}
+                disabled={!canSubmitPlan || summary?.blocked}
                 onClick={() => {
                   returnToComposer.current = true;
                   mapUi.close(roomId);
                 }}
               >
-                添加到行动
+                {plan && "location" in plan
+                  ? `前往「${summary?.location?.name ?? plan.location}」`
+                  : "添加到行动"}
               </Button>
             </>
           ) : canPlan ? (

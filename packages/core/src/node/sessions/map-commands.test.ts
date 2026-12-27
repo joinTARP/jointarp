@@ -1,7 +1,7 @@
 import { test, onTestFinished } from "bun:test";
 import { strict as assert } from "node:assert";
 import { randomUUID } from "node:crypto";
-import { writeFile } from "node:fs/promises";
+import { mkdir, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 
 import { loadModuleMaps } from "@jointarp/module/node/module-maps";
@@ -14,6 +14,7 @@ import { prepareMovement } from "./map-intent";
 import { projectMapSection } from "./map-projection";
 import { initialMapState, readMapState } from "./map-state";
 import { updateAdventure } from "./room-storage";
+import { gameDirectoryForDatabase } from "./session-paths";
 import { createSession, openSessionDatabase } from "./session-store";
 
 const player = "8d03c680-4f8d-4d9e-ae52-6f95eaee7232";
@@ -165,6 +166,11 @@ test("移动意图只允许本人角色且不能穿墙，主持说明标注区�
 test("概览地图只能提交固定地点，并在主持确认后移动到地点坐标", async () => {
   const { db, roomId } = await room(async (root) => {
     const [base] = await loadModuleMaps(root);
+    await writeFile(join(root, "地点/集合点.json"), JSON.stringify({ discovered: false }));
+    await writeFile(
+      join(root, ".types/地点.fields.json"),
+      JSON.stringify({ fields: { discovered: { type: "boolean", mutable: true } } }),
+    );
     await writeFile(
       join(root, "maps/城镇.json"),
       JSON.stringify({
@@ -177,7 +183,13 @@ test("概览地图只能提交固定地点，并在主持确认后移动到地�
         starts: [],
         tokens: [],
         locations: [
-          { id: "酒馆", name: "酒馆", at: [650, 250], scene: "测试场景" },
+          {
+            id: "酒馆",
+            name: "酒馆",
+            at: [650, 250],
+            document: "地点/集合点",
+            scene: "测试场景",
+          },
           { id: "教堂", name: "教堂", at: [850, 450] },
         ],
       }),
@@ -197,6 +209,21 @@ test("概览地图只能提交固定地点，并在主持确认后移动到地�
       ["酒馆", "酒馆", [32.5, 12.5], "测试场景"],
       ["教堂", "教堂", [42.5, 22.5], undefined],
     ],
+  );
+
+  assert.throws(
+    () =>
+      prepareMovement(db, player, {
+        token: "角色/旅人",
+        map: "城镇",
+        location: "酒馆",
+      }),
+    /没有可见地点/,
+  );
+  await mkdir(join(gameDirectoryForDatabase(db), "地点"), { recursive: true });
+  await writeFile(
+    join(gameDirectoryForDatabase(db), "地点/集合点.json"),
+    JSON.stringify({ $overlay: 1, values: { discovered: true }, removed: [] }),
   );
 
   const intent = prepareMovement(db, player, {

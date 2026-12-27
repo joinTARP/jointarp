@@ -235,9 +235,7 @@ export default function MapCanvas({
       : undefined;
   const plannedPath = plan
     ? "location" in plan
-      ? selectedLocation && ownTokenView
-        ? [ownTokenView.at, selectedLocation.at]
-        : []
+      ? []
       : ownTokenView
         ? [ownTokenView.at, ...plan.waypoints]
         : []
@@ -320,7 +318,7 @@ export default function MapCanvas({
           draggable={interactive}
           dragDistance={4}
           onMouseMove={(event) => {
-            if (!planning || dragging) return;
+            if (!planning || dragging || resource.type === "overview") return;
             const next = pointAtPointer(event.target.getStage());
             setPointer((current) => {
               if (!next && !current) return current;

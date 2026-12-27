@@ -6,12 +6,30 @@ import {
   round,
   wallSegments,
 } from "@jointarp/module/map-geometry";
+import { parseGameDocumentContent } from "@jointarp/module/node/game-state-validation";
 
 import type { MovementIntent, MovementIntentInput } from "../../shared/map";
 import type { SessionDatabase } from "../storage/session-database";
+import { storedTypes } from "./character-db";
 import { frozenModule } from "./frozen-module";
+import { recordForPath } from "./game-document-source";
+import { readOverlayDocument } from "./game-overlay";
 import { explorationBits, partyIndex } from "./map-space";
 import { readMapState } from "./map-state";
+import { gameDirectoryForDatabase } from "./session-paths";
+
+function locationDiscovered(db: SessionDatabase, identity: string): boolean {
+  const record = recordForPath(db, identity);
+  if (!record) return false;
+  const type = storedTypes(db).find((item) => item.id === record.typeId);
+  if (!type) return false;
+  const content = parseGameDocumentContent(
+    type,
+    readOverlayDocument(gameDirectoryForDatabase(db), record.path, type),
+    record.path,
+  );
+  return content.discovered === true;
+}
 
 /** 校验玩家为本人角色提交的移动意图，并按当前标记位置记录起点与预估距离。 */
 export function prepareMovement(
@@ -33,6 +51,8 @@ export function prepareMovement(
       (item) => item.id === input.location || item.name === input.location,
     );
     if (!location) throw new Error(`地图「${map.config.name}」没有地点「${input.location}」`);
+    if (location.document && !locationDiscovered(db, location.document))
+      throw new Error(`地图「${map.config.name}」没有可见地点「${input.location}」`);
     return {
       ...input,
       location: location.id,

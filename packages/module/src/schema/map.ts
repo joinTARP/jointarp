@@ -85,6 +85,8 @@ export const mapLocationSchema = z
     id: mapIdSchema,
     name: z.string().trim().min(1).max(80),
     at: mapPointSchema,
+    /** 关联地点文档；未揭示前不向玩家投影该地点。 */
+    document: z.string().trim().min(1).transform(documentIdentity).optional(),
     /** 抵达后可由主持决定是否进入的场景地图。 */
     scene: z.string().trim().min(1).optional(),
   })

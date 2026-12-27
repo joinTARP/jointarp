@@ -154,7 +154,15 @@ test("已知概览地图投影固定地点并显示整张公开地图", async ()
       regions: [],
       starts: [],
       tokens: [],
-      locations: [{ id: "酒馆", name: "酒馆", at: [650, 250] as [number, number], scene: map.id }],
+      locations: [
+        {
+          id: "酒馆",
+          name: "酒馆",
+          at: [650, 250] as [number, number],
+          document: "地点/集合点",
+          scene: map.id,
+        },
+      ],
     },
   };
   const state = initialMapState([overview]);
@@ -174,10 +182,19 @@ test("已知概览地图投影固定地点并显示整张公开地图", async ()
     label: "远处标记",
     at: [950, 550],
   };
-  const [view] = projectMapSection([overview], state, party).maps;
+  const [view] = projectMapSection([overview], state, party, new Set(), [
+    { path: "地点/集合点.json", values: { discovered: false } },
+  ]).maps;
   assert.equal(view!.type, "overview");
-  assert.deepEqual(view!.locations, [{ id: "酒馆", name: "酒馆", at: [650, 250], scene: map.id }]);
+  assert.deepEqual(view!.locations, []);
   assert.ok(view!.tokens.some((token) => token.id === "远处标记"));
+
+  const [discovered] = projectMapSection([overview], state, party, new Set(), [
+    { path: "地点/集合点.json", values: { discovered: true } },
+  ]).maps;
+  assert.deepEqual(discovered!.locations, [
+    { id: "酒馆", name: "酒馆", at: [650, 250], scene: map.id },
+  ]);
 });
 
 test("寻路绕开墙与关闭的门，路线分析给出区域、门、未探索区域与经过的标记", async () => {

@@ -146,6 +146,7 @@ export class ChatSync {
               new Set(
                 selection.party.members.filter((member) => member.relay).map((member) => member.id),
               ),
+              (await projectEntities(state.db)).documents,
             ),
           };
         return {

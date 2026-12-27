@@ -108,7 +108,15 @@ test("概览地图读取固定地点并校验关联场景", async () => {
     JSON.stringify({
       ...base!.config,
       type: "overview",
-      locations: [{ id: "酒馆", name: "酒馆", at: [150, 250], scene: base!.id }],
+      locations: [
+        {
+          id: "酒馆",
+          name: "酒馆",
+          at: [150, 250],
+          document: "地点/集合点",
+          scene: base!.id,
+        },
+      ],
     }),
   );
   const maps = await loadModuleMaps(root);
@@ -118,6 +126,7 @@ test("概览地图读取固定地点并校验关联场景", async () => {
     id: "酒馆",
     name: "酒馆",
     at: [150, 250],
+    document: "地点/集合点",
     scene: "测试场景",
   });
 
@@ -130,4 +139,26 @@ test("概览地图读取固定地点并校验关联场景", async () => {
     }),
   );
   await assert.rejects(loadModuleMaps(root), /概览地点关联的场景地图不存在/);
+
+  await writeFile(
+    join(root, "maps/城镇.json"),
+    JSON.stringify({
+      ...base!.config,
+      type: "overview",
+      locations: [{ id: "酒馆", name: "酒馆", at: [150, 250], document: "人物/守望者" }],
+    }),
+  );
+  const invalid = await validateModule(root);
+  assert.ok(invalid.issues.some((issue) => /不是地点文档/u.test(issue.message)));
+
+  await writeFile(
+    join(root, "maps/城镇.json"),
+    JSON.stringify({
+      ...base!.config,
+      type: "overview",
+      locations: [{ id: "酒馆", name: "酒馆", at: [150, 250], document: "地点/不存在" }],
+    }),
+  );
+  const missing = await validateModule(root);
+  assert.ok(missing.issues.some((issue) => /地点资料不存在/u.test(issue.message)));
 });

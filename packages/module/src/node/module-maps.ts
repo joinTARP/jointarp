@@ -1,6 +1,7 @@
 import { lstat, readFile, readdir } from "node:fs/promises";
 import { join } from "node:path";
 
+import type { DocumentType } from "../schema/document-type";
 import {
   mapConfigSchema,
   mapDirectory,
@@ -100,13 +101,32 @@ export async function loadModuleMaps(root: string): Promise<ModuleMap[]> {
 export async function validateModuleMapReferences(
   root: string,
   maps: readonly ModuleMap[],
-  documentIdentities: ReadonlySet<string>,
+  documents: readonly { path: string; docType?: string; valid: boolean }[],
+  types: readonly Pick<DocumentType, "id" | "name">[] = [],
 ): Promise<ModuleMapIssue[]> {
   const issues: ModuleMapIssue[] = [];
+  const typeById = new Map(types.map((type) => [type.id, type]));
+  const byIdentity = new Map(
+    documents.map((document) => [document.path.replace(/\.(json|toml|md)$/iu, ""), document]),
+  );
   for (const map of maps) {
     for (const item of [...map.config.tokens, ...map.config.regions])
-      if (item.document && !documentIdentities.has(item.document))
+      if (item.document && !byIdentity.get(item.document)?.valid)
         issues.push({ path: map.path, message: `${item.id} 关联的资料不存在：${item.document}` });
+    for (const location of map.config.locations) {
+      if (!location.document) continue;
+      const document = byIdentity.get(location.document);
+      if (!document?.valid)
+        issues.push({
+          path: map.path,
+          message: `${location.id} 关联的地点资料不存在：${location.document}`,
+        });
+      else if (document.docType !== "地点" && typeById.get(document.docType ?? "")?.name !== "地点")
+        issues.push({
+          path: map.path,
+          message: `${location.id} 关联的资料不是地点文档：${location.document}`,
+        });
+    }
     const image = map.config.image.replaceAll("\\", "/");
     if (!/\.(avif|gif|jpe?g|png|svg|webp)$/iu.test(image)) {
       issues.push({ path: map.path, message: `底图不是支持的图片格式：${map.config.image}` });
