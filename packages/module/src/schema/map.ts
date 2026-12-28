@@ -81,14 +81,22 @@ export const mapStartSchema = z
   })
   .strict();
 
+export const defaultLocationVisibleField = "discovered";
+
+export function locationVisibleField(location: { readonly visibleField?: string }): string {
+  return location.visibleField ?? defaultLocationVisibleField;
+}
+
 /** 概览地图上的固定目的地；玩家只能选择地点，不能提交任意坐标。 */
 export const mapLocationSchema = z
   .object({
     id: mapIdSchema,
     name: z.string().trim().min(1).max(80),
     at: mapPointSchema,
-    /** 关联地点文档；未揭示前不向玩家投影该地点。 */
+    /** 关联文档；未满足可见字段条件前不向玩家投影该地点。 */
     document: z.string().trim().min(1).transform(documentIdentity).optional(),
+    /** 从关联文档读取玩家可见性的布尔字段名；省略时默认 discovered。 */
+    visibleField: z.string().trim().min(1).max(64).optional(),
     /** 抵达后可由主持决定是否进入的场景地图。 */
     scene: z.string().trim().min(1).optional(),
   })
@@ -201,6 +209,12 @@ export const mapConfigSchema = z
     map.locations.forEach((location, index) => {
       unique(location.id, ["locations", index, "id"]);
       inside(location.at, ["locations", index, "at"]);
+      if (location.visibleField !== undefined && !location.document)
+        context.addIssue({
+          code: "custom",
+          path: ["locations", index, "visibleField"],
+          message: "未关联文档时不能配置 visibleField",
+        });
     });
     map.tokens.forEach((token, index) => {
       unique(token.id, ["tokens", index, "id"]);

@@ -4,6 +4,7 @@ import { join } from "node:path";
 import { documentIdentity } from "../schema/document-path";
 import type { DocumentType } from "../schema/document-type";
 import {
+  locationVisibleField,
   mapConfigSchema,
   mapDirectory,
   mapLineage,
@@ -133,23 +134,20 @@ export async function validateModuleMapReferences(
       if (!location.document) continue;
       const document = byIdentity.get(location.document);
       const locationType = typeById.get(document?.docType ?? "");
+      const visibleField = locationVisibleField(location);
       if (!document?.valid)
         issues.push({
           path: map.path,
           message: `${location.id} 关联的地点资料不存在：${location.document}`,
         });
-      else if (document.docType !== "地点" && locationType?.name !== "地点")
-        issues.push({
-          path: map.path,
-          message: `${location.id} 关联的资料不是地点文档：${location.document}`,
-        });
       else if (
-        locationType &&
-        !locationType.fields.some((field) => field.key === "discovered" && field.type === "boolean")
+        !locationType?.fields.some(
+          (field) => field.key === visibleField && field.type === "boolean",
+        )
       )
         issues.push({
           path: map.path,
-          message: `${location.id} 关联的地点类型未声明布尔字段 discovered：${location.document}`,
+          message: `${location.id} 关联的文档类型未声明布尔字段 ${visibleField}：${location.document}`,
         });
     }
     const image = map.config.image.replaceAll("\\", "/");

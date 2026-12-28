@@ -398,6 +398,110 @@ test("概览地图只能提交固定地点，并在主持确认后移动到地�
   );
 });
 
+test("概览地图支持非地点文档类型与自定义 visibleField 的读取、意图校验与移动", async () => {
+  const { db, roomId } = await room(async (root) => {
+    const [base] = await loadModuleMaps(root);
+    await writeFile(
+      join(root, ".types/据点.fields.json"),
+      JSON.stringify({
+        fields: {
+          discovered: { type: "boolean", mutable: true },
+          unlocked: { type: "boolean", mutable: true },
+        },
+      }),
+    );
+    await mkdir(join(root, "据点"), { recursive: true });
+    await writeFile(
+      join(root, "据点/旧港.json"),
+      JSON.stringify({ discovered: true, unlocked: false }),
+    );
+    await writeFile(
+      join(root, "maps/群岛.json"),
+      JSON.stringify({
+        ...base!.config,
+        name: "群岛概览",
+        type: "overview",
+        walls: [],
+        doors: [],
+        regions: [],
+        starts: [],
+        tokens: [],
+        locations: [
+          {
+            id: "harbor",
+            name: "旧港",
+            at: [650, 250],
+            document: "据点/旧港",
+            visibleField: "unlocked",
+          },
+        ],
+      }),
+    );
+  });
+  await updateMap(db, {
+    action: "place",
+    map: "群岛",
+    document: "角色/旅人",
+    at: { x: 7.5, y: 12.5 },
+  });
+  const hiddenMap = readMap(db, "群岛") as ReturnType<typeof readMap> & Record<string, any>;
+  assert.deepEqual(hiddenMap.locations, [
+    {
+      id: "harbor",
+      name: "旧港",
+      at: [32.5, 12.5],
+      document: "据点/旧港",
+      visibleField: "unlocked",
+      visible: false,
+    },
+  ]);
+  assert.throws(
+    () =>
+      prepareMovement(db, player, {
+        token: "角色/旅人",
+        map: "群岛",
+        location: "harbor",
+      }),
+    /没有可见地点/,
+  );
+
+  await mkdir(join(gameDirectoryForDatabase(db), "据点"), { recursive: true });
+  await writeFile(
+    join(gameDirectoryForDatabase(db), "据点/旧港.json"),
+    JSON.stringify({ $overlay: 1, values: { unlocked: true }, removed: [] }),
+  );
+  const revealedMap = readMap(db, "群岛") as ReturnType<typeof readMap> & Record<string, any>;
+  assert.equal(revealedMap.locations[0].visible, true);
+
+  const intent = prepareMovement(db, player, {
+    token: "角色/旅人",
+    map: "群岛",
+    location: "harbor",
+  });
+  const messageId = randomUUID();
+  const message: ChatMessage = {
+    id: messageId,
+    sequence: 1,
+    roomId,
+    createdAt: new Date().toISOString(),
+    status: "complete",
+    revision: 0,
+    kind: "message",
+    author: { kind: "player", id: player, label: "玩家" },
+    text: "前往旧港",
+    intent: "action",
+    mentions: [],
+    movement: intent,
+  };
+  db.run(
+    db.query.insertInto("chat_messages").values({ id: messageId, data: JSON.stringify(message) }),
+  );
+  const moved = await moveToken(db, { intent: messageId });
+  assert.deepEqual(moved.at, [32.5, 12.5]);
+  assert.equal("location" in moved && moved.location, "harbor");
+  assert.equal(readMapState(db).intents[messageId]?.progress, 1);
+});
+
 test("移动意图经过关闭的门中断后，开门可用同一意图恢复并完成探索", async () => {
   const { db, roomId } = await room();
   await updateMap(db, {

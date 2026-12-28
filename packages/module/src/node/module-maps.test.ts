@@ -141,6 +141,72 @@ test("概览地图读取固定地点并校验关联场景", async () => {
   await assert.rejects(loadModuleMaps(root), /概览地点关联的场景地图不存在/);
 
   await writeFile(
+    join(root, ".types/据点.fields.json"),
+    JSON.stringify({
+      fields: {
+        discovered: { type: "boolean", mutable: true },
+        unlocked: { type: "boolean", mutable: true },
+        level: { type: "text" },
+      },
+    }),
+  );
+  await writeFile(
+    join(root, "据点/前哨.json"),
+    JSON.stringify({ discovered: false, unlocked: true }),
+  );
+  await writeFile(
+    join(root, "maps/城镇.json"),
+    JSON.stringify({
+      ...base!.config,
+      type: "overview",
+      locations: [
+        { id: "前哨默认", name: "前哨默认", at: [150, 250], document: "据点/前哨" },
+        {
+          id: "前哨自定义",
+          name: "前哨自定义",
+          at: [250, 250],
+          document: "据点/前哨",
+          visibleField: "unlocked",
+        },
+      ],
+    }),
+  );
+  const customTypeValid = await validateModule(root);
+  assert.equal(customTypeValid.status, "success", JSON.stringify(customTypeValid.issues));
+  const customMaps = await loadModuleMaps(root);
+  assert.equal(
+    customMaps.find((map) => map.id === "城镇")?.config.locations[1]?.visibleField,
+    "unlocked",
+  );
+
+  await writeFile(
+    join(root, "maps/城镇.json"),
+    JSON.stringify({
+      ...base!.config,
+      type: "overview",
+      locations: [
+        {
+          id: "酒馆",
+          name: "酒馆",
+          at: [150, 250],
+          document: "据点/前哨",
+          visibleField: "missingFlag",
+        },
+        {
+          id: "岗哨",
+          name: "岗哨",
+          at: [250, 250],
+          document: "据点/前哨",
+          visibleField: "level",
+        },
+      ],
+    }),
+  );
+  const invalidField = await validateModule(root);
+  assert.ok(invalidField.issues.some((issue) => /未声明布尔字段 missingFlag/u.test(issue.message)));
+  assert.ok(invalidField.issues.some((issue) => /未声明布尔字段 level/u.test(issue.message)));
+
+  await writeFile(
     join(root, "maps/城镇.json"),
     JSON.stringify({
       ...base!.config,
@@ -149,7 +215,17 @@ test("概览地图读取固定地点并校验关联场景", async () => {
     }),
   );
   const invalid = await validateModule(root);
-  assert.ok(invalid.issues.some((issue) => /不是地点文档/u.test(issue.message)));
+  assert.ok(invalid.issues.some((issue) => /未声明布尔字段 discovered/u.test(issue.message)));
+
+  await writeFile(
+    join(root, "maps/城镇.json"),
+    JSON.stringify({
+      ...base!.config,
+      type: "overview",
+      locations: [{ id: "酒馆", name: "酒馆", at: [150, 250], visibleField: "unlocked" }],
+    }),
+  );
+  await assert.rejects(loadModuleMaps(root), /未关联文档时不能配置 visibleField/u);
 
   await writeFile(
     join(root, "maps/城镇.json"),
