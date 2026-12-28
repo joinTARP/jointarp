@@ -213,6 +213,34 @@ test("已知概览地图投影固定地点并显示整张公开地图", async ()
   assert.deepEqual(withoutParty!.locations, [
     { id: "酒馆", name: "酒馆", at: [650, 250], scene: map.id },
   ]);
+
+  // 自定义 visibleField 按实际字段读取布尔可见性，不与 discovered 混淆。
+  const customOverview = {
+    ...overview,
+    config: {
+      ...overview.config,
+      locations: [
+        {
+          id: "酒馆",
+          name: "酒馆",
+          at: [650, 250] as [number, number],
+          document: "据点/旧港",
+          visibleField: "unlocked",
+          scene: map.id,
+        },
+      ],
+    },
+  };
+  const [lockedView] = projectMapSection([customOverview], state, party, new Set(), [
+    { path: "据点/旧港.json", values: { discovered: true, unlocked: false } },
+  ]).maps;
+  assert.deepEqual(lockedView!.locations, []);
+  const [unlockedView] = projectMapSection([customOverview], state, party, new Set(), [
+    { path: "据点/旧港.json", values: { discovered: false, unlocked: true } },
+  ]).maps;
+  assert.deepEqual(unlockedView!.locations, [
+    { id: "酒馆", name: "酒馆", at: [650, 250], scene: map.id },
+  ]);
 });
 
 test("寻路绕开墙与关闭的门，路线分析给出区域、门、未探索区域与经过的标记", async () => {

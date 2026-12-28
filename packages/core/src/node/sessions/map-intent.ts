@@ -1,3 +1,4 @@
+import { defaultLocationVisibleField, locationVisibleField } from "@jointarp/module/map";
 import {
   explorationGrid,
   firstKnownBlocked,
@@ -18,7 +19,11 @@ import { explorationBits, partyIndex } from "./map-space";
 import { readMapState } from "./map-state";
 import { gameDirectoryForDatabase } from "./session-paths";
 
-export function locationDiscovered(db: SessionDatabase, identity: string): boolean {
+export function locationFieldVisible(
+  db: SessionDatabase,
+  identity: string,
+  field = defaultLocationVisibleField,
+): boolean {
   const record = recordForPath(db, identity);
   if (!record) return false;
   const type = storedTypes(db).find((item) => item.id === record.typeId);
@@ -28,14 +33,17 @@ export function locationDiscovered(db: SessionDatabase, identity: string): boole
     readOverlayDocument(gameDirectoryForDatabase(db), record.path, type),
     record.path,
   );
-  return content.discovered === true;
+  return content[field] === true;
 }
 
 export function isLocationVisible(
   db: SessionDatabase,
-  location: { readonly document?: string },
+  location: { readonly document?: string; readonly visibleField?: string },
 ): boolean {
-  return !location.document || locationDiscovered(db, location.document);
+  return (
+    !location.document ||
+    locationFieldVisible(db, location.document, locationVisibleField(location))
+  );
 }
 
 /** 校验玩家为本人角色提交的移动意图，并按当前标记位置记录起点与预估距离。 */

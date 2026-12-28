@@ -1,5 +1,5 @@
 import { documentIdentity } from "@jointarp/module/document-path";
-import type { MapPoint, ModuleMap } from "@jointarp/module/map";
+import { locationVisibleField, type MapPoint, type ModuleMap } from "@jointarp/module/map";
 import { round } from "@jointarp/module/map-geometry";
 import type { ModuleDocument } from "@jointarp/module/module-document";
 
@@ -35,10 +35,8 @@ export function projectMapSection(
   relayed: ReadonlySet<string> = new Set(),
   documents: readonly Pick<ModuleDocument, "path" | "values">[] = [],
 ): MapSection {
-  const discovered = new Set(
-    documents
-      .filter((document) => document.values?.discovered === true)
-      .map((document) => documentIdentity(document.path)),
+  const documentsByIdentity = new Map(
+    documents.map((document) => [documentIdentity(document.path), document]),
   );
   const views: MapView[] = [];
   for (const map of maps) {
@@ -68,7 +66,11 @@ export function projectMapSection(
         .filter((door) => !room.doors[door.id]?.revealed)
         .map((door) => [door.from, door.to] as const),
       locations: map.config.locations
-        .filter((location) => !location.document || discovered.has(location.document))
+        .filter((location) => {
+          if (!location.document) return true;
+          const document = documentsByIdentity.get(location.document);
+          return document?.values?.[locationVisibleField(location)] === true;
+        })
         .map((location) => ({
           id: location.id,
           name: location.name,

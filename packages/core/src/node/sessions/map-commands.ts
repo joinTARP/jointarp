@@ -227,6 +227,7 @@ export function readMap(db: SessionDatabase, mapId?: string) {
       name: location.name,
       at: units(map, location.at),
       ...(location.document ? { document: location.document } : {}),
+      ...(location.visibleField ? { visibleField: location.visibleField } : {}),
       visible: isLocationVisible(db, location),
       ...(location.scene ? { scene: location.scene } : {}),
     })),
