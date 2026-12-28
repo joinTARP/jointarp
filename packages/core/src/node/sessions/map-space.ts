@@ -373,94 +373,239 @@ export function overlapping(
     .map(([id]) => id);
 }
 
+const bucketOffset = 500_000;
+const bucketStride = 1_000_000;
+
+function pointSegmentDistanceSq(point: Point, segment: Segment): number {
+  const { a, b } = segment;
+  const dx = b[0] - a[0];
+  const dy = b[1] - a[1];
+  const lengthSq = dx * dx + dy * dy;
+  if (lengthSq < 1e-12) {
+    const px = point[0] - a[0];
+    const py = point[1] - a[1];
+    return px * px + py * py;
+  }
+  const t = Math.max(0, Math.min(1, ((point[0] - a[0]) * dx + (point[1] - a[1]) * dy) / lengthSq));
+  const px = point[0] - (a[0] + t * dx);
+  const py = point[1] - (a[1] + t * dy);
+  return px * px + py * py;
+}
+
+function segmentTooClose(first: Segment, second: Segment, clearance: number): boolean {
+  if (segmentIntersection(first, second) !== undefined) return true;
+  if (clearance <= 0) return false;
+  const clearanceSq = clearance * clearance;
+  return (
+    pointSegmentDistanceSq(first.a, second) < clearanceSq ||
+    pointSegmentDistanceSq(first.b, second) < clearanceSq ||
+    pointSegmentDistanceSq(second.a, first) < clearanceSq ||
+    pointSegmentDistanceSq(second.b, first) < clearanceSq
+  );
+}
+
 class SegmentIndex {
-  private readonly buckets = new Map<string, Segment[]>();
+  private readonly buckets = new Map<number, number[]>();
+  private readonly seen: Int32Array;
+  private queryId = 0;
+
   constructor(
-    segments: readonly Segment[],
+    private readonly segments: readonly Segment[],
     private readonly size: number,
   ) {
-    for (const segment of segments)
-      for (const key of this.keys(segment.a, segment.b)) {
-        let bucket = this.buckets.get(key);
-        if (!bucket) this.buckets.set(key, (bucket = []));
-        bucket.push(segment);
-      }
-  }
-  private keys(a: Point, b: Point): string[] {
-    const keys: string[] = [];
-    const [x0, x1] = [
-      Math.floor(Math.min(a[0], b[0]) / this.size),
-      Math.floor(Math.max(a[0], b[0]) / this.size),
-    ];
-    const [y0, y1] = [
-      Math.floor(Math.min(a[1], b[1]) / this.size),
-      Math.floor(Math.max(a[1], b[1]) / this.size),
-    ];
-    for (let x = x0; x <= x1; x++) for (let y = y0; y <= y1; y++) keys.push(`${x},${y}`);
-    return keys;
-  }
-  blocked(a: Point, b: Point): boolean {
-    const seen = new Set<Segment>();
-    const candidates: Segment[] = [];
-    for (const key of this.keys(a, b))
-      for (const segment of this.buckets.get(key) ?? [])
-        if (!seen.has(segment)) {
-          seen.add(segment);
-          candidates.push(segment);
+    this.seen = new Int32Array(segments.length);
+    for (let index = 0; index < segments.length; index++) {
+      const segment = segments[index]!;
+      const x0 = Math.floor(Math.min(segment.a[0], segment.b[0]) / this.size);
+      const x1 = Math.floor(Math.max(segment.a[0], segment.b[0]) / this.size);
+      const y0 = Math.floor(Math.min(segment.a[1], segment.b[1]) / this.size);
+      const y1 = Math.floor(Math.max(segment.a[1], segment.b[1]) / this.size);
+      for (let x = x0; x <= x1; x++)
+        for (let y = y0; y <= y1; y++) {
+          const key = (x + bucketOffset) * bucketStride + (y + bucketOffset);
+          let bucket = this.buckets.get(key);
+          if (!bucket) this.buckets.set(key, (bucket = []));
+          bucket.push(index);
         }
-    return Boolean(firstBlocked([a, b], candidates));
+    }
+  }
+
+  blocked(a: Point, b: Point, clearance = 0): boolean {
+    const minX = Math.min(a[0], b[0]) - clearance;
+    const maxX = Math.max(a[0], b[0]) + clearance;
+    const minY = Math.min(a[1], b[1]) - clearance;
+    const maxY = Math.max(a[1], b[1]) + clearance;
+    const x0 = Math.floor(minX / this.size);
+    const x1 = Math.floor(maxX / this.size);
+    const y0 = Math.floor(minY / this.size);
+    const y1 = Math.floor(maxY / this.size);
+    const stamp = ++this.queryId;
+    if (stamp === 0x7fffffff) {
+      this.seen.fill(0);
+      this.queryId = 1;
+    }
+    const move: Segment = { a, b };
+    if (clearance <= 0) {
+      const candidates: Segment[] = [];
+      for (let x = x0; x <= x1; x++)
+        for (let y = y0; y <= y1; y++) {
+          const bucket = this.buckets.get((x + bucketOffset) * bucketStride + (y + bucketOffset));
+          if (!bucket) continue;
+          for (const index of bucket) {
+            if (this.seen[index] === this.queryId) continue;
+            this.seen[index] = this.queryId;
+            candidates.push(this.segments[index]!);
+          }
+        }
+      return Boolean(firstBlocked([a, b], candidates));
+    }
+    for (let x = x0; x <= x1; x++)
+      for (let y = y0; y <= y1; y++) {
+        const bucket = this.buckets.get((x + bucketOffset) * bucketStride + (y + bucketOffset));
+        if (!bucket) continue;
+        for (const index of bucket) {
+          if (this.seen[index] === this.queryId) continue;
+          this.seen[index] = this.queryId;
+          const segment = this.segments[index]!;
+          if (
+            Math.max(segment.a[0], segment.b[0]) < minX ||
+            Math.min(segment.a[0], segment.b[0]) > maxX ||
+            Math.max(segment.a[1], segment.b[1]) < minY ||
+            Math.min(segment.a[1], segment.b[1]) > maxY
+          )
+            continue;
+          if (segmentTooClose(move, segment, clearance)) return true;
+        }
+      }
+    return false;
+  }
+}
+
+interface HeapEntry {
+  readonly key: number;
+  readonly score: number;
+  readonly order: number;
+}
+
+function heapLess(a: HeapEntry, b: HeapEntry): boolean {
+  return a.score !== b.score ? a.score < b.score : a.order < b.order;
+}
+
+class MinHeap {
+  private readonly items: HeapEntry[] = [];
+  get size(): number {
+    return this.items.length;
+  }
+  push(entry: HeapEntry): void {
+    const items = this.items;
+    let index = items.length;
+    items.push(entry);
+    while (index > 0) {
+      const parent = (index - 1) >> 1;
+      if (!heapLess(entry, items[parent]!)) break;
+      items[index] = items[parent]!;
+      index = parent;
+    }
+    items[index] = entry;
+  }
+  pop(): HeapEntry | undefined {
+    const items = this.items;
+    if (!items.length) return undefined;
+    const top = items[0]!;
+    const last = items.pop()!;
+    if (items.length) {
+      let index = 0;
+      const half = items.length >> 1;
+      while (index < half) {
+        let child = (index << 1) + 1;
+        const right = child + 1;
+        if (right < items.length && heapLess(items[right]!, items[child]!)) child = right;
+        if (!heapLess(items[child]!, last)) break;
+        items[index] = items[child]!;
+        index = child;
+      }
+      items[index] = last;
+    }
+    return top;
   }
 }
 
 const maxExpansions = 200_000;
 
-/** 在不穿墙与关闭门的前提下寻找路线，并拉直为尽量少的转折点。 */
+/** 在不穿墙与关闭门的前提下寻找路线，并拉直为尽量少的转折点；size > 1 时按占地宽度留出净空。 */
 export function findPath(
   map: ModuleMap,
   room: MapRoomState,
   from: Point,
   to: Point,
+  size = 1,
 ): MapPoint[] | undefined {
   const blockers = movementBlockers(map, room);
   const grid = explorationGrid(map.config);
+  const clearance = size > 1 ? (footprintPixels(map.config.grid, size) / 2) * 0.95 : 0;
   const index = new SegmentIndex(blockers, grid.cell * 4);
-  if (!index.blocked(from, to))
+  if (!index.blocked(from, to, clearance))
     return [
       [from[0], from[1]],
       [to[0], to[1]],
     ];
+  // size > 1 的方格地图对齐 grid.offset 的格线/格心网格（cell = grid.size / 2 可同时命中奇偶占地对齐点）。
+  const squareGrid = size > 1 && map.config.grid.type === "square" ? map.config.grid : undefined;
+  const useGridLattice = squareGrid !== undefined;
+  const offsetX = squareGrid
+    ? ((squareGrid.offset[0] % grid.cell) + grid.cell) % grid.cell
+    : grid.cell * 0.5;
+  const offsetY = squareGrid
+    ? ((squareGrid.offset[1] % grid.cell) + grid.cell) % grid.cell
+    : grid.cell * 0.5;
   const cellOf = (point: Point) =>
     [
-      Math.min(grid.columns - 1, Math.max(0, Math.floor(point[0] / grid.cell))),
-      Math.min(grid.rows - 1, Math.max(0, Math.floor(point[1] / grid.cell))),
+      Math.min(
+        grid.columns - 1,
+        Math.max(
+          0,
+          useGridLattice
+            ? Math.round((point[0] - offsetX) / grid.cell)
+            : Math.floor(point[0] / grid.cell),
+        ),
+      ),
+      Math.min(
+        grid.rows - 1,
+        Math.max(
+          0,
+          useGridLattice
+            ? Math.round((point[1] - offsetY) / grid.cell)
+            : Math.floor(point[1] / grid.cell),
+        ),
+      ),
     ] as const;
   const centerOf = (column: number, row: number): Point => [
-    (column + 0.5) * grid.cell,
-    (row + 0.5) * grid.cell,
+    column * grid.cell + offsetX,
+    row * grid.cell + offsetY,
   ];
   const [startColumn, startRow] = cellOf(from);
   const [goalColumn, goalRow] = cellOf(to);
   const key = (column: number, row: number) => row * grid.columns + column;
+  const startKey = key(startColumn, startRow);
   const goal = key(goalColumn, goalRow);
-  const cost = new Map<number, number>([[key(startColumn, startRow), 0]]);
+  const cost = new Map<number, number>([[startKey, 0]]);
   const parent = new Map<number, number>();
-  const open: { key: number; score: number }[] = [{ key: key(startColumn, startRow), score: 0 }];
+  const open = new MinHeap();
+  let order = 0;
+  open.push({ key: startKey, score: 0, order: order++ });
   const closed = new Set<number>();
   const position = (value: number): Point =>
-    value === key(startColumn, startRow)
-      ? from
-      : centerOf(value % grid.columns, Math.floor(value / grid.columns));
+    value === startKey ? from : centerOf(value % grid.columns, Math.floor(value / grid.columns));
   let expansions = 0;
-  while (open.length && expansions++ < maxExpansions) {
-    let best = 0;
-    for (let item = 1; item < open.length; item++)
-      if (open[item]!.score < open[best]!.score) best = item;
-    const current = open.splice(best, 1)[0]!.key;
+  while (open.size && expansions < maxExpansions) {
+    const current = open.pop()!.key;
     if (closed.has(current)) continue;
+    expansions++;
     closed.add(current);
     if (current === goal) break;
     const column = current % grid.columns;
     const row = Math.floor(current / grid.columns);
+    const a = position(current);
     for (let dx = -1; dx <= 1; dx++)
       for (let dy = -1; dy <= 1; dy++) {
         if (!dx && !dy) continue;
@@ -470,14 +615,13 @@ export function findPath(
           continue;
         const next = key(nextColumn, nextRow);
         if (closed.has(next)) continue;
-        const a = position(current);
         const b = next === goal ? to : centerOf(nextColumn, nextRow);
-        if (index.blocked(a, b)) continue;
+        if (index.blocked(a, b, clearance)) continue;
         const tentative = cost.get(current)! + distance(a, b);
         if (tentative >= (cost.get(next) ?? Number.POSITIVE_INFINITY)) continue;
         cost.set(next, tentative);
         parent.set(next, current);
-        open.push({ key: next, score: tentative + distance(b, to) });
+        open.push({ key: next, score: tentative + distance(b, to), order: order++ });
       }
   }
   if (!closed.has(goal)) return undefined;
@@ -491,7 +635,7 @@ export function findPath(
   let anchor = 0;
   while (anchor < raw.length - 1) {
     let next = raw.length - 1;
-    while (next > anchor + 1 && index.blocked(raw[anchor]!, raw[next]!)) next--;
+    while (next > anchor + 1 && index.blocked(raw[anchor]!, raw[next]!, clearance)) next--;
     smooth.push([raw[next]![0], raw[next]![1]]);
     anchor = next;
   }

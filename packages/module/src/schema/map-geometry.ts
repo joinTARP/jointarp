@@ -252,6 +252,80 @@ export function pointInPolygon(point: Point, polygon: readonly Point[]): boolean
 }
 
 const circleRays = 72;
+const angularPad = 2e-6;
+const nearOriginDistance = 1e-3;
+
+interface SweepSegment {
+  readonly segment: Segment;
+  readonly minAngle: number;
+  readonly maxAngle: number;
+  readonly minDist: number;
+}
+
+function wrapAngle(angle: number): number {
+  if (angle < -Math.PI) return angle + 2 * Math.PI;
+  if (angle > Math.PI) return angle - 2 * Math.PI;
+  return angle;
+}
+
+function pushSweepEntries(
+  target: SweepSegment[],
+  origin: Point,
+  segment: Segment,
+  minDist: number,
+) {
+  if (minDist <= nearOriginDistance) {
+    target.push({ segment, minAngle: -Math.PI, maxAngle: Math.PI, minDist });
+    return;
+  }
+  const pad = Math.min(Math.PI, Math.max(angularPad, (epsilon * 2) / minDist));
+  const a1 = Math.atan2(segment.a[1] - origin[1], segment.a[0] - origin[0]);
+  const a2 = Math.atan2(segment.b[1] - origin[1], segment.b[0] - origin[0]);
+  const lo = Math.min(a1, a2);
+  const hi = Math.max(a1, a2);
+  const span = hi - lo;
+  if (Math.abs(span - Math.PI) <= nearOriginDistance) {
+    target.push({ segment, minAngle: -Math.PI, maxAngle: Math.PI, minDist });
+    return;
+  }
+  if (span <= Math.PI) {
+    const start = lo - pad;
+    const end = hi + pad;
+    target.push({
+      segment,
+      minAngle: Math.max(-Math.PI, start),
+      maxAngle: Math.min(Math.PI, end),
+      minDist,
+    });
+    if (start < -Math.PI)
+      target.push({
+        segment,
+        minAngle: Math.max(-Math.PI, start + 2 * Math.PI),
+        maxAngle: Math.PI,
+        minDist,
+      });
+    if (end > Math.PI)
+      target.push({
+        segment,
+        minAngle: -Math.PI,
+        maxAngle: Math.min(Math.PI, end - 2 * Math.PI),
+        minDist,
+      });
+  } else {
+    target.push({
+      segment,
+      minAngle: -Math.PI,
+      maxAngle: Math.min(Math.PI, lo + pad),
+      minDist,
+    });
+    target.push({
+      segment,
+      minAngle: Math.max(-Math.PI, hi - pad),
+      maxAngle: Math.PI,
+      minDist,
+    });
+  }
+}
 
 /** 从视点出发、被线段遮挡的可见多边形；radius 省略时只受底图边界限制。 */
 export function visibilityPolygon(
@@ -268,47 +342,81 @@ export function visibilityPolygon(
     [0, height],
     [0, 0],
   ]);
-  const segments = [
-    ...(radius === undefined
-      ? blockers
-      : blockers.filter((segment) => pointSegmentDistance(origin, segment) <= radius)),
-    ...edges,
-  ];
+  const [ox, oy] = origin;
+  const entries: SweepSegment[] = [];
   const angles: number[] = [];
-  for (const segment of segments)
-    for (const point of [segment.a, segment.b]) {
-      const angle = Math.atan2(point[1] - origin[1], point[0] - origin[0]);
-      angles.push(angle - 1e-4, angle, angle + 1e-4);
+  const collect = (list: readonly Segment[]) => {
+    for (const segment of list) {
+      if (radius !== undefined) {
+        if (
+          Math.max(segment.a[0], segment.b[0]) < ox - radius ||
+          Math.min(segment.a[0], segment.b[0]) > ox + radius ||
+          Math.max(segment.a[1], segment.b[1]) < oy - radius ||
+          Math.min(segment.a[1], segment.b[1]) > oy + radius
+        )
+          continue;
+      }
+      const minDist = pointSegmentDistance(origin, segment);
+      if (radius !== undefined && minDist > radius) continue;
+      pushSweepEntries(entries, origin, segment, minDist);
+      for (const point of [segment.a, segment.b]) {
+        const angle = Math.atan2(point[1] - oy, point[0] - ox);
+        angles.push(wrapAngle(angle - 1e-4), angle, wrapAngle(angle + 1e-4));
+      }
     }
+  };
+  collect(blockers);
+  collect(edges);
   if (radius !== undefined)
     for (let index = 0; index < circleRays; index++)
       angles.push(-Math.PI + (index * 2 * Math.PI) / circleRays);
+  entries.sort((a, b) => a.minAngle - b.minAngle);
   angles.sort((a, b) => a - b);
   const polygon: MapPoint[] = [];
+  const active: SweepSegment[] = [];
+  let cursor = 0;
   let previous = Number.NaN;
   for (const angle of angles) {
     if (Math.abs(angle - previous) < 1e-9) continue;
     previous = angle;
-    const direction: Point = [Math.cos(angle), Math.sin(angle)];
+    while (cursor < entries.length && entries[cursor]!.minAngle <= angle)
+      active.push(entries[cursor++]!);
+    for (let index = active.length - 1; index >= 0; index--) {
+      if (active[index]!.maxAngle < angle) {
+        active[index] = active[active.length - 1]!;
+        active.pop();
+      }
+    }
+    const dirX = Math.cos(angle);
+    const dirY = Math.sin(angle);
     let nearest = Number.POSITIVE_INFINITY;
-    for (const segment of segments) {
-      const hit = rayHit(origin, direction, segment);
+    for (const entry of active) {
+      if (entry.minDist > nearest) continue;
+      const hit = rayHit(ox, oy, dirX, dirY, entry.segment);
       if (hit !== undefined && hit < nearest) nearest = hit;
     }
     if (radius !== undefined) nearest = Math.min(nearest, radius);
     if (!Number.isFinite(nearest)) continue;
-    polygon.push([origin[0] + direction[0] * nearest, origin[1] + direction[1] * nearest]);
+    polygon.push([ox + dirX * nearest, oy + dirY * nearest]);
   }
   return polygon;
 }
 
-function rayHit(origin: Point, direction: Point, segment: Segment): number | undefined {
-  const s = [segment.b[0] - segment.a[0], segment.b[1] - segment.a[1]] as const;
-  const denominator = direction[0] * s[1] - direction[1] * s[0];
+function rayHit(
+  ox: number,
+  oy: number,
+  dirX: number,
+  dirY: number,
+  segment: Segment,
+): number | undefined {
+  const sx = segment.b[0] - segment.a[0];
+  const sy = segment.b[1] - segment.a[1];
+  const denominator = dirX * sy - dirY * sx;
   if (Math.abs(denominator) < epsilon) return undefined;
-  const qp = [segment.a[0] - origin[0], segment.a[1] - origin[1]] as const;
-  const t = (qp[0] * s[1] - qp[1] * s[0]) / denominator;
-  const u = (qp[0] * direction[1] - qp[1] * direction[0]) / denominator;
+  const qpx = segment.a[0] - ox;
+  const qpy = segment.a[1] - oy;
+  const t = (qpx * sy - qpy * sx) / denominator;
+  const u = (qpx * dirY - qpy * dirX) / denominator;
   return t >= 0 && u >= -epsilon && u <= 1 + epsilon ? t : undefined;
 }
 
