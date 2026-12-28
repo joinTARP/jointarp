@@ -91,9 +91,24 @@ export interface MapView {
   readonly tokens: readonly MapTokenView[];
 }
 
+export const mapIntentStatusSchema = z.enum(["moving", "completed", "cancelled"]);
+export type MapIntentStatus = z.infer<typeof mapIntentStatusSchema>;
+
+export const mapIntentStateSchema = z.strictObject({
+  status: mapIntentStatusSchema,
+  progress: z.number().nonnegative(),
+  reason: z.string().trim().min(1).max(200).optional(),
+});
+
+export interface MapIntentView {
+  readonly status: MapIntentStatus;
+  readonly progress: number;
+  readonly reason?: string;
+}
+
 /** 按全队视野投影的地图区段；只包含队伍已知的地图。 */
 export interface MapSection {
   readonly maps: readonly MapView[];
-  /** 主持已按意图执行的距离，键为携带意图的消息。 */
-  readonly intents: Readonly<Record<string, number>>;
+  /** 主持已按意图执行或结案的移动状态，键为携带意图的消息。 */
+  readonly intents: Readonly<Record<string, MapIntentView>>;
 }

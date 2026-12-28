@@ -95,7 +95,14 @@ export function projectMapSection(
   return {
     maps: views,
     intents: Object.fromEntries(
-      Object.entries(state.intents).map(([id, intent]) => [id, intent.progress]),
+      Object.entries(state.intents).map(([id, intent]) => [
+        id,
+        {
+          status: intent.status,
+          progress: intent.progress,
+          ...(intent.reason !== undefined ? { reason: intent.reason } : {}),
+        },
+      ]),
     ),
   };
 }
