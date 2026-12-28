@@ -27,16 +27,31 @@ export function MapConnections({
   const [targetId, setTargetId] = useState("");
   const [arrivalId, setArrivalId] = useState("");
   const [oneWay, setOneWay] = useState(false);
+  const [isDefault, setIsDefault] = useState(false);
   const targets = maps.filter((item) => item.id !== map.id && item.config.starts.length);
   const target = targets.find((item) => item.id === targetId) ?? targets[0];
   const from = config.starts.find((item) => item.id === sourceId) ?? config.starts[0];
   const to =
     target?.config.starts.find((item) => item.id === arrivalId) ?? target?.config.starts[0];
   const id = name.trim();
-  const start = mapStartSchema.safeParse({ id, name: id, at: point });
-  const used = [...config.starts, ...config.regions, ...config.tokens, ...config.doors].some(
-    (item) => item.id === id,
-  );
+  const start = mapStartSchema.safeParse({
+    id,
+    name: id,
+    at: point,
+    ...(isDefault ? { default: true } : {}),
+  });
+  const used = [
+    ...config.starts,
+    ...config.regions,
+    ...config.tokens,
+    ...config.doors,
+    ...config.locations,
+  ].some((item) => item.id === id);
+  const otherDefaultOwner = maps
+    .filter((item) => item.id !== map.id)
+    .flatMap((item) =>
+      item.config.starts.filter((s) => s.default).map((s) => `${item.id}/${s.id}`),
+    )[0];
   const paired =
     target &&
     from &&
@@ -65,6 +80,15 @@ export function MapConnections({
           onChange={(e) => setName(e.target.value)}
           className="bg-background w-full rounded-md border p-1.5"
         />
+        <label className="flex items-center gap-1.5 text-xs">
+          <input
+            type="checkbox"
+            checked={isDefault}
+            disabled={Boolean(otherDefaultOwner)}
+            onChange={(e) => setIsDefault(e.target.checked)}
+          />
+          设为默认开局起点（default）
+        </label>
         <Button
           disabled={!start.success || used}
           onClick={() => {
@@ -72,11 +96,17 @@ export function MapConnections({
               commit({ kind: "start", start: start.data });
               setSourceId(id);
               setName("");
+              setIsDefault(false);
             }
           }}
         >
           在选点添加起点
         </Button>
+        {otherDefaultOwner && (
+          <p className="text-muted-foreground text-xs">
+            其他地图已设置默认起点：{otherDefaultOwner}
+          </p>
+        )}
         {used && <span role="status">名称已被使用</span>}
         {point && id && !used && !start.success && (
           <span role="status">名称不能包含空白、斜杠、# 或 ?。</span>
@@ -142,6 +172,35 @@ export function MapConnections({
           >
             {paired ? "已配对" : "配对出入口"}
           </Button>
+        </div>
+      )}
+      {config.starts.length > 0 && (
+        <div className="space-y-1.5 border-t pt-3">
+          <h4 className="text-xs font-medium">已有起点</h4>
+          {config.starts.map((s, index) => (
+            <div className="flex items-center justify-between gap-2 text-xs" key={s.id}>
+              <span className="truncate">
+                {s.name}
+                {s.default ? "（默认）" : ""}
+              </span>
+              <Button
+                size="sm"
+                variant={s.default ? "secondary" : "ghost"}
+                disabled={!s.default && Boolean(otherDefaultOwner)}
+                onClick={() =>
+                  commit({
+                    kind: "updateStart",
+                    index,
+                    start: s.default
+                      ? { id: s.id, name: s.name, at: s.at }
+                      : { id: s.id, name: s.name, at: s.at, default: true },
+                  })
+                }
+              >
+                {s.default ? "取消默认" : "设为默认"}
+              </Button>
+            </div>
+          ))}
         </div>
       )}
       {config.connections.map((link, index) => (
