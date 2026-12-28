@@ -248,11 +248,11 @@ export default function MapCanvas({
     last && previewPoint && firstBlocked([last, previewPoint], knownWalls(resource, view)),
   );
   const preview =
-    previewPoint && ownTokenView && plan && !("location" in plan)
+    previewPoint && ownTokenView && (!plan || !("location" in plan))
       ? summarizePlan(map, {
           map: resource.id,
           token: ownTokenView.id,
-          waypoints: [...plan.waypoints, previewPoint],
+          waypoints: [...(plan ? plan.waypoints : []), previewPoint],
         })
       : undefined;
   const pointAtPointer = (stage: Konva.Stage | null): MapPoint | undefined => {
@@ -293,9 +293,14 @@ export default function MapCanvas({
     const point = pointAtPointer(event.target.getStage());
     if (!point) return;
     if (resource.type === "overview") {
-      const location = view.locations.find(
-        (item) => Math.hypot(item.at[0] - point[0], item.at[1] - point[1]) <= 24 / transform.scale,
-      );
+      const hitRadius = 24 / transform.scale;
+      const location = view.locations
+        .map((item) => ({
+          id: item.id,
+          distance: Math.hypot(item.at[0] - point[0], item.at[1] - point[1]),
+        }))
+        .filter((item) => item.distance <= hitRadius)
+        .sort((a, b) => a.distance - b.distance)[0];
       if (location) onSelectLocation?.(location.id);
       return;
     }
@@ -408,37 +413,57 @@ export default function MapCanvas({
           </Layer>
           <Layer>
             {resource.type === "overview"
-              ? view.locations.map((location) => (
-                  <Group
-                    key={location.id}
-                    x={location.at[0]}
-                    y={location.at[1]}
-                    onMouseEnter={(event) => {
-                      const point = event.target.getStage()?.getPointerPosition();
-                      if (point) setHover({ name: location.name, ...point });
-                    }}
-                    onMouseLeave={() => setHover(undefined)}
-                  >
-                    <Circle
-                      radius={10 * screen}
-                      fill={selectedLocation?.id === location.id ? "#2563eb" : "#0f766e"}
-                      stroke="#ecfeff"
-                      strokeWidth={2 * screen}
-                    />
-                    {interactive ? (
-                      <Text
-                        text={location.name}
-                        x={14 * screen}
-                        y={-7 * screen}
-                        fontSize={12 * screen}
-                        fill="#f8fafc"
-                        shadowColor="#000"
-                        shadowBlur={3 * screen}
-                        shadowOpacity={0.8}
+              ? view.locations.map((location) => {
+                  const isSelected = selectedLocation?.id === location.id;
+                  return (
+                    <Group
+                      key={location.id}
+                      x={location.at[0]}
+                      y={location.at[1]}
+                      onClick={(event) => {
+                        if (!planning || event.evt.button !== 0 || dragging) return;
+                        event.cancelBubble = true;
+                        onSelectLocation?.(location.id);
+                      }}
+                      onMouseEnter={(event) => {
+                        if (interactive) return;
+                        const point = event.target.getStage()?.getPointerPosition();
+                        if (point) setHover({ name: location.name, ...point });
+                      }}
+                      onMouseLeave={() => {
+                        if (!interactive) setHover(undefined);
+                      }}
+                    >
+                      {isSelected ? (
+                        <Circle
+                          radius={15 * screen}
+                          stroke="#60a5fa"
+                          strokeWidth={2.5 * screen}
+                          opacity={0.9}
+                        />
+                      ) : null}
+                      <Circle
+                        radius={10 * screen}
+                        fill={isSelected ? "#2563eb" : "#0f766e"}
+                        stroke={isSelected ? "#eff6ff" : "#ecfeff"}
+                        strokeWidth={2 * screen}
                       />
-                    ) : null}
-                  </Group>
-                ))
+                      {interactive ? (
+                        <Text
+                          text={location.name}
+                          x={isSelected ? 18 * screen : 14 * screen}
+                          y={-7 * screen}
+                          fontSize={12 * screen}
+                          fontStyle={isSelected ? "bold" : "normal"}
+                          fill={isSelected ? "#dbeafe" : "#f8fafc"}
+                          shadowColor="#000"
+                          shadowBlur={3 * screen}
+                          shadowOpacity={0.8}
+                        />
+                      ) : null}
+                    </Group>
+                  );
+                })
               : null}
             {view.tokens
               .filter((token) => token.document)

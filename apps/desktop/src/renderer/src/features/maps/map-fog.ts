@@ -67,6 +67,19 @@ export function createFogLayers(
 
   memoryContext.scale(scale, scale);
   memoryContext.fillStyle = "white";
+  if (view.type === "overview") {
+    // 概览地图在已知态下整图原色可见，避免无探索记录时首帧闪黑或变暗。
+    if (image) {
+      memoryContext.drawImage(image, 0, 0, resource.width, resource.height);
+    } else {
+      memoryContext.fillStyle = fogColor;
+      memoryContext.fillRect(0, 0, resource.width, resource.height);
+    }
+    visibleContext.scale(scale, scale);
+    if (image) visibleContext.drawImage(image, 0, 0, resource.width, resource.height);
+    else visibleContext.clearRect(0, 0, resource.width, resource.height);
+    return { memory, visible };
+  }
   const grid = explorationGrid(resource);
   paintExploration(memoryContext, decodeExploration(view.explored, grid), grid, resource);
   memoryContext.globalCompositeOperation = "source-in";

@@ -22,6 +22,7 @@ import { assertGameWritable } from "./adventure-status";
 import { frozenModule } from "./frozen-module";
 import { listGameFileRecords } from "./game-file-index";
 import { tokenNames } from "./map-description";
+import { isLocationVisible } from "./map-intent";
 import {
   analyzeRoute,
   explorationBits,
@@ -213,6 +214,8 @@ export function readMap(db: SessionDatabase, mapId?: string) {
       id: location.id,
       name: location.name,
       at: units(map, location.at),
+      ...(location.document ? { document: location.document } : {}),
+      visible: isLocationVisible(db, location),
       ...(location.scene ? { scene: location.scene } : {}),
     })),
     tokens: tokensOn(state, map.id).map(([id, token]) => ({
@@ -291,7 +294,8 @@ export async function moveToken(db: SessionDatabase, raw: unknown, signal?: Abor
         token: tokenId,
         at: units(map, token.at),
         regions: [],
-        location: location.name,
+        location: location.id,
+        locationName: location.name,
         ...(location.scene ? { scene: location.scene } : {}),
         moved: 1,
         remaining: 0,
@@ -303,6 +307,8 @@ export async function moveToken(db: SessionDatabase, raw: unknown, signal?: Abor
           .map((id) => `${names.get(id)}[${id}]`),
       };
     }
+    if (map.config.type === "overview")
+      throw new Error("概览地图不支持自由坐标寻路，请通过地点意图移动或使用 map_update place");
     let path: MapPoint[];
     if (intent) path = [token.at, ...intent.waypoints];
     else {

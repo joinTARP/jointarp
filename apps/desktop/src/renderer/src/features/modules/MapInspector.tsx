@@ -132,24 +132,6 @@ export function MapInspector({ path }: { path: string }) {
             </div>
           )}
         </div>
-        <div className="flex flex-wrap items-center gap-3">
-          {selected && (
-            <select
-              aria-label="选择地图"
-              className="bg-background max-w-full min-w-0 rounded-lg border px-3 py-1.5 text-sm"
-              disabled={!!pinned}
-              value={selected.id}
-              onChange={(e) => setLastMap(maps.find((map) => map.id === e.target.value))}
-            >
-              {stale && <option value={selected.id}>{selected.config.name}（上次有效配置）</option>}
-              {hierarchy.map((map) => (
-                <option key={map.id} value={map.id}>
-                  {map.label} · {map.id}
-                </option>
-              ))}
-            </select>
-          )}
-        </div>
         {query.error && <p role="alert">{query.error.message}</p>}
         {query.data?.issues.map((issue) => (
           <p role="alert" key={issue.path}>
@@ -157,7 +139,10 @@ export function MapInspector({ path }: { path: string }) {
           </p>
         ))}
         {(stale || (query.error && selected)) && (
-          <p role="status">读取失败，画布保留上次有效配置。修正文件后可重新加载。</p>
+          <p role="status">
+            {selected.config.name}
+            （上次有效配置）：读取失败，画布保留上次有效配置。修正文件后可重新加载。
+          </p>
         )}
         {query.data && !selected && <p>模组的 maps 目录中没有可预览的地图。</p>}
         {selected && (
@@ -464,7 +449,10 @@ function MapSheet({
         if (mod && !e.shiftKey && e.key.toLowerCase() === "s") {
           e.preventDefault();
           if (canSave) void save();
-        } else if (mod && e.shiftKey && e.key.toLowerCase() === "z") {
+        } else if (
+          (mod && e.shiftKey && e.key.toLowerCase() === "z") ||
+          (e.ctrlKey && !e.shiftKey && e.key.toLowerCase() === "y")
+        ) {
           e.preventDefault();
           redo();
         } else if (mod && !e.shiftKey && e.key.toLowerCase() === "z") {
@@ -495,19 +483,16 @@ function MapSheet({
       <header className="flex flex-wrap items-center gap-2 border-b px-3 py-2">
         <div className="mr-auto min-w-0">
           <strong className="block truncate">{m.name}</strong>
-          <span className="text-muted-foreground block truncate text-xs">编辑中 · {path}</span>
+          <span className="text-muted-foreground block truncate text-xs">
+            {session ? `编辑中 · ${path}` : path}
+          </span>
         </div>
         {session ? (
           <>
             <span role="status" className="text-muted-foreground text-xs">
               {busy ? "正在保存…" : dirty ? "有未保存更改" : "已保存"}
             </span>
-            <Button
-              size="sm"
-              variant="ghost"
-              disabled={busy || (!dirty && !history.past.length)}
-              onClick={undo}
-            >
+            <Button size="sm" variant="ghost" disabled={busy || !dirty} onClick={undo}>
               <Undo2 />
               撤销
             </Button>

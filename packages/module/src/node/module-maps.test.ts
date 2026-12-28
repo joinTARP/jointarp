@@ -161,4 +161,59 @@ test("概览地图读取固定地点并校验关联场景", async () => {
   );
   const missing = await validateModule(root);
   assert.ok(missing.issues.some((issue) => /地点资料不存在/u.test(issue.message)));
+
+  await writeFile(
+    join(root, "maps/城镇.json"),
+    JSON.stringify({
+      ...base!.config,
+      type: "overview",
+      locations: [{ id: "酒馆", name: "酒馆", at: [150, 250], scene: "城镇" }],
+    }),
+  );
+  await assert.rejects(loadModuleMaps(root), /不能指向自身/u);
+
+  await writeFile(
+    join(root, "maps/世界.json"),
+    JSON.stringify({
+      ...base!.config,
+      type: "overview",
+      locations: [{ id: "城镇", name: "城镇", at: [150, 250], scene: "城镇" }],
+    }),
+  );
+  await writeFile(
+    join(root, "maps/城镇.json"),
+    JSON.stringify({
+      ...base!.config,
+      type: "overview",
+      locations: [{ id: "酒馆", name: "酒馆", at: [150, 250] }],
+    }),
+  );
+  await assert.rejects(loadModuleMaps(root), /不是场景地图/u);
+  await rm(join(root, "maps/世界.json"));
+
+  await writeFile(
+    join(root, "maps/非法场景.json"),
+    JSON.stringify({
+      ...base!.config,
+      type: "scene",
+      locations: [{ id: "酒馆", name: "酒馆", at: [150, 250] }],
+    }),
+  );
+  await assert.rejects(loadModuleMaps(root), /场景地图不能配置概览地点/u);
+  await rm(join(root, "maps/非法场景.json"));
+
+  await writeFile(
+    join(root, ".types/地点.fields.json"),
+    JSON.stringify({ fields: { discovered: { type: "text" } } }),
+  );
+  await writeFile(
+    join(root, "maps/城镇.json"),
+    JSON.stringify({
+      ...base!.config,
+      type: "overview",
+      locations: [{ id: "酒馆", name: "酒馆", at: [150, 250], document: "地点/集合点" }],
+    }),
+  );
+  const noBoolean = await validateModule(root);
+  assert.ok(noBoolean.issues.some((issue) => /未声明布尔字段 discovered/u.test(issue.message)));
 });

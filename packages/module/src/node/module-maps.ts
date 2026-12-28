@@ -1,12 +1,14 @@
 import { lstat, readFile, readdir } from "node:fs/promises";
 import { join } from "node:path";
 
+import { documentIdentity } from "../schema/document-path";
 import type { DocumentType } from "../schema/document-type";
 import {
   mapConfigSchema,
   mapDirectory,
   mapLineage,
   validateMapDestination,
+  validateOverviewLocationScene,
   type ModuleMap,
 } from "../schema/map";
 import { parseConfig } from "./config-file";
@@ -72,8 +74,8 @@ export async function loadModuleMapEntries(
       for (const link of map.config.connections)
         validateMapDestination(map.id, link, byId.get(link.map)?.config);
       for (const location of map.config.locations)
-        if (location.scene && !byId.has(location.scene))
-          throw new Error(`概览地点关联的场景地图不存在：${location.scene}`);
+        if (location.scene)
+          validateOverviewLocationScene(map.id, location, byId.get(location.scene)?.config);
       mapLineage(map.id, (id) => {
         const entry = byId.get(id);
         if (!entry) throw new Error(`上级地图不存在或无效：${id}`);
@@ -102,12 +104,12 @@ export async function validateModuleMapReferences(
   root: string,
   maps: readonly ModuleMap[],
   documents: readonly { path: string; docType?: string; valid: boolean }[],
-  types: readonly Pick<DocumentType, "id" | "name">[] = [],
+  types: readonly Pick<DocumentType, "id" | "name" | "fields">[] = [],
 ): Promise<ModuleMapIssue[]> {
   const issues: ModuleMapIssue[] = [];
   const typeById = new Map(types.map((type) => [type.id, type]));
   const byIdentity = new Map(
-    documents.map((document) => [document.path.replace(/\.(json|toml|md)$/iu, ""), document]),
+    documents.map((document) => [documentIdentity(document.path), document]),
   );
   for (const map of maps) {
     for (const item of [...map.config.tokens, ...map.config.regions])
@@ -116,15 +118,24 @@ export async function validateModuleMapReferences(
     for (const location of map.config.locations) {
       if (!location.document) continue;
       const document = byIdentity.get(location.document);
+      const locationType = typeById.get(document?.docType ?? "");
       if (!document?.valid)
         issues.push({
           path: map.path,
           message: `${location.id} 关联的地点资料不存在：${location.document}`,
         });
-      else if (document.docType !== "地点" && typeById.get(document.docType ?? "")?.name !== "地点")
+      else if (document.docType !== "地点" && locationType?.name !== "地点")
         issues.push({
           path: map.path,
           message: `${location.id} 关联的资料不是地点文档：${location.document}`,
+        });
+      else if (
+        locationType &&
+        !locationType.fields.some((field) => field.key === "discovered" && field.type === "boolean")
+      )
+        issues.push({
+          path: map.path,
+          message: `${location.id} 关联的地点类型未声明布尔字段 discovered：${location.document}`,
         });
     }
     const image = map.config.image.replaceAll("\\", "/");

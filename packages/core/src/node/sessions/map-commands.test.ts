@@ -184,17 +184,41 @@ test("概览地图只能提交固定地点，并在主持确认后移动到地�
         tokens: [],
         locations: [
           {
-            id: "酒馆",
-            name: "酒馆",
+            id: "tavern",
+            name: "老酒馆",
             at: [650, 250],
             document: "地点/集合点",
             scene: "测试场景",
           },
-          { id: "教堂", name: "教堂", at: [850, 450] },
+          { id: "church", name: "旧教堂", at: [850, 450] },
         ],
       }),
     );
   });
+  await updateMap(db, {
+    action: "place",
+    map: "城镇",
+    label: "镇长",
+    at: { x: 42.5, y: 22.5 },
+  });
+  await updateMap(db, { action: "known", map: "城镇", known: true });
+  const withoutPartyMap = readMap(db, "城镇") as ReturnType<typeof readMap> & Record<string, any>;
+  assert.equal(withoutPartyMap.tokens.find((token: any) => token.id === "镇长").visible, true);
+  assert.deepEqual(
+    withoutPartyMap.locations.map((location: any) => [
+      location.id,
+      location.name,
+      location.at,
+      location.document,
+      location.visible,
+      location.scene,
+    ]),
+    [
+      ["tavern", "老酒馆", [32.5, 12.5], "地点/集合点", false, "测试场景"],
+      ["church", "旧教堂", [42.5, 22.5], undefined, true, undefined],
+    ],
+  );
+
   await updateMap(db, {
     action: "place",
     map: "城镇",
@@ -204,10 +228,17 @@ test("概览地图只能提交固定地点，并在主持确认后移动到地�
   const map = readMap(db, "城镇") as ReturnType<typeof readMap> & Record<string, any>;
   assert.equal(map.type, "overview");
   assert.deepEqual(
-    map.locations.map((location: any) => [location.id, location.name, location.at, location.scene]),
+    map.locations.map((location: any) => [
+      location.id,
+      location.name,
+      location.at,
+      location.document,
+      location.visible,
+      location.scene,
+    ]),
     [
-      ["酒馆", "酒馆", [32.5, 12.5], "测试场景"],
-      ["教堂", "教堂", [42.5, 22.5], undefined],
+      ["tavern", "老酒馆", [32.5, 12.5], "地点/集合点", false, "测试场景"],
+      ["church", "旧教堂", [42.5, 22.5], undefined, true, undefined],
     ],
   );
 
@@ -216,7 +247,7 @@ test("概览地图只能提交固定地点，并在主持确认后移动到地�
       prepareMovement(db, player, {
         token: "角色/旅人",
         map: "城镇",
-        location: "酒馆",
+        location: "tavern",
       }),
     /没有可见地点/,
   );
@@ -225,18 +256,25 @@ test("概览地图只能提交固定地点，并在主持确认后移动到地�
     join(gameDirectoryForDatabase(db), "地点/集合点.json"),
     JSON.stringify({ $overlay: 1, values: { discovered: true }, removed: [] }),
   );
+  const revealedMap = readMap(db, "城镇") as ReturnType<typeof readMap> & Record<string, any>;
+  assert.equal(revealedMap.locations.find((item: any) => item.id === "tavern").visible, true);
 
   const intent = prepareMovement(db, player, {
     token: "角色/旅人",
     map: "城镇",
-    location: "酒馆",
+    location: "tavern",
   });
-  assert.equal("location" in intent && intent.location, "酒馆");
+  assert.equal("location" in intent && intent.location, "tavern");
+  assert.equal("locationName" in intent && intent.locationName, "老酒馆");
   assert.equal("waypoints" in intent, false);
   assert.equal(intent.length, null);
-  assert.match(movementPrompt(db, randomUUID(), intent), /前往固定地点「酒馆」/);
 
   const messageId = randomUUID();
+  const prompt = movementPrompt(db, messageId, intent);
+  assert.match(prompt, /前往固定地点「老酒馆」/);
+  assert.match(prompt, /map_move/);
+  assert.match(prompt, new RegExp(`intent: "${messageId}"`));
+
   const message: ChatMessage = {
     id: messageId,
     sequence: 1,
@@ -246,7 +284,7 @@ test("概览地图只能提交固定地点，并在主持确认后移动到地�
     revision: 0,
     kind: "message",
     author: { kind: "player", id: player, label: "玩家" },
-    text: "去酒馆",
+    text: "去老酒馆",
     intent: "action",
     mentions: [],
     movement: intent,
@@ -256,9 +294,15 @@ test("概览地图只能提交固定地点，并在主持确认后移动到地�
   );
   const moved = await moveToken(db, { intent: messageId });
   assert.deepEqual(moved.at, [32.5, 12.5]);
-  assert.equal("location" in moved && moved.location, "酒馆");
+  assert.equal("location" in moved && moved.location, "tavern");
+  assert.equal("locationName" in moved && moved.locationName, "老酒馆");
+  assert.equal(readMapState(db).intents[messageId]?.progress, 1);
   assert.equal(readMapState(db).tokens["角色/旅人"]!.map, "城镇");
   assert.deepEqual(readMapState(db).tokens["角色/旅人"]!.at, [650, 250]);
+  await assert.rejects(
+    moveToken(db, { token: "角色/旅人", to: { x: 42.5, y: 22.5 } }),
+    /概览地图不支持自由坐标寻路/,
+  );
   assert.throws(
     () =>
       prepareMovement(db, player, {

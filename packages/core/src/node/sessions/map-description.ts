@@ -105,7 +105,7 @@ export function movementPrompt(
       location?.scene
         ? `该地点关联场景地图「${location.scene}」，是否进入及实际入口由主持裁定。`
         : "",
-      `意图只是计划，按规则与情境裁定实际结果；确认抵达后使用 map_update place 将标记放到该地点，或按剧情处理途中中断。`,
+      `意图只是计划，按规则与情境裁定实际结果；确认抵达后用 map_move（intent: "${messageId}"）执行并标记该意图完成；若途中中断、改位或需跨图进入关联场景，再结合 map_update 处理。`,
     ]
       .filter(Boolean)
       .join("");

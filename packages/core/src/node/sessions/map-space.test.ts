@@ -195,6 +195,24 @@ test("已知概览地图投影固定地点并显示整张公开地图", async ()
   assert.deepEqual(discovered!.locations, [
     { id: "酒馆", name: "酒馆", at: [650, 250], scene: map.id },
   ]);
+
+  // 队伍不在概览图上，只要 known: true 仍整图可见且非隐藏标记可见。
+  delete state.tokens.旅人;
+  const [withoutParty] = projectMapSection([overview], state, party, new Set(), [
+    { path: "地点/集合点.json", values: { discovered: true } },
+  ]).maps;
+  assert.deepEqual(withoutParty!.visible, [
+    [
+      [0, 0],
+      [overview.config.width, 0],
+      [overview.config.width, overview.config.height],
+      [0, overview.config.height],
+    ],
+  ]);
+  assert.ok(withoutParty!.tokens.some((token) => token.id === "远处标记"));
+  assert.deepEqual(withoutParty!.locations, [
+    { id: "酒馆", name: "酒馆", at: [650, 250], scene: map.id },
+  ]);
 });
 
 test("寻路绕开墙与关闭的门，路线分析给出区域、门、未探索区域与经过的标记", async () => {

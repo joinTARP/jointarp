@@ -181,3 +181,48 @@ for (const ext of ["json", "toml"])
       await rm(root, { recursive: true, force: true });
     }
   });
+
+test("保存概览地图时校验关联场景存在且为 scene 且不指向自身", async () => {
+  const root = await mkdtemp(join(tmpdir(), "map-overview-save-"));
+  try {
+    await mkdir(join(root, "maps"));
+    const base = {
+      name: "概览",
+      image: "a.png",
+      width: 100,
+      height: 100,
+      grid: { type: "none", pixelsPerUnit: 1, unit: "米" },
+    };
+    const write = async (file: string, config: unknown) =>
+      writeFile(join(root, file), JSON.stringify(config));
+    await write("maps/场景.json", { ...base, name: "场景", type: "scene" });
+    await write("maps/另一概览.json", { ...base, name: "另一概览", type: "overview" });
+
+    const overview = "maps/概览.json";
+    await write(overview, {
+      ...base,
+      type: "overview",
+      locations: [{ id: "tavern", name: "酒馆", at: [10, 20], scene: "场景" }],
+    });
+    saveMapEdit(root, overview, openMapEdit(root, overview).revision, [
+      { kind: "parent", parent: null },
+    ]);
+
+    for (const [scene, pattern] of [
+      ["不存在", "不存在"],
+      ["另一概览", "不是场景地图"],
+      ["概览", "不能指向自身"],
+    ] as const) {
+      await write(overview, {
+        ...base,
+        type: "overview",
+        locations: [{ id: "tavern", name: "酒馆", at: [10, 20], scene }],
+      });
+      expect(() => saveMapEdit(root, overview, openMapEdit(root, overview).revision, [])).toThrow(
+        pattern,
+      );
+    }
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});

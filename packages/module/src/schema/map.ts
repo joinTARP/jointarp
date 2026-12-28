@@ -190,6 +190,12 @@ export const mapConfigSchema = z
           message: "出发起点不存在",
         });
     });
+    if (map.type === "scene" && map.locations.length > 0)
+      context.addIssue({
+        code: "custom",
+        path: ["locations"],
+        message: "场景地图不能配置概览地点 locations",
+      });
     map.locations.forEach((location, index) => {
       unique(location.id, ["locations", index, "id"]);
       inside(location.at, ["locations", index, "at"]);
@@ -230,6 +236,19 @@ export function validateMapDestination(source: string, link: MapConnection, targ
   if (source === link.map) throw new Error("跨图连接的两端必须在不同地图");
   if (!target?.starts.some((start) => start.id === link.to))
     throw new Error(`找不到目标地图或起点：${link.map} / ${link.to}`);
+}
+
+export function validateOverviewLocationScene(
+  source: string,
+  location: MapLocation,
+  target?: MapConfig,
+) {
+  if (!location.scene) return;
+  if (source === location.scene)
+    throw new Error(`概览地点「${location.id}」关联的场景地图不能指向自身：${location.scene}`);
+  if (!target) throw new Error(`概览地点关联的场景地图不存在：${location.scene}`);
+  if (target.type !== "scene")
+    throw new Error(`概览地点「${location.id}」关联的地图不是场景地图：${location.scene}`);
 }
 
 /** 双向连接只需在一端配置。 */

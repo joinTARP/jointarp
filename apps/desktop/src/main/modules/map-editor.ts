@@ -8,6 +8,7 @@ import {
   mapConfigSchema,
   mapLineage,
   validateMapDestination,
+  validateOverviewLocationScene,
   type MapConfig,
 } from "@jointarp/module/map";
 import { parseConfig } from "@jointarp/module/node/config-file";
@@ -231,6 +232,16 @@ export function saveMapEdit(root: string, path: string, expected: string, edits:
     const id = path.slice(5).replace(/\.(json|toml)$/iu, "");
     for (const link of config.connections)
       validateMapDestination(id, link, referencedMap(root, link.map));
+  }
+  if (config.type === "overview" && config.locations.some((item) => item.scene)) {
+    const current = path.slice(5).replace(/\.(json|toml)$/iu, "");
+    for (const location of config.locations)
+      if (location.scene)
+        validateOverviewLocationScene(
+          current,
+          location,
+          location.scene === current ? config : referencedMap(root, location.scene),
+        );
   }
   if (!isDeepStrictEqual(config, mapConfigSchema.parse(parseConfig(source, path))))
     throw new Error("写入校验失败");
