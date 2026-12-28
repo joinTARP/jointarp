@@ -223,6 +223,7 @@ export const mapSides = Object.keys(sideVectors) as MapSide[];
 
 export type MapAnchor =
   | { readonly start: string }
+  | { readonly location: string }
   | { readonly region: string; readonly side?: MapSide }
   | { readonly near: string; readonly side?: MapSide }
   | { readonly point: Point };
@@ -304,6 +305,13 @@ export function resolveAnchor(
       !firstBlocked([entry.at, at], movementBlockers(map, room))
       ? at
       : [...entry.at];
+  }
+  if ("location" in anchor) {
+    const entry =
+      map.config.locations.find((item) => item.id === anchor.location) ??
+      map.config.locations.find((item) => item.name === anchor.location);
+    if (!entry) throw new Error(`地图「${map.config.name}」没有地点「${anchor.location}」`);
+    return [...entry.at];
   }
   if ("point" in anchor) return snapInside(fromUnits(grid, anchor.point));
   if ("region" in anchor) {

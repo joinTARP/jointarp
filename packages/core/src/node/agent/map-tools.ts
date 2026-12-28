@@ -18,6 +18,7 @@ const side = Type.Union(
 const anchor = Type.Union(
   [
     Type.Object({ start: Type.String({ description: "起点 id 或名称" }) }),
+    Type.Object({ location: Type.String({ description: "概览地点 id 或名称" }) }),
     Type.Object({
       region: Type.String({ description: "区域 id 或名称" }),
       side: Type.Optional(side),
@@ -25,7 +26,9 @@ const anchor = Type.Union(
     Type.Object({ near: Type.String({ description: "相邻的标记 id" }), side: Type.Optional(side) }),
     Type.Object({ x: Type.Number(), y: Type.Number() }),
   ],
-  { description: "位置：起点、区域方位、标记旁边，或距离单位坐标（原点在左上角，y 向下）" },
+  {
+    description: "位置：起点、概览地点、区域方位、标记旁边，或距离单位坐标（原点在左上角，y 向下）",
+  },
 );
 const flags = {
   label: Type.Optional(Type.String({ description: "显示名称" })),
@@ -82,7 +85,7 @@ export function createMapTools(
       label: "更新地图",
       executionMode: "sequential",
       description:
-        "维护地图状态。traverse 用于主持确认一批标记通过一个出入口。先 map_read 查看 exits，再传当前 map、出发起点 from、目标地图 target、抵达起点 to 和实际通过的 tokens。平台检查到出发口的路线，任一标记无法通过则整组留在原图。place 放置或瞬移标记（可跨地图）：document 为角色或其他游戏文档，同一文档未指定 token 时移动已有标记，需要多个副本时指定新的 token；纯物件用 label。队伍角色放入地图后玩家即可看到该地图。remove 移除标记；set 修改标记属性；door 开关门，打开秘门同时揭示；reveal/conceal 揭示或重新隐藏秘门；known 设置地图是否对玩家可见。玩家看到的地图只包含队伍视野、已探索区域和视野内未隐藏的标记。地图与模组位置字段互不同步，需要时另行更新文档。",
+        "维护地图状态。traverse 用于主持确认一批标记通过一个出入口。先 map_read 查看 exits，再传当前 map、出发起点 from、目标地图 target、抵达起点 to 和实际通过的 tokens。平台检查到出发口的路线，任一标记无法通过则整组留在原图。place 放置或瞬移标记（可跨地图，概览图可直接用 location 锚点放到固定地点）：document 为角色或其他游戏文档，同一文档未指定 token 时移动已有标记，需要多个副本时指定新的 token；纯物件用 label。队伍角色放入地图后玩家即可看到该地图。remove 移除标记；set 修改标记属性；door 开关门，打开秘门同时揭示；reveal/conceal 揭示或重新隐藏秘门；known 设置地图是否对玩家可见；cancel_intent 用于裁定角色未出发、行动失败或中途取消时结案指定移动意图。玩家看到的地图只包含队伍视野、已探索区域和视野内未隐藏的标记。地图与模组位置字段互不同步，需要时另行更新文档。",
       parameters: Type.Union([
         Type.Object({
           action: Type.Literal("place"),
@@ -111,6 +114,11 @@ export function createMapTools(
         Type.Object({ action: Type.Literal("reveal"), map: Type.String(), door: Type.String() }),
         Type.Object({ action: Type.Literal("conceal"), map: Type.String(), door: Type.String() }),
         Type.Object({ action: Type.Literal("known"), map: Type.String(), known: Type.Boolean() }),
+        Type.Object({
+          action: Type.Literal("cancel_intent"),
+          intent: Type.String({ description: "携带移动意图的消息 id" }),
+          reason: Type.Optional(Type.String({ description: "取消或未执行的原因" })),
+        }),
       ]),
       execute: async (_id, params) => {
         signal.throwIfAborted();

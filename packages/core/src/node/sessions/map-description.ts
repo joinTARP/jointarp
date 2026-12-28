@@ -105,7 +105,7 @@ export function movementPrompt(
       location?.scene
         ? `该地点关联场景地图「${location.scene}」，是否进入及实际入口由主持裁定。`
         : "",
-      `意图只是计划，按规则与情境裁定实际结果；确认抵达后用 map_move（intent: "${messageId}"）执行并标记该意图完成；若途中中断、改位或需跨图进入关联场景，再结合 map_update 处理。`,
+      `意图只是计划，按规则与情境裁定实际结果；确认抵达后用 map_move（intent: "${messageId}"）执行并标记该意图完成；若裁定角色未出发、行动失败或中途取消，可用 map_update（action: "cancel_intent", intent: "${messageId}"）结案该意图；若需改位或跨图进入关联场景，再结合 map_update 处理。`,
     ]
       .filter(Boolean)
       .join("");
@@ -157,7 +157,7 @@ export function movementPrompt(
     events.length ? `途经：${events.join("；")}。` : "",
     problems.length ? `需注意：${problems.join("；")}。` : "",
     moved ? `该标记提交后已移动到 ${place(map, token.at)}。` : "",
-    `意图只是计划，按规则与情境裁定实际结果；确认后用 map_move（intent: "${messageId}"）沿路线执行，或改为指定位置。`,
+    `意图只是计划，按规则与情境裁定实际结果；确认后用 map_move（intent: "${messageId}"）沿路线执行，或改为指定位置；若裁定角色未出发、行动失败或中途取消，可用 map_update（action: "cancel_intent", intent: "${messageId}"）结案该意图。`,
   ]
     .filter(Boolean)
     .join("");

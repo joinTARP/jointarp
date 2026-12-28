@@ -88,6 +88,20 @@ export async function loadModuleMapEntries(
       });
     }
   }
+  let defaultStartOwner: string | undefined;
+  for (const map of maps) {
+    for (const start of map.config.starts) {
+      if (!start.default) continue;
+      if (defaultStartOwner) {
+        issues.push({
+          path: map.path,
+          message: `全模组只能有一个默认开局起点 default: true（已在「${defaultStartOwner}」中设置）`,
+        });
+      } else {
+        defaultStartOwner = `${map.id}/${start.id}`;
+      }
+    }
+  }
   return { maps, issues };
 }
 

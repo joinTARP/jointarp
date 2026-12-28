@@ -20,8 +20,8 @@ export function MovementCard({
   submitted: boolean;
 }) {
   const model = useRoomMaps(roomId);
-  const progress = model.intents[messageId];
-  const pending = submitted && progress === undefined;
+  const intentState = model.intents[messageId];
+  const pending = submitted && intentState === undefined;
   useEffect(() => {
     if (!pending || !("waypoints" in intent)) return;
     mapUi.showRoute(roomId, {
@@ -40,13 +40,25 @@ export function MovementCard({
   const name = token ? model.tokenName(token) : intent.token.split("/").at(-1);
   const status = !submitted
     ? "已改为聊天，未提交"
-    : progress === undefined
+    : intentState === undefined
       ? "等待主持裁定"
-      : "location" in intent
-        ? "已抵达或由主持处理"
-        : intent.length === null
-          ? `已走 ${progress} ${intent.unit}`
-          : `已走 ${progress} / ${intent.length} ${intent.unit}`;
+      : intentState.status === "cancelled"
+        ? intentState.progress > 0 && !("location" in intent)
+          ? `已走 ${intentState.progress}${intent.length === null ? "" : ` / ${intent.length}`} ${intent.unit} · 已中止${intentState.reason ? ` · ${intentState.reason}` : ""}`
+          : intentState.reason
+            ? `未执行 · ${intentState.reason}`
+            : "已取消"
+        : intentState.status === "completed"
+          ? "location" in intent
+            ? "已抵达"
+            : intent.length === null
+              ? `已抵达（共 ${intentState.progress} ${intent.unit}）`
+              : `已走 ${intentState.progress} / ${intent.length} ${intent.unit}`
+          : "location" in intent
+            ? "进行中"
+            : intent.length === null
+              ? `进行中 · 已走 ${intentState.progress} ${intent.unit}`
+              : `进行中 · 已走 ${intentState.progress} / ${intent.length} ${intent.unit}`;
   return (
     <button
       type="button"

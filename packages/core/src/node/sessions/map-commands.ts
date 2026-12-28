@@ -42,7 +42,13 @@ import {
   visibleTokens,
   type MapAnchor,
 } from "./map-space";
-import { readMapState, writeMapState, type MapState, type MapTokenState } from "./map-state";
+import {
+  readMapState,
+  recordIntent,
+  writeMapState,
+  type MapState,
+  type MapTokenState,
+} from "./map-state";
 import { gameDirectoryForDatabase } from "./session-paths";
 import { withStateLock } from "./state-lock";
 
@@ -50,6 +56,7 @@ const id = z.string().trim().min(1).max(200);
 const side = z.enum(mapSides as [string, ...string[]]);
 export const mapAnchorSchema = z.union([
   z.strictObject({ start: id }),
+  z.strictObject({ location: id }),
   z.strictObject({ region: id, side: side.optional() }),
   z.strictObject({ near: id, side: side.optional() }),
   z.strictObject({ x: z.number().finite(), y: z.number().finite() }),
@@ -99,6 +106,11 @@ export const mapUpdateSchema = z.discriminatedUnion("action", [
   z.strictObject({ action: z.literal("reveal"), map: id, door: id }),
   z.strictObject({ action: z.literal("conceal"), map: id, door: id }),
   z.strictObject({ action: z.literal("known"), map: id, known: z.boolean() }),
+  z.strictObject({
+    action: z.literal("cancel_intent"),
+    intent: z.string().uuid(),
+    reason: z.string().trim().min(1).max(200).optional(),
+  }),
 ]);
 
 function findMap(db: SessionDatabase, mapId: string): ModuleMap {
@@ -287,7 +299,7 @@ export async function moveToken(db: SessionDatabase, raw: unknown, signal?: Abor
       if (!location) throw new Error(`地图「${map.config.name}」没有地点「${intent.location}」`);
       const before = visibleSet(map, state, party);
       token.at = [...location.at];
-      state.intents[input.intent!] = { progress: 1 };
+      recordIntent(state, input.intent!, { status: "completed", progress: 1 });
       const after = visibleSet(map, state, party);
       const names = tokenNames(db, state);
       return {
@@ -352,10 +364,12 @@ export async function moveToken(db: SessionDatabase, raw: unknown, signal?: Abor
     const final = walked.at(-1)!;
     token.at = [round(final[0], 2), round(final[1], 2)];
     exploreAlong(map, state, party, tokenId, walked);
+    const remaining = round(measure.total - stop);
     if (input.intent)
-      state.intents[input.intent] = {
+      recordIntent(state, input.intent, {
+        status: remaining === 0 ? "completed" : "moving",
         progress: round((state.intents[input.intent]?.progress ?? 0) + stop),
-      };
+      });
     const after = visibleSet(map, state, party);
     const names = tokenNames(db, state);
     return {
@@ -363,7 +377,7 @@ export async function moveToken(db: SessionDatabase, raw: unknown, signal?: Abor
       at: units(map, token.at),
       regions: regionsAt(map, token.at).map(regionLabel),
       moved: round(stop),
-      remaining: round(measure.total - stop),
+      remaining,
       ...(stoppedBy ? { stoppedBy } : {}),
       ...(stop < measure.total ? { destination: units(map, destination) } : {}),
       entered: route.events
@@ -385,13 +399,26 @@ function newTokenId(state: MapState, base: string) {
 }
 
 /**
- * 只有一张地图且只有一个起点时，把尚未入图的队伍角色放到该起点。
- * 多人时第一个在起点，其余依次站在旁边。多张地图或多个起点仍由主持放置。
+ * 优先把尚未入图的队伍角色放到全模组标记了 default: true 的起点；
+ * 若无默认起点，则仅在只有一张地图且只有一个起点时自动落位。
+ * 多人时第一个在起点，其余依次站在旁边。其余情况仍由主持放置。
  */
 export async function seatPartyAtStart(db: SessionDatabase): Promise<void> {
   const maps = frozenModule(db).maps;
-  const map = maps.length === 1 ? maps[0] : undefined;
-  const start = map?.config.starts.length === 1 ? map.config.starts[0] : undefined;
+  let map: ModuleMap | undefined;
+  let start: ModuleMap["config"]["starts"][number] | undefined;
+  for (const candidate of maps) {
+    const preferred = candidate.config.starts.find((item) => item.default);
+    if (preferred) {
+      map = candidate;
+      start = preferred;
+      break;
+    }
+  }
+  if (!map || !start) {
+    map = maps.length === 1 ? maps[0] : undefined;
+    start = map?.config.starts.length === 1 ? map.config.starts[0] : undefined;
+  }
   if (!map || !start) return;
   await withStateLock(gameDirectoryForDatabase(db), async () => {
     assertGameWritable(db);
@@ -570,6 +597,17 @@ export async function updateMap(db: SessionDatabase, raw: unknown, signal?: Abor
         const map = findMap(db, input.map);
         state.maps[map.id]!.known = input.known;
         return { map: map.id, known: input.known };
+      }
+      case "cancel_intent": {
+        intentOf(db, input.intent);
+        const existing = state.intents[input.intent];
+        const entry = {
+          status: "cancelled" as const,
+          progress: existing?.progress ?? 0,
+          ...(input.reason ? { reason: input.reason } : {}),
+        };
+        recordIntent(state, input.intent, entry);
+        return { intent: input.intent, ...entry };
       }
     }
   });

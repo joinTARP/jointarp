@@ -12,7 +12,7 @@ import { moveToken, readMap, seatPartyAtStart, updateMap } from "./map-commands"
 import { mapPositionPrompt, movementPrompt } from "./map-description";
 import { prepareMovement } from "./map-intent";
 import { projectMapSection } from "./map-projection";
-import { initialMapState, readMapState } from "./map-state";
+import { initialMapState, MAX_MAP_INTENTS, readMapState, recordIntent } from "./map-state";
 import { updateAdventure } from "./room-storage";
 import { gameDirectoryForDatabase } from "./session-paths";
 import { createSession, openSessionDatabase } from "./session-store";
@@ -154,7 +154,10 @@ test("移动意图只允许本人角色且不能穿墙，主持说明标注区�
   const stopped = await moveToken(db, { intent: messageId });
   assert.equal(stopped.stoppedBy, "门 中门 关闭");
   assert.deepEqual(stopped.at, [22.5, 12.5]);
-  assert.equal(readMapState(db).intents[messageId]?.progress, stopped.moved);
+  assert.deepEqual(readMapState(db).intents[messageId], {
+    status: "moving",
+    progress: stopped.moved,
+  });
 
   await updateMap(db, { action: "door", map: "测试场景", door: "中门", open: true });
   const moved = await moveToken(db, { token: "角色/旅人", to: { near: "守望者", side: "west" } });
@@ -345,9 +348,41 @@ test("概览地图只能提交固定地点，并在主持确认后移动到地�
   assert.deepEqual(moved.at, [32.5, 12.5]);
   assert.equal("location" in moved && moved.location, "tavern");
   assert.equal("locationName" in moved && moved.locationName, "老酒馆");
-  assert.equal(readMapState(db).intents[messageId]?.progress, 1);
+  assert.deepEqual(readMapState(db).intents[messageId], { status: "completed", progress: 1 });
   assert.equal(readMapState(db).tokens["角色/旅人"]!.map, "城镇");
   assert.deepEqual(readMapState(db).tokens["角色/旅人"]!.at, [650, 250]);
+  const projected = projectMapSection(
+    await loadModuleMaps(join(gameDirectoryForDatabase(db), "module")),
+    readMapState(db),
+    new Map(),
+  );
+  assert.deepEqual(projected.intents[messageId], { status: "completed", progress: 1 });
+
+  // map_update place 支持 location 锚点（按 id 与 name 均支持，不存在时报错）
+  const placedById = await updateMap(db, {
+    action: "place",
+    map: "城镇",
+    document: "角色/旅人",
+    at: { location: "church" },
+  });
+  assert.deepEqual(placedById.at, [42.5, 22.5]);
+  const placedByName = await updateMap(db, {
+    action: "place",
+    map: "城镇",
+    document: "角色/旅人",
+    at: { location: "老酒馆" },
+  });
+  assert.deepEqual(placedByName.at, [32.5, 12.5]);
+  await assert.rejects(
+    updateMap(db, {
+      action: "place",
+      map: "城镇",
+      document: "角色/旅人",
+      at: { location: "不存在的地点" },
+    }),
+    /地图「城镇概览」没有地点「不存在的地点」/,
+  );
+
   await assert.rejects(
     moveToken(db, { token: "角色/旅人", to: { x: 42.5, y: 22.5 } }),
     /概览地图不支持自由坐标寻路/,
@@ -401,7 +436,7 @@ test("移动意图经过关闭的门中断后，开门可用同一意图恢复�
   assert.equal(stopped.moved, 15);
   assert.equal(stopped.remaining, 10);
   assert.deepEqual(readMapState(db).tokens["角色/旅人"]?.at, [450, 250]);
-  assert.equal(readMapState(db).intents[messageId]?.progress, 15);
+  assert.deepEqual(readMapState(db).intents[messageId], { status: "moving", progress: 15 });
 
   await updateMap(db, { action: "door", map: "测试场景", door: "中门", open: true });
   const resumed = await moveToken(db, { intent: messageId });
@@ -412,7 +447,7 @@ test("移动意图经过关闭的门中断后，开门可用同一意图恢复�
   assert.deepEqual(resumed.overlapping, ["守望者[守望者]"]);
   assert.deepEqual(resumed.regions, ["东室"]);
   assert.deepEqual(readMapState(db).tokens["角色/旅人"]?.at, [650, 250]);
-  assert.equal(readMapState(db).intents[messageId]?.progress, 25);
+  assert.deepEqual(readMapState(db).intents[messageId], { status: "completed", progress: 25 });
   const explored = readMap(db, "测试场景") as ReturnType<typeof readMap> & Record<string, any>;
   assert.ok(explored.regions.find((region: any) => region.id === "东室").explored > 0);
 });
@@ -516,4 +551,126 @@ test("主持通过配对楼梯，受阻整组回滚，分队保留位置，单�
   const group = readMapState(db);
   assert.equal(group.tokens["同伴"]!.map, "二楼");
   assert.notDeepEqual(group.tokens["同伴"]!.at, group.tokens[hero]!.at);
+});
+
+test("cancel_intent 结案移动意图并保留已有进度与可选原因，拒绝无意图消息", async () => {
+  const { db, roomId } = await room();
+  await updateMap(db, {
+    action: "place",
+    map: "测试场景",
+    document: "角色/旅人",
+    at: { start: "入口" },
+  });
+  const intent = prepareMovement(db, player, {
+    token: "角色/旅人",
+    map: "测试场景",
+    waypoints: [[650, 250]],
+  });
+  const insertMessage = (id: string, movement?: typeof intent) => {
+    const message: ChatMessage = {
+      id,
+      sequence: 1,
+      roomId,
+      createdAt: new Date().toISOString(),
+      status: "complete",
+      revision: 0,
+      kind: "message",
+      author: { kind: "player", id: player, label: "玩家" },
+      text: "出发",
+      intent: "action",
+      mentions: [],
+      ...(movement ? { movement } : {}),
+    };
+    db.run(db.query.insertInto("chat_messages").values({ id, data: JSON.stringify(message) }));
+  };
+
+  const noIntentId = randomUUID();
+  insertMessage(noIntentId);
+  await assert.rejects(
+    updateMap(db, { action: "cancel_intent", intent: noIntentId }),
+    /没有移动意图/,
+  );
+
+  // 未出发直接取消（不传 reason）
+  const unstartedId = randomUUID();
+  insertMessage(unstartedId, intent);
+  const cancelled = await updateMap(db, { action: "cancel_intent", intent: unstartedId });
+  assert.deepEqual(cancelled, { intent: unstartedId, status: "cancelled", progress: 0 });
+  assert.deepEqual(readMapState(db).intents[unstartedId], { status: "cancelled", progress: 0 });
+
+  // 场景移动中断后取消（传 reason，保留累计 progress）
+  const partialId = randomUUID();
+  insertMessage(partialId, intent);
+  await moveToken(db, { intent: partialId, until: 100 });
+  assert.deepEqual(readMapState(db).intents[partialId], { status: "moving", progress: 15 });
+  const aborted = await updateMap(db, {
+    action: "cancel_intent",
+    intent: partialId,
+    reason: "被伏兵截停",
+  });
+  assert.deepEqual(aborted, {
+    intent: partialId,
+    status: "cancelled",
+    progress: 15,
+    reason: "被伏兵截停",
+  });
+  assert.deepEqual(readMapState(db).intents[partialId], {
+    status: "cancelled",
+    progress: 15,
+    reason: "被伏兵截停",
+  });
+  const section = projectMapSection(
+    await loadModuleMaps(join(gameDirectoryForDatabase(db), "module")),
+    readMapState(db),
+    new Map(),
+  );
+  assert.deepEqual(section.intents[partialId], {
+    status: "cancelled",
+    progress: 15,
+    reason: "被伏兵截停",
+  });
+});
+
+test("recordIntent 刷新插入顺序并按上限淘汰最早的意图记录", () => {
+  const state = initialMapState([]);
+  const ids = Array.from({ length: MAX_MAP_INTENTS + 2 }, () => randomUUID());
+  for (let i = 0; i < MAX_MAP_INTENTS; i++)
+    recordIntent(state, ids[i]!, { status: "completed", progress: i });
+  assert.equal(Object.keys(state.intents).length, MAX_MAP_INTENTS);
+
+  // 刷新第一条的插入顺序，新增条目应淘汰原本的第二条（ids[1]）
+  recordIntent(state, ids[0]!, { status: "completed", progress: 999 });
+  recordIntent(state, ids[MAX_MAP_INTENTS]!, { status: "moving", progress: 5 });
+  assert.equal(Object.keys(state.intents).length, MAX_MAP_INTENTS);
+  assert.equal(state.intents[ids[1]!], undefined);
+  assert.deepEqual(state.intents[ids[0]!], { status: "completed", progress: 999 });
+  assert.deepEqual(state.intents[ids[MAX_MAP_INTENTS]!], { status: "moving", progress: 5 });
+
+  recordIntent(state, ids[MAX_MAP_INTENTS + 1]!, { status: "cancelled", progress: 0 });
+  assert.equal(Object.keys(state.intents).length, MAX_MAP_INTENTS);
+  assert.equal(state.intents[ids[2]!], undefined);
+});
+
+test("多图模组配置 default: true 起点时自动落位到该起点", async () => {
+  const { db } = await room(async (root) => {
+    const [base] = await loadModuleMaps(root);
+    await writeFile(
+      join(root, "maps/二图.json"),
+      JSON.stringify({
+        ...base!.config,
+        name: "二图",
+        tokens: [],
+        starts: [
+          { id: "侧门", name: "侧门", at: [150, 150] },
+          { id: "主入口", name: "主入口", at: [250, 250], default: true },
+        ],
+      }),
+    );
+  });
+  await seatPartyAtStart(db);
+  const state = readMapState(db);
+  assert.equal(state.maps["二图"]!.known, true);
+  assert.equal(state.maps["测试场景"]!.known, false);
+  assert.equal(state.tokens["角色/旅人"]?.map, "二图");
+  assert.deepEqual(state.tokens["角色/旅人"]?.at, [250, 250]);
 });

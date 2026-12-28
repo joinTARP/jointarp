@@ -76,6 +76,8 @@ export const mapStartSchema = z
     id: mapIdSchema,
     name: z.string().trim().min(1).max(40),
     at: mapPointSchema,
+    /** 是否为模组默认开局起点；全模组最多一个。 */
+    default: z.boolean().optional(),
   })
   .strict();
 

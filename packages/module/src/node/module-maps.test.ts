@@ -217,3 +217,40 @@ test("概览地图读取固定地点并校验关联场景", async () => {
   const noBoolean = await validateModule(root);
   assert.ok(noBoolean.issues.some((issue) => /未声明布尔字段 discovered/u.test(issue.message)));
 });
+
+test("全模组最多允许一个默认开局起点 default: true", async () => {
+  const fixture = await createTestModule();
+  onTestFinished(fixture.cleanup);
+  const root = fixture.modulePath;
+  const [base] = await loadModuleMaps(root);
+  await writeFile(
+    join(root, "maps/二图.json"),
+    JSON.stringify({
+      ...base!.config,
+      name: "二图",
+      tokens: [],
+      starts: [
+        { id: "主入口", name: "主入口", at: [150, 150], default: true },
+        { id: "侧门", name: "侧门", at: [250, 250] },
+      ],
+    }),
+  );
+  const maps = await loadModuleMaps(root);
+  assert.equal(
+    maps.find((map) => map.id === "二图")?.config.starts.find((start) => start.id === "主入口")
+      ?.default,
+    true,
+  );
+
+  // 另一张图也标记 default: true 应报错
+  await writeFile(
+    join(root, "maps/三图.json"),
+    JSON.stringify({
+      ...base!.config,
+      name: "三图",
+      tokens: [],
+      starts: [{ id: "后门", name: "后门", at: [150, 150], default: true }],
+    }),
+  );
+  await assert.rejects(loadModuleMaps(root), /全模组只能有一个默认开局起点/u);
+});

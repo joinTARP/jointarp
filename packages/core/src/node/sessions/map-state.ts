@@ -5,6 +5,7 @@ import { mapPointSchema } from "@jointarp/module/map";
 import { decodeExploration, explorationGrid } from "@jointarp/module/map-geometry";
 import { z } from "zod";
 
+import { mapIntentStateSchema } from "../../shared/map";
 import { assertRegularFile } from "../storage/regular-file";
 import type { SessionDatabase } from "../storage/session-database";
 import { structuredFile } from "../storage/structured-file";
@@ -33,13 +34,26 @@ const mapRoomStateSchema = z.strictObject({
 });
 export type MapRoomState = z.infer<typeof mapRoomStateSchema>;
 
+export const MAX_MAP_INTENTS = 200;
+
+export type MapIntentState = z.infer<typeof mapIntentStateSchema>;
+
 export const mapStateSchema = z.strictObject({
   maps: z.record(z.string(), mapRoomStateSchema),
   tokens: z.record(z.string(), tokenStateSchema),
-  /** 主持已确认的意图路线进度，按距离单位计。 */
-  intents: z.record(z.string(), z.strictObject({ progress: z.number().nonnegative() })),
+  /** 主持已确认的意图路线进度与状态，按距离单位计。 */
+  intents: z.record(z.string(), mapIntentStateSchema),
 });
 export type MapState = z.infer<typeof mapStateSchema>;
+
+/** 写入移动意图状态并刷新插入顺序；超出上限时淘汰最早的条目。 */
+export function recordIntent(state: MapState, id: string, entry: MapIntentState): void {
+  delete state.intents[id];
+  state.intents[id] = entry;
+  const keys = Object.keys(state.intents);
+  if (keys.length > MAX_MAP_INTENTS)
+    for (const key of keys.slice(0, keys.length - MAX_MAP_INTENTS)) delete state.intents[key];
+}
 
 function mapStateFile(directory: string) {
   return structuredFile(join(directory, "map-state.json"), {
