@@ -3,10 +3,12 @@ import { strict as assert } from "node:assert";
 import { join } from "node:path";
 
 import {
+  decodeExploration,
   explorationGrid,
   isExplored,
-  decodeExploration,
   pointInPolygon,
+  pointSegmentDistance,
+  type Segment,
 } from "@jointarp/module/map-geometry";
 import { loadModuleMaps } from "@jointarp/module/node/module-maps";
 import { createTestModule } from "@jointarp/module/testing/test-module";
@@ -350,4 +352,177 @@ test("位置锚点解析为格心，沿路线揭示探索记录", async () => {
   const bits = decodeExploration(state.maps[map.id]!.explored, explorationGrid(map.config));
   assert.ok(isExplored(bits, explorationGrid(map.config), [450, 550]));
   assert.ok(!isExplored(bits, explorationGrid(map.config), [650, 250]));
+});
+
+test("findPath 在 size > 1 时拒绝窄缝并保留净空，同时兼容 size = 1 窄门通行", async () => {
+  const { map, room } = await scene();
+  room.doors["中门"]!.open = true;
+
+  // 默认 size = 1 可穿过 100px 宽的中门。
+  const smallPath = findPath(map, room, [150, 100], [650, 500], 1);
+  assert.ok(smallPath && smallPath.length >= 3);
+
+  // size = 2（占地 200px，净空半径 95px）无法穿过 100px 宽的中门。
+  assert.equal(findPath(map, room, [200, 300], [700, 300], 2), undefined);
+
+  // 将墙体门洞拓宽至 200px（y: 200..400），size = 2 可穿过且每段路径距墙至少 95px。
+  const wideMap = structuredClone(map);
+  wideMap.config.walls = [
+    {
+      points: [
+        [0, 0],
+        [1000, 0],
+        [1000, 600],
+        [0, 600],
+        [0, 0],
+      ],
+    },
+    {
+      points: [
+        [500, 0],
+        [500, 200],
+      ],
+    },
+    {
+      points: [
+        [500, 400],
+        [500, 600],
+      ],
+    },
+  ];
+  wideMap.config.doors = [];
+  const widePath = findPath(wideMap, room, [200, 150], [700, 450], 2);
+  assert.ok(widePath);
+  assert.ok(widePath.length >= 3);
+  assert.deepEqual(widePath.at(-1), [700, 450]);
+  const blockers = wideMap.config.walls.flatMap((wall) =>
+    wall.points.slice(1).map((b, i) => ({ a: wall.points[i]!, b })),
+  );
+  // 路径中间点及墙体端点到每段路线的距离均应满足净空 >= 95px。
+  for (let i = 1; i < widePath.length; i++) {
+    const seg: Segment = { a: widePath[i - 1]!, b: widePath[i]! };
+    for (const blocker of blockers) {
+      assert.ok(pointSegmentDistance(blocker.a, seg) >= 95 - 1e-6);
+      assert.ok(pointSegmentDistance(blocker.b, seg) >= 95 - 1e-6);
+      assert.ok(pointSegmentDistance(seg.a, blocker) >= 95 - 1e-6);
+      assert.ok(pointSegmentDistance(seg.b, blocker) >= 95 - 1e-6);
+    }
+  }
+
+  // size = 3（占地 300px，净空半径 142.5px）无法穿过 200px 宽门洞，但可穿过 300px 宽门洞。
+  assert.equal(findPath(wideMap, room, [200, 300], [700, 300], 3), undefined);
+  const hugeDoorMap = structuredClone(wideMap);
+  hugeDoorMap.config.walls = [
+    {
+      points: [
+        [0, 0],
+        [1000, 0],
+        [1000, 600],
+        [0, 600],
+        [0, 0],
+      ],
+    },
+    {
+      points: [
+        [500, 0],
+        [500, 100],
+      ],
+    },
+    {
+      points: [
+        [500, 400],
+        [500, 600],
+      ],
+    },
+  ];
+  const hugePath = findPath(hugeDoorMap, room, [200, 250], [700, 250], 3);
+  assert.ok(hugePath && hugePath.length >= 2);
+});
+
+test("findPath 在大体型贴角绕行与无网格地图下同样遵守占地净空", async () => {
+  const { map, room } = await scene();
+  const cornerMap = structuredClone(map);
+  cornerMap.config.doors = [];
+  cornerMap.config.walls = [
+    {
+      points: [
+        [500, 0],
+        [500, 200],
+      ],
+    },
+  ];
+  // 直线 [400, 150] -> [600, 250] 擦过墙端点 [500, 200]（距离 0），size = 2 必须绕宽。
+  const cornerPath = findPath(cornerMap, room, [400, 150], [600, 250], 2);
+  assert.ok(cornerPath && cornerPath.length >= 3);
+  for (let i = 1; i < cornerPath.length; i++) {
+    assert.ok(
+      pointSegmentDistance([500, 200], { a: cornerPath[i - 1]!, b: cornerPath[i]! }) >= 95 - 1e-6,
+    );
+  }
+
+  // 无网格地图（pixelsPerUnit = 50）：size = 2 对应占地 100px，净空 47.5px。
+  const gridless = structuredClone(cornerMap);
+  gridless.config.grid = { type: "none", pixelsPerUnit: 50, unit: "米" };
+  gridless.config.walls = [
+    {
+      points: [
+        [500, 0],
+        [500, 200],
+      ],
+    },
+    {
+      points: [
+        [500, 260],
+        [500, 600],
+      ],
+    },
+  ];
+  assert.equal(findPath(gridless, room, [200, 230], [700, 230], 2), undefined);
+  assert.ok(findPath(gridless, room, [200, 230], [700, 230], 1));
+});
+
+test("findPath 在大地图绕行与不可达场景下借助二叉堆高效完成", async () => {
+  const { map, room } = await scene();
+  const large = structuredClone(map);
+  large.config.width = 4000;
+  large.config.height = 4000;
+  large.config.doors = [];
+  // 放置一道宽隔离墙迫使大范围绕行，另封闭右下角房间测试不可达全图搜索。
+  large.config.walls = [
+    {
+      points: [
+        [0, 0],
+        [4000, 0],
+        [4000, 4000],
+        [0, 4000],
+        [0, 0],
+      ],
+    },
+    {
+      points: [
+        [2000, 0],
+        [2000, 3600],
+      ],
+    },
+    {
+      points: [
+        [3200, 3200],
+        [4000, 3200],
+      ],
+    },
+    {
+      points: [
+        [3200, 3200],
+        [3200, 4000],
+      ],
+    },
+  ];
+  const start = performance.now();
+  const detour = findPath(large, room, [250, 250], [3750, 250]);
+  assert.ok(detour && detour.length >= 3);
+  assert.deepEqual(detour.at(-1), [3750, 250]);
+  // 不可达会展开连通区域内全部可达格（80x80 = 6400 格规模）。
+  assert.equal(findPath(large, room, [250, 250], [3600, 3600]), undefined);
+  const elapsed = performance.now() - start;
+  assert.ok(elapsed < 1000, `大地图寻路耗时过长: ${elapsed.toFixed(1)}ms`);
 });

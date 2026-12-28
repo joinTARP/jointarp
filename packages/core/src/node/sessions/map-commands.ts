@@ -326,7 +326,7 @@ export async function moveToken(db: SessionDatabase, raw: unknown, signal?: Abor
     if (intent) path = [token.at, ...intent.waypoints];
     else {
       const target = resolveAnchor(map, room, state, anchor(input.to!), token.size, tokenId);
-      const found = findPath(map, room, token.at, target);
+      const found = findPath(map, room, token.at, target, token.size);
       if (!found) throw new Error("无法到达：路线被墙或关闭的门隔断");
       path = found;
     }
@@ -478,7 +478,7 @@ export async function updateMap(db: SessionDatabase, raw: unknown, signal?: Abor
           const token = state.tokens[id];
           if (!token || token.map !== map.id) throw new Error(`标记不在出发地图：${id}`);
           const entrance = resolveAnchor(map, room, state, { start: link.from }, token.size, id);
-          const route = findPath(map, room, token.at, entrance);
+          const route = findPath(map, room, token.at, entrance, token.size);
           if (!route) throw new Error(`标记无法到达出入口：${id}`);
           exploreAlong(map, state, party, id, route);
           const landing = resolveAnchor(target, arrival, state, { start: link.to }, token.size, id);

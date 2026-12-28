@@ -5,6 +5,7 @@ import type { MapGrid } from "./map";
 import {
   createExploration,
   decodeExploration,
+  distance,
   encodeExploration,
   explorationGrid,
   firstBlocked,
@@ -14,8 +15,12 @@ import {
   measurePath,
   pointAtDistance,
   pointInPolygon,
+  pointSegmentDistance,
+  polylineSegments,
   snapToGrid,
   visibilityPolygon,
+  type Point,
+  type Segment,
 } from "./map-geometry";
 
 const square = (diagonal: "equal" | "alternate" | "euclidean"): MapGrid => ({
@@ -266,4 +271,138 @@ test("firstKnownBlocked 仅拦截进入未探索区之前的已知阻挡", () =>
       grid,
     ),
   );
+});
+
+function bruteForceVisibility(
+  origin: Point,
+  blockers: readonly Segment[],
+  bounds: { readonly width: number; readonly height: number },
+  radius?: number,
+): Point[] {
+  const edges = polylineSegments([
+    [0, 0],
+    [bounds.width, 0],
+    [bounds.width, bounds.height],
+    [0, bounds.height],
+    [0, 0],
+  ]);
+  const segments = [
+    ...(radius === undefined
+      ? blockers
+      : blockers.filter((segment) => pointSegmentDistance(origin, segment) <= radius)),
+    ...edges,
+  ];
+  const angles: number[] = [];
+  for (const segment of segments)
+    for (const point of [segment.a, segment.b]) {
+      const angle = Math.atan2(point[1] - origin[1], point[0] - origin[0]);
+      angles.push(angle - 1e-4, angle, angle + 1e-4);
+    }
+  if (radius !== undefined)
+    for (let index = 0; index < 72; index++) angles.push(-Math.PI + (index * 2 * Math.PI) / 72);
+  angles.sort((a, b) => a - b);
+  const polygon: Point[] = [];
+  let previous = Number.NaN;
+  for (const angle of angles) {
+    if (Math.abs(angle - previous) < 1e-9) continue;
+    previous = angle;
+    const dx = Math.cos(angle);
+    const dy = Math.sin(angle);
+    let nearest = Number.POSITIVE_INFINITY;
+    for (const segment of segments) {
+      const sx = segment.b[0] - segment.a[0];
+      const sy = segment.b[1] - segment.a[1];
+      const den = dx * sy - dy * sx;
+      if (Math.abs(den) < 1e-6) continue;
+      const qpx = segment.a[0] - origin[0];
+      const qpy = segment.a[1] - origin[1];
+      const t = (qpx * sy - qpy * sx) / den;
+      const u = (qpx * dy - qpy * dx) / den;
+      if (t >= 0 && u >= -1e-6 && u <= 1 + 1e-6 && t < nearest) nearest = t;
+    }
+    if (radius !== undefined) nearest = Math.min(nearest, radius);
+    if (Number.isFinite(nearest))
+      polygon.push([origin[0] + dx * nearest, origin[1] + dy * nearest]);
+  }
+  return polygon;
+}
+
+function buildGridWalls(cells: number, cellSize: number): Segment[] {
+  const walls: Segment[] = [];
+  for (let row = 0; row < cells; row++)
+    for (let col = 0; col < cells; col++) {
+      const x = col * cellSize;
+      const y = row * cellSize;
+      // 交错留出门洞，形成多房间密墙场景。
+      if (col > 0 && (row + col) % 2 === 0) {
+        walls.push({ a: [x, y], b: [x, y + cellSize * 0.35] });
+        walls.push({ a: [x, y + cellSize * 0.65], b: [x, y + cellSize] });
+      }
+      if (row > 0 && (row + col) % 3 === 0) {
+        walls.push({ a: [x, y], b: [x + cellSize * 0.35, y] });
+        walls.push({ a: [x + cellSize * 0.65, y], b: [x + cellSize, y] });
+      }
+    }
+  return walls;
+}
+
+test("visibilityPolygon 扫描线与半径剪枝和暴力求交结果一致（含跨 -π/π 接缝与近原点墙段）", () => {
+  const bounds = { width: 1200, height: 1200 };
+  const blockers: Segment[] = [
+    // 横跨视点正左方 -π/π 接缝。
+    { a: [200, 480], b: [200, 720] },
+    // 紧贴接缝端点。
+    { a: [350, 600], b: [350, 800] },
+    // 近乎穿过视点。
+    { a: [520, 600], b: [680, 600.0005] },
+    // 径向共线墙段。
+    { a: [750, 600], b: [900, 600] },
+    ...buildGridWalls(8, 150),
+  ];
+  const origins: Point[] = [
+    [600, 600],
+    [0, 0],
+    [150, 600],
+    [599, 599],
+  ];
+  for (const origin of origins) {
+    for (const radius of [undefined, 280, 520]) {
+      const fast = visibilityPolygon(origin, blockers, bounds, radius);
+      const ref = bruteForceVisibility(origin, blockers, bounds, radius);
+      assert.ok(fast.length >= 3);
+      // 检查采样点可见性完全一致。
+      let mismatch = 0;
+      for (let x = 25; x < bounds.width; x += 60)
+        for (let y = 25; y < bounds.height; y += 60) {
+          const p: Point = [x, y];
+          const nearVertex =
+            ref.some((v) => distance(v, p) < 1) || fast.some((v) => distance(v, p) < 1);
+          if (nearVertex) continue;
+          if (pointInPolygon(p, fast) !== pointInPolygon(p, ref)) mismatch++;
+        }
+      assert.equal(
+        mismatch,
+        0,
+        `origin=${origin} radius=${radius} 存在 ${mismatch} 个采样点不一致`,
+      );
+    }
+  }
+});
+
+test("visibilityPolygon 在多墙段大地图与高频采样下耗时可控", () => {
+  const cellSize = 100;
+  const cells = 16;
+  const bounds = { width: cells * cellSize, height: cells * cellSize };
+  const blockers = buildGridWalls(cells, cellSize);
+  assert.ok(blockers.length >= 400);
+  const start = performance.now();
+  // 模拟 exploreAlong 连续 20 次视野计算（带 radius 与无 radius）。
+  for (let step = 0; step < 15; step++) {
+    const poly = visibilityPolygon([250 + step * 50, 350], blockers, bounds, 350);
+    assert.ok(poly.length >= 3);
+  }
+  const unbounded = visibilityPolygon([850, 850], blockers, bounds);
+  assert.ok(unbounded.length >= 3);
+  const elapsed = performance.now() - start;
+  assert.ok(elapsed < 1000, `多墙段视野计算耗时过长: ${elapsed.toFixed(1)}ms`);
 });
