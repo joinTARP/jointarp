@@ -178,7 +178,12 @@ export function ModulePage() {
               </>
             ) : null}
             {opened?.status === "success" && page === "maps" && !reading ? (
-              <MapInspector key={path} path={path} />
+              <MapInspector
+                key={path}
+                path={path}
+                documents={opened.documents}
+                documentTypes={opened.documentTypes}
+              />
             ) : null}
             {opened?.status === "success" && onTypesPage ? (
               <DocumentTypesPage

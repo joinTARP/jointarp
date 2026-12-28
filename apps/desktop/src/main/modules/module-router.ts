@@ -1,5 +1,6 @@
 import { mkdir } from "node:fs/promises";
 
+import { mapConfigSchema } from "@jointarp/module/map";
 import { loadDocumentTypes } from "@jointarp/module/node/document-types";
 import { loadModuleLibraryDocuments } from "@jointarp/module/node/module-documents";
 import { loadModuleMapEntries } from "@jointarp/module/node/module-maps";
@@ -23,7 +24,7 @@ import { documentsPath, showPathPicker } from "../native-dialog";
 import { importLocalModule } from "./import-local-module";
 import { importModulePackage } from "./import-package";
 import { listModules } from "./list-modules";
-import { openMapEdit, saveMapEdit } from "./map-editor";
+import { createMap, openMapEdit, saveMapEdit } from "./map-editor";
 
 export async function readModulesDirectory(configFilePath: string): Promise<ModulesDirectory> {
   const documentsDir = documentsPath();
@@ -59,6 +60,15 @@ async function loadLibraryFromPath(path: string): Promise<OpenModuleLibraryResul
 
 const editFile = z.strictObject({ path: z.string().min(1), file: z.string().min(1) });
 export const moduleRouter = {
+  createMap: procedure.input(editFile.extend({ config: mapConfigSchema })).handler(({ input }) => {
+    try {
+      return createMap(assertAbsolutePath(input.path), input.file, input.config);
+    } catch (error) {
+      throw new ORPCError("BAD_REQUEST", {
+        message: error instanceof Error ? error.message : "新建地图失败",
+      });
+    }
+  }),
   openMapEdit: procedure
     .input(editFile)
     .handler(({ input }) => openMapEdit(assertAbsolutePath(input.path), input.file)),

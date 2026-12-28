@@ -1,6 +1,14 @@
+import type { DocumentType } from "@jointarp/module/document-type";
 import { mapLineage } from "@jointarp/module/map";
 import type { MapConfig, MapPoint, ModuleMap } from "@jointarp/module/map";
-import { applyMapEdit, type MapEdit, type VertexEdit } from "@shared/map-vertex";
+import type { ModuleDocument } from "@jointarp/module/module-document";
+import {
+  applyMapEdit,
+  nextMapObjectId,
+  polygonCentroid,
+  type MapEdit,
+  type VertexEdit,
+} from "@shared/map-vertex";
 import { useQuery } from "@tanstack/react-query";
 import { useBlocker } from "@tanstack/react-router";
 import {
@@ -8,13 +16,17 @@ import {
   DoorOpen,
   Layers,
   Link2,
+  MapPin,
   MousePointer2,
   Pencil,
+  Pentagon,
+  Plus,
+  Redo2,
   Save,
   Scan,
+  SlidersHorizontal,
   Spline,
   Undo2,
-  Redo2,
   X,
 } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
@@ -27,12 +39,31 @@ import { useDocumentImage } from "./document-image";
 import { pushMapEdit, redoMapEdit, undoMapEdit, type MapEditHistory } from "./map-editor-history";
 import { previewSight } from "./map-inspector-sight";
 import { MapConnections } from "./MapConnections";
+import {
+  CreateMapDialog,
+  LocationEditor,
+  MapMetaEditor,
+  RegionEditor,
+  StartEditor,
+} from "./MapObjectEditors";
 
 const emptyMaps: readonly ModuleMap[] = [];
+const emptyDocuments: readonly ModuleDocument[] = [];
+const emptyDocumentTypes: readonly DocumentType[] = [];
 
-export function MapInspector({ path }: { path: string }) {
+export function MapInspector({
+  path,
+  documents = emptyDocuments,
+  documentTypes = emptyDocumentTypes,
+}: {
+  path: string;
+  documents?: readonly ModuleDocument[];
+  documentTypes?: readonly DocumentType[];
+}) {
   const query = useQuery(desktopOrpc.modules.maps.queryOptions({ input: { path } }));
   const [lastMap, setLastMap] = useState<ModuleMap>();
+  const [pendingSelectId, setPendingSelectId] = useState<string>();
+  const [createOpen, setCreateOpen] = useState(false);
   const maps = query.data?.maps ?? emptyMaps;
   const hierarchy = (() => {
     const byId = new Map(maps.map((map) => [map.id, map]));
@@ -55,44 +86,57 @@ export function MapInspector({ path }: { path: string }) {
       })
       .sort((a, b) => a.label.localeCompare(b.label, "zh"));
   })();
+  const pendingMap = pendingSelectId ? maps.find((map) => map.id === pendingSelectId) : undefined;
   const current = maps.find((map) => map.id === lastMap?.id);
   const stale =
     !!lastMap && !current && !!query.data?.issues.some((issue) => issue.path === lastMap.path);
   const [pinned, setPinned] = useState<ModuleMap>();
-  const selected = pinned ?? current ?? (stale ? lastMap : maps[0]);
+  const selected = pinned ?? pendingMap ?? current ?? (stale ? lastMap : maps[0]);
   useEffect(() => {
-    if (selected) setLastMap(selected);
-  }, [selected]);
+    if (pendingMap) {
+      setLastMap(pendingMap);
+      setPendingSelectId(undefined);
+    } else if (selected) {
+      setLastMap(selected);
+    }
+  }, [pendingMap, selected]);
   return (
     <>
       <PageToolbarHeader
         title="地图校对"
-        description="校对视野、绘制墙门与连接地图"
+        description="校对视野、绘制墙门区域、编辑概览地点与连接地图"
         widthClassName="max-w-6xl"
       />
       <section className="mx-auto max-w-6xl space-y-3 px-4 py-4 sm:px-7">
         <div className="bg-background rounded-xl border p-3">
-          <div className="mb-3 flex items-center justify-between gap-3">
+          <div className="mb-3 flex flex-wrap items-center justify-between gap-3">
             <div>
               <h2 className="font-medium">模组地图</h2>
               <p className="text-muted-foreground text-xs">
                 {query.isPending ? "正在读取地图…" : `${maps.length} 张地图`}
               </p>
             </div>
-            <Button
-              variant="outline"
-              disabled={query.isFetching || !!pinned}
-              onClick={() => void query.refetch()}
-            >
-              {query.isFetching ? "读取中…" : "重新加载"}
-            </Button>
+            <div className="flex items-center gap-2">
+              <Button size="sm" disabled={!!pinned} onClick={() => setCreateOpen(true)}>
+                <Plus />
+                新建地图
+              </Button>
+              <Button
+                variant="outline"
+                size="sm"
+                disabled={query.isFetching || !!pinned}
+                onClick={() => void query.refetch()}
+              >
+                {query.isFetching ? "读取中…" : "重新加载"}
+              </Button>
+            </div>
           </div>
           {query.isPending && (
             <p className="text-muted-foreground py-6 text-center">正在读取地图列表…</p>
           )}
           {!query.isPending && query.data && maps.length === 0 && (
             <p className="text-muted-foreground py-6 text-center">
-              maps 目录中没有可用地图。添加 JSON 或 TOML 地图后重新加载。
+              maps 目录中没有可用地图。点击“新建地图”创建，或添加 JSON / TOML 地图后重新加载。
             </p>
           )}
           {maps.length > 0 && (
@@ -116,6 +160,11 @@ export function MapInspector({ path }: { path: string }) {
                     </div>
                     <p className="text-muted-foreground mt-2 text-xs">
                       {item.config.width} × {item.config.height} px
+                      {item.config.type === "overview"
+                        ? ` · ${item.config.locations.length} 个地点`
+                        : item.config.regions.length > 0
+                          ? ` · ${item.config.regions.length} 个区域`
+                          : ""}
                     </p>
                     <Button
                       className="mt-3 w-full"
@@ -153,17 +202,35 @@ export function MapInspector({ path }: { path: string }) {
             map={selected}
             version={query.dataUpdatedAt}
             root={path}
+            documents={documents}
+            documentTypes={documentTypes}
             canEdit={!stale && !query.error}
             pin={setPinned}
             reload={() => query.refetch()}
           />
         )}
       </section>
+      <CreateMapDialog
+        open={createOpen}
+        onOpenChange={setCreateOpen}
+        modulePath={path}
+        onCreated={async (id) => {
+          setPendingSelectId(id);
+          await query.refetch();
+        }}
+      />
     </>
   );
 }
 
-const layers = { walls: "墙线", doors: "门", regions: "区域", starts: "起点", sight: "视野" };
+const layers = {
+  walls: "墙线",
+  doors: "门",
+  regions: "区域",
+  locations: "地点",
+  starts: "起点",
+  sight: "视野",
+};
 type Layer = keyof typeof layers;
 
 function useMapPreview(config: MapConfig) {
@@ -179,6 +246,7 @@ function useMapPreview(config: MapConfig) {
     walls: true,
     doors: true,
     regions: true,
+    locations: true,
     starts: true,
     sight: true,
   });
@@ -186,32 +254,43 @@ function useMapPreview(config: MapConfig) {
   const objects = [
     ...m.walls.map((w, i) => ({
       key: `walls[${i}]`,
+      index: i,
       name: `墙线 ${i + 1}`,
       points: w.points,
       layer: "walls" as const,
     })),
     ...m.doors.map((d, i) => ({
       key: `doors[${i}]`,
+      index: i,
       name: d.id,
       points: [d.from, d.to],
       layer: "doors" as const,
     })),
     ...m.starts.map((s, i) => ({
       key: `starts[${i}]`,
+      index: i,
       name: s.name,
       points: [s.at],
       layer: "starts" as const,
     })),
     ...m.regions.map((r, i) => ({
       key: `regions[${i}]`,
+      index: i,
       name: r.name ?? r.id,
       points: r.points,
       layer: "regions" as const,
     })),
+    ...m.locations.map((loc, i) => ({
+      key: `locations[${i}]`,
+      index: i,
+      name: loc.name,
+      points: [loc.at],
+      layer: "locations" as const,
+    })),
   ];
   const point =
     at && at[0] >= 0 && at[1] >= 0 && at[0] <= m.width && at[1] <= m.height ? at : undefined;
-  const sight = point && visible.sight ? previewSight(m, point) : [];
+  const sight = point && visible.sight && m.type === "scene" ? previewSight(m, point) : [];
   return {
     session,
     setSession,
@@ -236,6 +315,8 @@ function MapSheet({
   maps,
   version,
   root,
+  documents,
+  documentTypes,
   canEdit,
   pin,
   reload,
@@ -245,6 +326,8 @@ function MapSheet({
   hierarchy: readonly { id: string; chain: string[]; label: string }[];
   version: number;
   root: string;
+  documents: readonly ModuleDocument[];
+  documentTypes: readonly DocumentType[];
   canEdit: boolean;
   pin: (map: ModuleMap | undefined) => void;
   reload: () => Promise<unknown>;
@@ -269,8 +352,8 @@ function MapSheet({
   const [busy, setBusy] = useState(false);
   const [message, setMessage] = useState("");
   const [discard, setDiscard] = useState(false);
-  const [tool, setTool] = useState<"select" | "wall" | "door">("select");
-  const [relationships, setRelationships] = useState(false);
+  const [tool, setTool] = useState<"select" | "wall" | "door" | "region" | "location">("select");
+  const [panel, setPanel] = useState<"inspect" | "relationships" | "meta">("inspect");
   const [hover, setHover] = useState<MapPoint>();
   const [line, setLine] = useState<MapPoint[]>([]);
   const [first, setFirst] = useState<{
@@ -279,6 +362,16 @@ function MapSheet({
     t: number;
     point: MapPoint;
   }>();
+  const isOverview = m.type === "overview";
+  const layerKeys: Layer[] = isOverview
+    ? ["locations", "starts"]
+    : ["walls", "doors", "regions", "starts", "sight"];
+  const otherDefaultOwner = maps
+    .filter((item) => item.id !== map.id)
+    .flatMap((item) =>
+      item.config.starts.filter((s) => s.default).map((s) => `${item.id}/${s.id}`),
+    )[0];
+
   useBlocker({
     disabled: !edits.length && !busy && !line.length && !first,
     enableBeforeUnload: true,
@@ -295,14 +388,20 @@ function MapSheet({
     setMessage("");
     setDiscard(false);
   }
-  function commit(edit: MapEdit) {
+  function commit(edit: MapEdit, nextKey = "") {
+    try {
+      applyMapEdit(m, edit);
+    } catch (error) {
+      setMessage(error instanceof Error ? error.message : String(error));
+      return;
+    }
     setHistory((prev) => pushMapEdit(prev, edit));
     setDiscard(false);
-    setObjectKey("");
+    setObjectKey(nextKey);
     selectTool("select");
   }
   const finish = () => {
-    setRelationships(false);
+    setPanel("inspect");
     selectTool("select");
     setSession(undefined);
     setHistory({ past: [], future: [] });
@@ -394,6 +493,8 @@ function MapSheet({
   const draft = line.length > 0 || !!first;
   const dirty = edits.length > 0 || draft;
   const canSave = !!session && !!edits.length && !draft && !moving && !busy;
+  const labelSize = Math.max(10, Math.min(28, m.width / 70 / Math.sqrt(camera.scale)));
+  const locationRadius = Math.max(5, m.width / 120 / Math.sqrt(camera.scale));
   function undo() {
     if (line.length) return setLine(line.slice(0, -1));
     if (first) return setFirst(undefined);
@@ -409,34 +510,75 @@ function MapSheet({
     setHistory((prev) => redoMapEdit(prev));
   }
   function chooseTool(value: typeof tool) {
-    setRelationships(false);
+    setPanel("inspect");
     selectTool(value);
     if (value === "wall") setVisible((v) => ({ ...v, walls: true }));
     if (value === "door") setVisible((v) => ({ ...v, walls: true, doors: true }));
+    if (value === "region") setVisible((v) => ({ ...v, regions: true }));
+    if (value === "location") setVisible((v) => ({ ...v, locations: true }));
     svgRef.current?.focus({ preventScroll: true });
   }
+  function finishRegion() {
+    if (line.length < 3) return;
+    const id = nextMapObjectId(m, "区域");
+    commit(
+      {
+        kind: "region",
+        region: { id, name: id, points: line, secret: false },
+      },
+      `regions[${m.regions.length}]`,
+    );
+  }
+  function addLocationAt(at: MapPoint) {
+    const id = nextMapObjectId(m, "地点");
+    commit(
+      {
+        kind: "location",
+        location: { id, name: id, at },
+      },
+      `locations[${m.locations.length}]`,
+    );
+  }
+  const deletable =
+    object &&
+    (object.layer === "walls" ||
+      object.layer === "doors" ||
+      object.layer === "regions" ||
+      object.layer === "locations");
+  const deleteSelected = () => {
+    if (!deletable || !object) return;
+    commit({
+      kind: "delete",
+      layer: object.layer as "walls" | "doors" | "regions" | "locations",
+      index: object.index,
+    });
+  };
   const hint =
     tool === "wall"
       ? line.length
         ? `已标记 ${line.length} 个墙角，再点下一处墙角或完成墙线。`
         : "点击第一个墙角开始绘制。"
-      : tool === "door"
-        ? first
-          ? "在同一墙段点另一端，确定门洞宽度。"
-          : "在已有墙线上点击门洞的第一端。"
-        : relationships
-          ? "点击底图选取起点位置，已有起点可直接配对。"
-          : session
-            ? "点击墙线或门选中，按 Delete 删除，拖动白色顶点调整形状。"
-            : "点击底图查看坐标与视野，拖动画布平移。";
-  const deleteSelected = () => {
-    if (!object || (object.layer !== "walls" && object.layer !== "doors")) return;
-    commit({
-      kind: "delete",
-      layer: object.layer,
-      index: Number(object.key.match(/\d+/)![0]),
-    });
-  };
+      : tool === "region"
+        ? line.length >= 3
+          ? `已标记 ${line.length} 个顶点，点击“完成区域”或按 Enter 闭合多边形。`
+          : `已标记 ${line.length} 个顶点，区域至少需要 3 个顶点。`
+        : tool === "location"
+          ? "点击底图放置新地点。"
+          : tool === "door"
+            ? first
+              ? "在同一墙段点另一端，确定门洞宽度。"
+              : "在已有墙线上点击门洞的第一端。"
+            : panel === "relationships"
+              ? "点击底图选取起点位置，已有起点可直接配对。"
+              : panel === "meta"
+                ? "在右侧修改地图名称、说明与网格配置。"
+                : session
+                  ? isOverview
+                    ? "点击地点选中并拖动调整坐标，或使用“加地点”在画布新增。"
+                    : "点击墙线、门、区域或起点选中，拖动白色顶点调整形状，按 Delete 删除。"
+                  : isOverview
+                    ? "点击地点查看配置，拖动画布平移。"
+                    : "点击底图查看坐标与视野，拖动画布平移。";
   return (
     <section
       aria-label="地图工作区"
@@ -461,8 +603,7 @@ function MapSheet({
         } else if (
           (e.key === "Delete" || e.key === "Backspace") &&
           tool === "select" &&
-          object &&
-          (object.layer === "walls" || object.layer === "doors")
+          deletable
         ) {
           e.preventDefault();
           deleteSelected();
@@ -477,6 +618,14 @@ function MapSheet({
         ) {
           e.preventDefault();
           commit({ kind: "wall", points: line });
+        } else if (
+          e.key === "Enter" &&
+          e.target === svgRef.current &&
+          tool === "region" &&
+          line.length >= 3
+        ) {
+          e.preventDefault();
+          finishRegion();
         }
       }}
     >
@@ -544,37 +693,73 @@ function MapSheet({
           role="group"
           aria-label="编辑工具"
         >
-          {(
-            [
-              { value: "select", label: "选择", Icon: MousePointer2 },
-              { value: "wall", label: "画墙", Icon: Spline },
-              { value: "door", label: "开门洞", Icon: DoorOpen },
-            ] as const
-          ).map(({ value, label, Icon }) => (
-            <Button
-              size="sm"
-              key={value}
-              variant={!relationships && tool === value ? "secondary" : "ghost"}
-              aria-pressed={!relationships && tool === value}
-              disabled={busy || draft || (value === "door" && !m.walls.length)}
-              onClick={() => chooseTool(value)}
-            >
-              <Icon />
-              {label}
-            </Button>
-          ))}
           <Button
             size="sm"
-            variant={relationships ? "secondary" : "ghost"}
-            aria-pressed={relationships}
+            variant={panel === "inspect" && tool === "select" ? "secondary" : "ghost"}
+            aria-pressed={panel === "inspect" && tool === "select"}
+            disabled={busy || draft}
+            onClick={() => chooseTool("select")}
+          >
+            <MousePointer2 />
+            选择
+          </Button>
+          {isOverview ? (
+            <Button
+              size="sm"
+              variant={panel === "inspect" && tool === "location" ? "secondary" : "ghost"}
+              aria-pressed={panel === "inspect" && tool === "location"}
+              disabled={busy || draft}
+              onClick={() => chooseTool("location")}
+            >
+              <MapPin />
+              加地点
+            </Button>
+          ) : (
+            (
+              [
+                { value: "wall", label: "画墙", Icon: Spline },
+                { value: "door", label: "开门洞", Icon: DoorOpen },
+                { value: "region", label: "画区域", Icon: Pentagon },
+              ] as const
+            ).map(({ value, label, Icon }) => (
+              <Button
+                size="sm"
+                key={value}
+                variant={panel === "inspect" && tool === value ? "secondary" : "ghost"}
+                aria-pressed={panel === "inspect" && tool === value}
+                disabled={busy || draft || (value === "door" && !m.walls.length)}
+                onClick={() => chooseTool(value)}
+              >
+                <Icon />
+                {label}
+              </Button>
+            ))
+          )}
+          <Button
+            size="sm"
+            variant={panel === "relationships" ? "secondary" : "ghost"}
+            aria-pressed={panel === "relationships"}
             disabled={busy || draft}
             onClick={() => {
-              chooseTool("select");
-              setRelationships(true);
+              selectTool("select");
+              setPanel("relationships");
             }}
           >
             <Link2 />
             地图关系
+          </Button>
+          <Button
+            size="sm"
+            variant={panel === "meta" ? "secondary" : "ghost"}
+            aria-pressed={panel === "meta"}
+            disabled={busy || draft}
+            onClick={() => {
+              selectTool("select");
+              setPanel("meta");
+            }}
+          >
+            <SlidersHorizontal />
+            地图设置
           </Button>
           {tool === "wall" && (
             <Button
@@ -584,6 +769,12 @@ function MapSheet({
             >
               <Check />
               完成墙线
+            </Button>
+          )}
+          {tool === "region" && (
+            <Button size="sm" disabled={busy || line.length < 3} onClick={finishRegion}>
+              <Check />
+              完成区域
             </Button>
           )}
           {tool !== "select" && (
@@ -636,7 +827,7 @@ function MapSheet({
           </Button>
         </div>
       </div>
-      <div className="grid items-start @min-[48rem]:grid-cols-[minmax(0,1fr)_16rem]">
+      <div className="grid items-start @min-[48rem]:grid-cols-[minmax(0,1fr)_18rem]">
         <div className="min-w-0">
           {(!href || failed === href) && <p role="alert">无法载入底图 · {m.image}</p>}
           <div className="overflow-hidden bg-neutral-900">
@@ -650,21 +841,45 @@ function MapSheet({
               onPointerDown={(e) => {
                 if (e.button !== 0 || !e.isPrimary) return;
                 e.currentTarget.focus({ preventScroll: true });
-                const vertex = (e.target as Element).getAttribute("data-vertex");
-                const handle =
-                  session &&
-                  !busy &&
-                  tool === "select" &&
-                  vertex !== null &&
-                  object &&
-                  (object.layer === "walls" || object.layer === "doors")
-                    ? {
-                        layer: object.layer,
-                        index: Number(object.key.match(/\d+/)![0]),
-                        vertex: Number(vertex),
-                        at: object.points[Number(vertex)],
-                      }
-                    : undefined;
+                const target = e.target as Element;
+                const vertex = target.getAttribute("data-vertex");
+                const dragNode = target.closest("[data-drag-layer]");
+                let handle: VertexEdit | undefined;
+                if (session && !busy && tool === "select") {
+                  if (
+                    vertex !== null &&
+                    object &&
+                    (object.layer === "walls" ||
+                      object.layer === "doors" ||
+                      object.layer === "regions" ||
+                      object.layer === "locations" ||
+                      object.layer === "starts")
+                  ) {
+                    const idx = Number(vertex);
+                    handle = {
+                      layer: object.layer,
+                      index: object.index,
+                      vertex: idx,
+                      at: object.points[idx],
+                    };
+                  } else if (dragNode) {
+                    const dragLayer = dragNode.getAttribute("data-drag-layer") as
+                      | "locations"
+                      | "starts";
+                    const dragIndex = Number(dragNode.getAttribute("data-drag-index"));
+                    const item =
+                      dragLayer === "locations" ? m.locations[dragIndex] : m.starts[dragIndex];
+                    if (item) {
+                      setObjectKey(`${dragLayer}[${dragIndex}]`);
+                      handle = {
+                        layer: dragLayer,
+                        index: dragIndex,
+                        vertex: 0,
+                        at: item.at,
+                      };
+                    }
+                  }
+                }
                 drag.current = {
                   handle,
                   x: e.clientX,
@@ -678,7 +893,7 @@ function MapSheet({
               onPointerMove={(e) => {
                 const start = drag.current,
                   matrix = e.currentTarget.getScreenCTM();
-                if (!start && tool === "wall" && line.length && matrix) {
+                if (!start && (tool === "wall" || tool === "region") && line.length && matrix) {
                   const p = new DOMPoint(e.clientX, e.clientY).matrixTransform(matrix.inverse());
                   setHover(
                     p.x >= 0 && p.y >= 0 && p.x <= m.width && p.y <= m.height
@@ -726,6 +941,9 @@ function MapSheet({
                     if (at.some((v, i) => v !== start.handle!.at[i]))
                       setHistory((prev) => pushMapEdit(prev, { ...start.handle!, at }));
                     setDiscard(false);
+                  } else {
+                    setObjectKey(`${start.handle.layer}[${start.handle.index}]`);
+                    setAt(start.handle.at);
                   }
                   setMoving(undefined);
                   return;
@@ -734,10 +952,14 @@ function MapSheet({
                 const pos = new DOMPoint(e.clientX, e.clientY).matrixTransform(matrix.inverse());
                 if (pos.x < 0 || pos.y < 0 || pos.x > m.width || pos.y > m.height) return;
                 if (busy) return;
-                if (tool === "wall") {
-                  const p: MapPoint = [Math.round(pos.x), Math.round(pos.y)];
-                  if (!line.length || line.at(-1)!.some((v, i) => v !== p[i]))
-                    setLine([...line, p]);
+                const rounded: MapPoint = [Math.round(pos.x), Math.round(pos.y)];
+                if (tool === "wall" || tool === "region") {
+                  if (!line.length || line.at(-1)!.some((v, i) => v !== rounded[i]))
+                    setLine([...line, rounded]);
+                  return;
+                }
+                if (tool === "location") {
+                  addLocationAt(rounded);
                   return;
                 }
                 if (tool === "door") {
@@ -794,7 +1016,7 @@ function MapSheet({
                     ?.closest("[data-object]")
                     ?.getAttribute("data-object") ?? "",
                 );
-                setAt([Math.round(pos.x), Math.round(pos.y)]);
+                setAt(rounded);
                 setCopy("");
               }}
             >
@@ -811,20 +1033,46 @@ function MapSheet({
                 <polygon points={sight.join(" ")} fill="#a3e635" fillOpacity=".32" />
               )}
               {visible.regions &&
-                m.regions.map((r, i) => (
-                  <polygon
-                    data-object={`regions[${i}]`}
-                    data-selected={objectKey === `regions[${i}]` ? "true" : undefined}
-                    key={r.id}
-                    points={r.points.join(" ")}
-                    fill={objectKey === `regions[${i}]` ? "#22d3ee55" : "#38bdf833"}
-                    stroke={objectKey === `regions[${i}]` ? "#67e8f9" : "#38bdf8"}
-                    strokeWidth={objectKey === `regions[${i}]` ? 2.5 : 1}
-                    vectorEffect="non-scaling-stroke"
-                  >
-                    <title>{r.name ?? r.id}</title>
-                  </polygon>
-                ))}
+                m.regions.map((r, i) => {
+                  const selectedRegion = objectKey === `regions[${i}]`;
+                  const center = polygonCentroid(r.points);
+                  return (
+                    <g
+                      key={r.id}
+                      data-object={`regions[${i}]`}
+                      data-selected={selectedRegion ? "true" : undefined}
+                    >
+                      <polygon
+                        points={r.points.join(" ")}
+                        fill={selectedRegion ? "#22d3ee55" : r.secret ? "#a855f733" : "#38bdf833"}
+                        stroke={selectedRegion ? "#67e8f9" : r.secret ? "#c084fc" : "#38bdf8"}
+                        strokeWidth={selectedRegion ? 2.5 : 1.5}
+                        strokeDasharray={r.secret ? "6 4" : undefined}
+                        vectorEffect="non-scaling-stroke"
+                      >
+                        <title>
+                          {r.name ?? r.id}
+                          {r.secret ? "（幕后区域）" : ""}
+                        </title>
+                      </polygon>
+                      <text
+                        x={center[0]}
+                        y={center[1]}
+                        textAnchor="middle"
+                        dominantBaseline="middle"
+                        fontSize={labelSize}
+                        fontWeight={selectedRegion ? 700 : 600}
+                        fill={selectedRegion ? "#ecfeff" : "#e0f2fe"}
+                        stroke="#0f172a"
+                        strokeWidth={Math.max(2, labelSize / 4)}
+                        paintOrder="stroke"
+                        pointerEvents="none"
+                      >
+                        {r.name ?? r.id}
+                      </text>
+                    </g>
+                  );
+                })}
               {visible.walls &&
                 m.walls.map((w, i) => (
                   <g
@@ -869,23 +1117,93 @@ function MapSheet({
                     </title>
                   </line>
                 ))}
+              {visible.locations &&
+                m.locations.map((loc, i) => {
+                  const selectedLoc = objectKey === `locations[${i}]`;
+                  return (
+                    <g
+                      key={loc.id}
+                      data-object={`locations[${i}]`}
+                      data-drag-layer={
+                        session && !busy && tool === "select" ? "locations" : undefined
+                      }
+                      data-drag-index={session && !busy && tool === "select" ? i : undefined}
+                      data-selected={selectedLoc ? "true" : undefined}
+                      className={session && tool === "select" ? "cursor-move" : "cursor-pointer"}
+                    >
+                      <circle
+                        cx={loc.at[0]}
+                        cy={loc.at[1]}
+                        r={selectedLoc ? locationRadius * 1.35 : locationRadius}
+                        fill={selectedLoc ? "#fbbf24" : "#f97316"}
+                        stroke={selectedLoc ? "#fffbeb" : "#111827"}
+                        strokeWidth={selectedLoc ? 2.5 : 1.5}
+                        vectorEffect="non-scaling-stroke"
+                      >
+                        <title>
+                          {loc.name}（{loc.id}）{loc.scene ? ` → ${loc.scene}` : ""}
+                        </title>
+                      </circle>
+                      <text
+                        x={loc.at[0]}
+                        y={loc.at[1] - locationRadius * 1.6}
+                        textAnchor="middle"
+                        fontSize={labelSize}
+                        fontWeight={selectedLoc ? 700 : 600}
+                        fill={selectedLoc ? "#fef08a" : "#fff7ed"}
+                        stroke="#0f172a"
+                        strokeWidth={Math.max(2, labelSize / 4)}
+                        paintOrder="stroke"
+                        pointerEvents="none"
+                      >
+                        {loc.name}
+                      </text>
+                    </g>
+                  );
+                })}
               {visible.starts &&
-                m.starts.map((s, i) => (
-                  <circle
-                    data-object={`starts[${i}]`}
-                    data-selected={objectKey === `starts[${i}]` ? "true" : undefined}
-                    key={s.id}
-                    cx={s.at[0]}
-                    cy={s.at[1]}
-                    r={objectKey === `starts[${i}]` ? m.width / 140 : m.width / 180}
-                    fill={objectKey === `starts[${i}]` ? "#5eead4" : "#2dd4bf"}
-                    stroke={objectKey === `starts[${i}]` ? "#ecfeff" : "#111"}
-                    strokeWidth={objectKey === `starts[${i}]` ? 2 : 1}
-                  >
-                    <title>{s.name}</title>
-                  </circle>
-                ))}
+                m.starts.map((s, i) => {
+                  const selectedStart = objectKey === `starts[${i}]`;
+                  const r = selectedStart ? m.width / 140 : m.width / 180;
+                  return (
+                    <g
+                      key={s.id}
+                      data-object={`starts[${i}]`}
+                      data-drag-layer={session && !busy && tool === "select" ? "starts" : undefined}
+                      data-drag-index={session && !busy && tool === "select" ? i : undefined}
+                      data-selected={selectedStart ? "true" : undefined}
+                      className={session && tool === "select" ? "cursor-move" : "cursor-pointer"}
+                    >
+                      {s.default && (
+                        <circle
+                          cx={s.at[0]}
+                          cy={s.at[1]}
+                          r={r * 1.6}
+                          fill="none"
+                          stroke="#facc15"
+                          strokeWidth={2}
+                          vectorEffect="non-scaling-stroke"
+                        />
+                      )}
+                      <circle
+                        cx={s.at[0]}
+                        cy={s.at[1]}
+                        r={r}
+                        fill={selectedStart ? "#5eead4" : "#2dd4bf"}
+                        stroke={selectedStart ? "#ecfeff" : "#111"}
+                        strokeWidth={selectedStart ? 2 : 1}
+                      >
+                        <title>
+                          {s.name}
+                          {s.default ? "（默认开局起点）" : ""}
+                        </title>
+                      </circle>
+                    </g>
+                  );
+                })}
               {object &&
+                object.layer !== "locations" &&
+                object.layer !== "starts" &&
                 object.points.map(([x, y], i) => (
                   <circle
                     key={i}
@@ -894,16 +1212,33 @@ function MapSheet({
                     r={m.width / 200 / camera.scale}
                     fill="#fff"
                     stroke="#0891b2"
+                    strokeWidth={1.5}
+                    vectorEffect="non-scaling-stroke"
                     data-vertex={i}
                     className={session ? "cursor-move" : undefined}
                     pointerEvents={
-                      session && !busy && (object.layer === "walls" || object.layer === "doors")
+                      session &&
+                      !busy &&
+                      (object.layer === "walls" ||
+                        object.layer === "doors" ||
+                        object.layer === "regions")
                         ? "all"
                         : "none"
                     }
                   />
                 ))}
-              {hover && line.length > 0 && (
+              {tool === "region" && line.length >= 2 && (
+                <polygon
+                  points={(hover ? [...line, hover] : line).join(" ")}
+                  fill="#38bdf833"
+                  stroke="#38bdf8"
+                  strokeWidth="2"
+                  strokeDasharray="5 4"
+                  vectorEffect="non-scaling-stroke"
+                  pointerEvents="none"
+                />
+              )}
+              {hover && tool === "wall" && line.length > 0 && (
                 <polyline
                   points={[line[line.length - 1], hover].join(" ")}
                   fill="none"
@@ -914,7 +1249,7 @@ function MapSheet({
                   pointerEvents="none"
                 />
               )}
-              {line.length > 0 && (
+              {tool === "wall" && line.length > 0 && (
                 <polyline
                   points={line.join(" ")}
                   fill="none"
@@ -929,7 +1264,7 @@ function MapSheet({
                   cx={x}
                   cy={y}
                   r={m.width / 180 / camera.scale}
-                  fill="#22d3ee"
+                  fill={tool === "region" ? "#38bdf8" : "#22d3ee"}
                   pointerEvents="none"
                 />
               ))}
@@ -948,7 +1283,13 @@ function MapSheet({
           </div>
           <div className="text-muted-foreground flex flex-wrap items-center gap-2 border-t px-3 py-2 text-xs">
             <span className="mr-auto">
-              {tool === "wall" ? "Enter 完成墙线 · Esc 取消" : "滚轮缩放 · 拖动平移"}
+              {tool === "wall"
+                ? "Enter 完成墙线 · Esc 取消"
+                : tool === "region"
+                  ? "Enter 完成区域（至少 3 点）· Esc 取消"
+                  : tool === "location"
+                    ? "点击底图添加地点 · Esc 取消"
+                    : "滚轮缩放 · 拖动平移"}
             </span>
             {point ? (
               <>
@@ -970,7 +1311,7 @@ function MapSheet({
                 <span role="status">{copy}</span>
               </>
             ) : (
-              <span>点击底图拾取像素坐标并预览视野</span>
+              <span>点击底图拾取像素坐标{isOverview ? "" : "并预览视野"}</span>
             )}
           </div>
         </div>
@@ -978,7 +1319,7 @@ function MapSheet({
           aria-label="地图属性"
           className="min-w-0 space-y-4 border-t p-3 @min-[48rem]:border-t-0 @min-[48rem]:border-l"
         >
-          {session && relationships ? (
+          {session && panel === "relationships" ? (
             <>
               <label>
                 上级地图{" "}
@@ -1010,6 +1351,13 @@ function MapSheet({
                 <MapConnections map={map} maps={maps} config={m} point={point} commit={commit} />
               </fieldset>
             </>
+          ) : session && panel === "meta" ? (
+            <MapMetaEditor
+              key={`${m.name}:${m.description ?? ""}:${JSON.stringify(m.grid)}`}
+              config={m}
+              disabled={busy}
+              commit={(edit) => commit(edit, objectKey)}
+            />
           ) : (
             <>
               <fieldset className="flex flex-wrap gap-x-3 gap-y-2">
@@ -1017,7 +1365,7 @@ function MapSheet({
                   <Layers className="size-4" />
                   可见图层
                 </legend>
-                {(Object.keys(layers) as Layer[]).map((k) => (
+                {layerKeys.map((k) => (
                   <label key={k} className="flex items-center gap-1">
                     <input
                       type="checkbox"
@@ -1028,6 +1376,63 @@ function MapSheet({
                   </label>
                 ))}
               </fieldset>
+              {isOverview && (
+                <div className="space-y-2 border-t pt-3">
+                  <div className="flex items-center justify-between gap-2">
+                    <h3 className="font-medium">固定地点（{m.locations.length}）</h3>
+                    {session && (
+                      <Button
+                        size="sm"
+                        variant="outline"
+                        disabled={busy || draft}
+                        onClick={() => chooseTool("location")}
+                      >
+                        <Plus />
+                        添加
+                      </Button>
+                    )}
+                  </div>
+                  {m.locations.length === 0 ? (
+                    <p className="text-muted-foreground text-xs">
+                      暂无固定地点。
+                      {session ? "点击“添加”后在画布放置坐标。" : "进入编辑后可新增地点。"}
+                    </p>
+                  ) : (
+                    <ul className="max-h-40 space-y-1 overflow-auto">
+                      {m.locations.map((loc, i) => {
+                        const key = `locations[${i}]`;
+                        const active = objectKey === key;
+                        return (
+                          <li key={loc.id}>
+                            <button
+                              type="button"
+                              className={`flex w-full items-center justify-between gap-2 rounded-md border px-2 py-1 text-left text-xs ${
+                                active
+                                  ? "border-primary bg-primary/10 font-medium"
+                                  : "hover:bg-muted/60"
+                              }`}
+                              onClick={() => {
+                                setVisible((v) => ({ ...v, locations: true }));
+                                setObjectKey(key);
+                                setCamera((prev) => ({
+                                  ...prev,
+                                  x: loc.at[0] - m.width / 2 / prev.scale,
+                                  y: loc.at[1] - m.height / 2 / prev.scale,
+                                }));
+                              }}
+                            >
+                              <span className="truncate">{loc.name}</span>
+                              <span className="text-muted-foreground shrink-0 font-mono">
+                                {loc.at[0]},{loc.at[1]}
+                              </span>
+                            </button>
+                          </li>
+                        );
+                      })}
+                    </ul>
+                  )}
+                </div>
+              )}
               <div className="space-y-2 border-t pt-3">
                 <label htmlFor="map-inspect-object" className="block font-medium">
                   定位对象
@@ -1035,7 +1440,7 @@ function MapSheet({
                 <select
                   id="map-inspect-object"
                   aria-label="定位配置项"
-                  className="bg-background max-w-full rounded border p-1"
+                  className="bg-background w-full rounded border p-1"
                   value={object?.key ?? ""}
                   onChange={(e) => {
                     const item = objects.find((o) => o.key === e.target.value);
@@ -1065,9 +1470,52 @@ function MapSheet({
                     <p className="border-primary bg-primary/5 rounded-md border px-2 py-1.5 font-medium">
                       已选中 · {layers[object.layer]} · {object.name}
                     </p>
-                    <code className="text-muted-foreground block max-h-24 overflow-auto text-xs break-all">
-                      {object.key} · {JSON.stringify(object.points)}
-                    </code>
+                    {!session ||
+                    (object.layer !== "locations" &&
+                      object.layer !== "regions" &&
+                      object.layer !== "starts") ? (
+                      <code className="text-muted-foreground block max-h-24 overflow-auto text-xs break-all">
+                        {object.key} · {JSON.stringify(object.points)}
+                      </code>
+                    ) : null}
+                    {session && tool === "select" && object.layer === "locations" && (
+                      <LocationEditor
+                        key={`${object.key}:${JSON.stringify(m.locations[object.index])}`}
+                        index={object.index}
+                        location={m.locations[object.index]}
+                        config={m}
+                        maps={maps}
+                        currentMapId={map.id}
+                        documents={documents}
+                        documentTypes={documentTypes}
+                        disabled={busy}
+                        commit={(edit) => commit(edit, object.key)}
+                        onDelete={deleteSelected}
+                      />
+                    )}
+                    {session && tool === "select" && object.layer === "regions" && (
+                      <RegionEditor
+                        key={`${object.key}:${JSON.stringify(m.regions[object.index])}`}
+                        index={object.index}
+                        region={m.regions[object.index]}
+                        config={m}
+                        documents={documents}
+                        disabled={busy}
+                        commit={(edit) => commit(edit, object.key)}
+                        onDelete={deleteSelected}
+                      />
+                    )}
+                    {session && tool === "select" && object.layer === "starts" && (
+                      <StartEditor
+                        key={`${object.key}:${JSON.stringify(m.starts[object.index])}`}
+                        index={object.index}
+                        start={m.starts[object.index]}
+                        otherDefaultOwner={otherDefaultOwner}
+                        config={m}
+                        disabled={busy}
+                        commit={(edit) => commit(edit, object.key)}
+                      />
+                    )}
                     {session &&
                       tool === "select" &&
                       (object.layer === "walls" || object.layer === "doors") && (
@@ -1086,7 +1534,10 @@ function MapSheet({
               <p className="text-muted-foreground border-t pt-3 text-xs break-all">
                 {path}
                 <br />
-                {m.width} × {m.height} px
+                {m.width} × {m.height} px ·{" "}
+                {m.grid.type === "square"
+                  ? `方格 ${m.grid.size}px/${m.grid.distance}${m.grid.unit}`
+                  : `无网格 ${m.grid.pixelsPerUnit}px/${m.grid.unit}`}
               </p>
             </>
           )}

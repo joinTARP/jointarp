@@ -60,7 +60,7 @@ const doorSchema = z
   .strict();
 
 /** 命名区域为主持提供空间语义；幕后区域只向主持描述。 */
-const regionSchema = z
+export const mapRegionSchema = z
   .object({
     id: mapIdSchema,
     name: z.string().trim().min(1).max(40).optional(),
@@ -146,7 +146,7 @@ export const mapConfigSchema = z
     vision: z.number().positive().optional(),
     walls: z.array(wallSchema).max(5000).default([]),
     doors: z.array(doorSchema).max(1000).default([]),
-    regions: z.array(regionSchema).max(500).default([]),
+    regions: z.array(mapRegionSchema).max(500).default([]),
     locations: z.array(mapLocationSchema).max(500).default([]),
     connections: z.array(mapConnectionSchema).max(500).default([]),
     starts: z.array(mapStartSchema).max(100).default([]),
