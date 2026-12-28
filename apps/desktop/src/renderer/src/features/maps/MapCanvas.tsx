@@ -1,6 +1,6 @@
 import type { MapTokenView } from "@jointarp/core/shared/map";
 import type { MapPoint } from "@jointarp/module/map";
-import { firstBlocked, footprintPixels, snapToGrid } from "@jointarp/module/map-geometry";
+import { footprintPixels, snapToGrid } from "@jointarp/module/map-geometry";
 import type Konva from "konva";
 import { LocateFixed, Maximize2, Minus, Plus } from "lucide-react";
 import { useEffect, useLayoutEffect, useEffectEvent, useState } from "react";
@@ -9,13 +9,7 @@ import { Circle, Group, Image as KonvaImage, Layer, Line, Stage, Text } from "re
 import { Button } from "../../components/ui/button";
 import { useDocumentImage } from "../modules/document-image";
 import { cameraFromTransform, cameraTransform, zoomCamera } from "./map-camera";
-import {
-  distanceText,
-  knownWalls,
-  summarizePlan,
-  type RoomMap,
-  type TokenPortrait,
-} from "./map-model";
+import { distanceText, summarizePlan, type RoomMap, type TokenPortrait } from "./map-model";
 import { mapUi, useMapUiSelector, type MovementPlan, type PendingRoute } from "./map-ui";
 import { MapTerrain } from "./MapTerrain";
 
@@ -244,9 +238,6 @@ export default function MapCanvas({
   const [dragging, setDragging] = useState(false);
   const previewPoint = planning && !dragging && resource.type === "scene" ? pointer : undefined;
   const last = plannedPath.at(-1) ?? ownTokenView?.at;
-  const blocked = Boolean(
-    last && previewPoint && firstBlocked([last, previewPoint], knownWalls(resource, view)),
-  );
   const preview =
     previewPoint && ownTokenView && (!plan || !("location" in plan))
       ? summarizePlan(map, {
@@ -255,6 +246,7 @@ export default function MapCanvas({
           waypoints: [...(plan ? plan.waypoints : []), previewPoint],
         })
       : undefined;
+  const blocked = Boolean(preview?.blocked);
   const pointAtPointer = (stage: Konva.Stage | null): MapPoint | undefined => {
     const position = stage?.getPointerPosition();
     if (!position) return;

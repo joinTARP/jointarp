@@ -1,12 +1,11 @@
 import { mapLineage } from "@jointarp/module/map";
-import { firstBlocked } from "@jointarp/module/map-geometry";
 import { Footprints, Maximize2, Undo2, X } from "lucide-react";
 import { lazy, Suspense, useEffect, useRef, useState } from "react";
 
 import { Button } from "../../components/ui/button";
 import { useRetainedDialogValue } from "../../components/ui/dialog";
 import { GameToolDialog } from "../sessions/GameToolDialog";
-import { distanceText, knownWalls, summarizePlan, useRoomMaps, type RoomMap } from "./map-model";
+import { distanceText, summarizePlan, useRoomMaps, type RoomMap } from "./map-model";
 import { mapUi, useMapUiSelector, type PendingRoute } from "./map-ui";
 
 let mapCanvasModule: Promise<typeof import("./MapCanvas")> | undefined;
@@ -193,12 +192,11 @@ export function MapDialog({ roomId }: { roomId: string }) {
       plan && !("location" in plan) && plan.token === own.token.id && plan.map === own.map
         ? plan
         : { token: own.token.id, map: own.map, waypoints: [] };
-    const last = current.waypoints.at(-1) ?? own.token.at;
     if (current.waypoints.length >= 50) return setWarning("路点最多 50 个");
-    if (firstBlocked([last, point], knownWalls(selected.resource, selected.view)))
-      return setWarning("路线不能穿过墙");
+    const nextPlan = { ...current, waypoints: [...current.waypoints, point] };
+    if (summarizePlan(selected, nextPlan)?.blocked) return setWarning("路线不能穿过墙");
     setWarning("");
-    mapUi.setPlan(roomId, { ...current, waypoints: [...current.waypoints, point] });
+    mapUi.setPlan(roomId, nextPlan);
   };
 
   const selectLocation = (location: string) => {

@@ -50,6 +50,43 @@ export function releaseFogCanvas(canvas: HTMLCanvasElement | undefined) {
   canvas.height = 0;
 }
 
+/** 在已有的底图像素上叠加方格网格线；未知或透明区域不受影响。 */
+export function paintSquareGrid(
+  context: Pick<
+    CanvasRenderingContext2D,
+    | "globalCompositeOperation"
+    | "strokeStyle"
+    | "lineWidth"
+    | "beginPath"
+    | "moveTo"
+    | "lineTo"
+    | "stroke"
+  >,
+  resource: Pick<MapResource, "type" | "width" | "height" | "grid">,
+  scale: number,
+  color: string,
+) {
+  if (resource.type !== "scene" || resource.grid.type !== "square") return;
+  const { size, offset } = resource.grid;
+  if (size <= 0 || size * scale < 8) return;
+  const mod = (value: number, period: number) => ((value % period) + period) % period;
+  const startX = mod(offset[0], size);
+  const startY = mod(offset[1], size);
+  context.globalCompositeOperation = "source-atop";
+  context.strokeStyle = color;
+  context.lineWidth = Math.max(1, 1 / scale);
+  context.beginPath();
+  for (let x = startX; x <= resource.width; x += size) {
+    context.moveTo(x, 0);
+    context.lineTo(x, resource.height);
+  }
+  for (let y = startY; y <= resource.height; y += size) {
+    context.moveTo(0, y);
+    context.lineTo(resource.width, y);
+  }
+  context.stroke();
+}
+
 export function createFogLayers(
   resource: MapResource,
   view: MapView,
@@ -87,6 +124,7 @@ export function createFogLayers(
     memoryContext.filter = "grayscale(0.9) brightness(0.45)";
     memoryContext.drawImage(image, 0, 0, resource.width, resource.height);
     memoryContext.filter = "none";
+    paintSquareGrid(memoryContext, resource, scale, "rgba(255, 255, 255, 0.08)");
   } else {
     memoryContext.fillStyle = fogColor;
     memoryContext.fillRect(0, 0, resource.width, resource.height);
@@ -106,8 +144,10 @@ export function createFogLayers(
     visibleContext.fill();
   }
   visibleContext.globalCompositeOperation = "source-in";
-  if (image) visibleContext.drawImage(image, 0, 0, resource.width, resource.height);
-  else visibleContext.clearRect(0, 0, resource.width, resource.height);
+  if (image) {
+    visibleContext.drawImage(image, 0, 0, resource.width, resource.height);
+    paintSquareGrid(visibleContext, resource, scale, "rgba(255, 255, 255, 0.16)");
+  } else visibleContext.clearRect(0, 0, resource.width, resource.height);
   return { memory, visible };
 }
 

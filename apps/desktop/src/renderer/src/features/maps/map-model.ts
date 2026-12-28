@@ -9,7 +9,7 @@ import type { MapPoint } from "@jointarp/module/map";
 import {
   decodeExploration,
   explorationGrid,
-  firstBlocked,
+  firstKnownBlocked,
   isExplored,
   measurePath,
   polylineSegments,
@@ -180,7 +180,7 @@ export function summarizePlan(map: RoomMap, plan: MovementPlan): PlanSummary | u
     path,
     length: explore ? null : round(measurePath(map.resource.grid, path).total),
     explore,
-    blocked: Boolean(firstBlocked(path, knownWalls(map.resource, map.view))),
+    blocked: Boolean(firstKnownBlocked(path, knownWalls(map.resource, map.view), bits, grid)),
   };
 }
 

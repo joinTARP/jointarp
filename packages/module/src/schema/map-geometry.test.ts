@@ -8,6 +8,7 @@ import {
   encodeExploration,
   explorationGrid,
   firstBlocked,
+  firstKnownBlocked,
   isExplored,
   markExplored,
   measurePath,
@@ -131,4 +132,138 @@ test("探索记录按格心标记并可编码往返", () => {
   // 超大底图限制总格数。
   const huge = explorationGrid({ grid: square("equal"), width: 20000, height: 20000 });
   assert.ok(huge.columns * huge.rows <= 512 * 512 + 2 * 512 + 1);
+});
+
+test("firstKnownBlocked 仅拦截进入未探索区之前的已知阻挡", () => {
+  const config = { grid: square("equal"), width: 1000, height: 600 };
+  const grid = explorationGrid(config);
+  const bits = createExploration(grid);
+  // 探索西室 [0, 500] x [0, 600]，东室 [500, 800] 与暗室 [800, 1000] 未探索。
+  markExplored(bits, grid, [
+    [0, 0],
+    [500, 0],
+    [500, 600],
+    [0, 600],
+  ]);
+  const westWall = { a: [500, 0] as const, b: [500, 200] as const };
+  const westWallBottom = { a: [500, 300] as const, b: [500, 600] as const };
+  const eastWall = { a: [800, 0] as const, b: [800, 400] as const };
+  const secretDoor = { a: [800, 400] as const, b: [800, 500] as const };
+  const walls = [westWall, westWallBottom, eastWall, secretDoor];
+
+  // 已探索房间内直接画线穿外墙（墙后是黑雾）=> 必须拦截。
+  const hitKnown = firstKnownBlocked(
+    [
+      [150, 250],
+      [650, 450],
+    ],
+    walls,
+    bits,
+    grid,
+  );
+  assert.ok(hitKnown);
+  assert.equal(hitKnown.segment, 0);
+
+  // 紧贴墙内侧画短线穿已知外墙 => 必须拦截。
+  assert.ok(
+    firstKnownBlocked(
+      [
+        [498, 100],
+        [502, 100],
+      ],
+      walls,
+      bits,
+      grid,
+    ),
+  );
+
+  // 从已探索区穿过门洞进入未探索区后再撞到未知墙或未揭示秘门 => 放行。
+  assert.equal(
+    firstKnownBlocked(
+      [
+        [150, 250],
+        [900, 250],
+      ],
+      walls,
+      bits,
+      grid,
+    ),
+    undefined,
+  );
+  assert.equal(
+    firstKnownBlocked(
+      [
+        [150, 250],
+        [650, 250],
+        [900, 450],
+      ],
+      walls,
+      bits,
+      grid,
+    ),
+    undefined,
+  );
+
+  // 起点就在未探索区 => 放行。
+  assert.equal(
+    firstKnownBlocked(
+      [
+        [650, 250],
+        [900, 250],
+      ],
+      walls,
+      bits,
+      grid,
+    ),
+    undefined,
+  );
+
+  // 已探索区先绕一段未撞墙，再从另一段穿过黑雾撞未知墙 => 放行。
+  assert.equal(
+    firstKnownBlocked(
+      [
+        [150, 250],
+        [450, 250],
+        [900, 250],
+      ],
+      walls,
+      bits,
+      grid,
+    ),
+    undefined,
+  );
+
+  // 从已探索区穿过黑雾再回到另一片已探索区后撞墙：进入黑雾前没撞墙 => 放行。
+  const reExploredBits = new Uint8Array(bits);
+  markExplored(reExploredBits, grid, [
+    [800, 0],
+    [1000, 0],
+    [1000, 600],
+    [800, 600],
+  ]);
+  const farWall = { a: [950, 0] as const, b: [950, 600] as const };
+  assert.equal(
+    firstKnownBlocked(
+      [
+        [150, 250],
+        [980, 250],
+      ],
+      [...walls, farWall],
+      reExploredBits,
+      grid,
+    ),
+    undefined,
+  );
+  // 若在进入黑雾前就撞到已探索区的墙 => 必须拦截。
+  assert.ok(
+    firstKnownBlocked(
+      [
+        [150, 250],
+        [980, 450],
+      ],
+      [...walls, farWall],
+      reExploredBits,
+      grid,
+    ),
+  );
 });
