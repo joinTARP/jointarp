@@ -163,6 +163,55 @@ test("移动意图只允许本人角色且不能穿墙，主持说明标注区�
   await assert.rejects(moveToken(db, { token: "角色/旅人", to: { region: "暗室" } }), /无法到达/);
 });
 
+test("穿过未探索区域墙线与未揭示秘门的移动意图不被提前拦截，执行时安全停在墙前", async () => {
+  const { db, roomId } = await room();
+  await updateMap(db, {
+    action: "place",
+    map: "测试场景",
+    document: "角色/旅人",
+    at: { start: "入口" },
+  });
+  // 从入口穿过中门进入未探索东室，再撞向 x=800 的未知墙线（未揭示暗门附近）。
+  const unknownWallInput = {
+    token: "角色/旅人",
+    map: "测试场景",
+    waypoints: [
+      [650, 250],
+      [900, 450],
+    ] as [number, number][],
+  };
+  const intent = prepareMovement(db, player, unknownWallInput);
+  assert.deepEqual(
+    { from: intent.from, length: intent.length, explore: intent.explore, unit: intent.unit },
+    { from: [150, 250], length: null, explore: true, unit: "尺" },
+  );
+
+  // 打开中门后按该意图执行，应安全停在 x=800 的墙前并返回 stoppedBy。
+  await updateMap(db, { action: "door", map: "测试场景", door: "中门", open: true });
+  const messageId = randomUUID();
+  const message: ChatMessage = {
+    id: messageId,
+    sequence: 1,
+    roomId,
+    createdAt: new Date().toISOString(),
+    status: "complete",
+    revision: 0,
+    kind: "message",
+    author: { kind: "player", id: player, label: "玩家" },
+    text: "穿过东室继续往里走",
+    intent: "action",
+    mentions: [],
+    movement: intent,
+  };
+  db.run(
+    db.query.insertInto("chat_messages").values({ id: messageId, data: JSON.stringify(message) }),
+  );
+  const stopped = await moveToken(db, { intent: messageId });
+  assert.equal(stopped.stoppedBy, "墙");
+  assert.ok(stopped.at[0] < 40);
+  assert.ok(stopped.remaining > 0);
+});
+
 test("概览地图只能提交固定地点，并在主持确认后移动到地点坐标", async () => {
   const { db, roomId } = await room(async (root) => {
     const [base] = await loadModuleMaps(root);

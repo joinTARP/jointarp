@@ -129,6 +129,56 @@ export function firstBlocked(
   return undefined;
 }
 
+function pointOnSegment(segment: Segment, t: number): Point {
+  return [
+    segment.a[0] + t * (segment.b[0] - segment.a[0]),
+    segment.a[1] + t * (segment.b[1] - segment.a[1]),
+  ];
+}
+
+function hasUnexplored(
+  segment: Segment,
+  endT: number,
+  bits: Uint8Array,
+  grid: ExplorationGrid,
+): boolean {
+  const span = distance(segment.a, segment.b) * endT;
+  const step = Math.max(grid.cell * 0.25, epsilon);
+  const count = Math.max(1, Math.ceil(span / step));
+  for (let sample = 0; sample <= count; sample++) {
+    const t = (endT * sample) / count;
+    if (!isExplored(bits, grid, pointOnSegment(segment, t))) return true;
+  }
+  return false;
+}
+
+/** 路线中第一处玩家已知的阻挡位置；进入未探索区域后的未知墙体不提前拦截。 */
+export function firstKnownBlocked(
+  path: readonly Point[],
+  blockers: readonly Segment[],
+  bits: Uint8Array,
+  grid: ExplorationGrid,
+): { readonly segment: number; readonly t: number } | undefined {
+  if (path.length < 2 || !isExplored(bits, grid, path[0]!)) return undefined;
+  for (let index = 1; index < path.length; index++) {
+    const move = { a: path[index - 1]!, b: path[index]! };
+    const segLen = distance(move.a, move.b);
+    let hit: number | undefined;
+    for (const blocker of blockers) {
+      const t = segmentIntersection(move, blocker);
+      if (t === undefined || (index === 1 && t < epsilon)) continue;
+      if (hit === undefined || t < hit) hit = t;
+    }
+    if (hit !== undefined) {
+      const backoff = Math.min(grid.cell * 0.25, segLen * 0.5);
+      const beforeT = segLen < epsilon ? 0 : Math.max(0, hit - backoff / segLen);
+      return hasUnexplored(move, beforeT, bits, grid) ? undefined : { segment: index - 1, t: hit };
+    }
+    if (hasUnexplored(move, 1, bits, grid)) return undefined;
+  }
+  return undefined;
+}
+
 export interface PathMeasure {
   /** 各路线点处的累计距离，按距离单位计。 */
   readonly cumulative: readonly number[];

@@ -1,6 +1,6 @@
 import {
   explorationGrid,
-  firstBlocked,
+  firstKnownBlocked,
   isExplored,
   measurePath,
   round,
@@ -82,12 +82,10 @@ export function prepareMovement(
       .filter((door) => !room.doors[door.id]?.revealed)
       .map((door) => ({ a: door.from, b: door.to })),
   ];
-  if (firstBlocked(path, walls)) throw new Error("移动路线不能穿过墙");
-  const explore = !isExplored(
-    explorationBits(map, room),
-    explorationGrid(map.config),
-    path.at(-1)!,
-  );
+  const bits = explorationBits(map, room);
+  const grid = explorationGrid(map.config);
+  if (firstKnownBlocked(path, walls, bits, grid)) throw new Error("移动路线不能穿过墙");
+  const explore = !isExplored(bits, grid, path.at(-1)!);
   return {
     ...input,
     from: token.at,
