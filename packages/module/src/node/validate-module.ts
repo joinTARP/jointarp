@@ -68,14 +68,9 @@ export async function validateModule(directory: string): Promise<ModuleValidatio
       try {
         const { maps, issues: mapIssues } = await loadModuleMapEntries(path);
         mapCount = maps.length;
-        const identities = new Set(
-          documents
-            .filter((document) => document.valid)
-            .map((document) => documentIdentity(document.path)),
-        );
         for (const issue of [
           ...mapIssues,
-          ...(await validateModuleMapReferences(path, maps, identities)),
+          ...(await validateModuleMapReferences(path, maps, documents, types)),
         ])
           add("map", issue.path, issue.message);
       } catch (error) {

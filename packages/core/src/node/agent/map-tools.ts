@@ -51,7 +51,7 @@ export function createMapTools(
       label: "读取地图",
       executionMode: "sequential",
       description:
-        "读取平台地图。省略 map 列出全部地图、是否对玩家可见及队伍所在；指定 map 返回区域（含秘密区域、备注与已探索比例）、门（位置、两侧区域、开关与秘门揭示状态）、起点、当前可通行方向的跨图连接 exits（from、map、to）和全部标记（区域、是否在队伍视野内、隐藏与遮挡）。坐标与距离使用地图的距离单位，原点在左上角，y 向下。结果含玩家不可见的信息，叙述时只描述角色能感知的部分。",
+        "读取平台地图。省略 map 列出全部地图、类型、是否对玩家可见及队伍所在；指定 map 返回地图类型、概览固定地点、区域（含秘密区域、备注与已探索比例）、门（位置、两侧区域、开关与秘门揭示状态）、起点、当前可通行方向的跨图连接 exits（from、map、to）和全部标记（区域、是否在队伍视野内、隐藏与遮挡）。概览地图只能前往配置的固定地点，不能提交任意坐标。坐标与距离使用地图的距离单位，原点在左上角，y 向下。结果含玩家不可见的信息，叙述时只描述角色能感知的部分。",
       parameters: Type.Object({
         map: Type.Optional(Type.String({ description: "地图 id 或名称" })),
       }),
@@ -65,7 +65,7 @@ export function createMapTools(
       label: "移动地图标记",
       executionMode: "sequential",
       description:
-        "在同一张地图上移动标记。intent 填携带移动意图的玩家消息 id，沿玩家计划路线执行；to 指定目的地，由平台绕开墙与关闭的门寻路。两者只能提供一个。until 限制本次移动的距离，用于受阻、被打断或分段移动。路线遇到墙或关闭的门时停在阻挡前并返回 stoppedBy；需要通过时先用 map_update 开门。返回新位置、所在区域、实际移动与剩余距离、新进入队伍视野的标记。先按规则裁定行动结果再移动，成功后才叙述到达；沿已配对出入口换图使用 map_update traverse；主持修正位置使用 place。",
+        "执行地图移动确认。scene 地图中 intent 沿玩家计划路线执行，to 指定目的地并由平台绕开墙与关闭的门寻路；概览地图中的 intent 表示前往固定地点，主持确认后移动到该地点。两者只能提供一个。until 限制 scene 地图本次移动的距离，用于受阻、被打断或分段移动。路线遇到墙或关闭的门时停在阻挡前并返回 stoppedBy；需要通过时先用 map_update 开门。返回新位置、所在区域、实际移动与剩余距离、新进入队伍视野的标记。先按规则裁定行动结果再移动，成功后才叙述到达；沿已配对出入口换图使用 map_update traverse；主持修正位置使用 place。",
       parameters: Type.Object({
         token: Type.Optional(Type.String({ description: "标记 id；使用 intent 时可省略" })),
         intent: Type.Optional(Type.String({ description: "携带移动意图的消息 id" })),

@@ -169,7 +169,7 @@ export async function createSession(
     if (!documentTypes.length || !documents.length) throw new Error("模组没有可用于开局的文档");
     const invalid = documents.find((document) => !document.valid);
     if (invalid) throw new Error(`请先修复模组文档 ${invalid.path}：${invalid.error}`);
-    const maps = await loadValidatedMaps(moduleCopy, documents);
+    const maps = await loadValidatedMaps(moduleCopy, documents, documentTypes);
     const room: GameRoom = {
       id,
       name,

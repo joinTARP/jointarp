@@ -1,6 +1,5 @@
 import { join } from "node:path";
 
-import { documentIdentity } from "@jointarp/module/document-path";
 import type { DocumentType } from "@jointarp/module/document-type";
 import { launchConfigSchema, validateLaunch, type LaunchConfig } from "@jointarp/module/flow";
 import type { ModuleMap } from "@jointarp/module/map";
@@ -24,14 +23,10 @@ export interface FrozenModule {
 export async function loadValidatedMaps(
   directory: string,
   documents: readonly RawModuleDocument[],
+  types: readonly DocumentType[],
 ): Promise<ModuleMap[]> {
   const maps = await loadModuleMaps(directory);
-  const identities = new Set(
-    documents
-      .filter((document) => document.valid)
-      .map((document) => documentIdentity(document.path)),
-  );
-  const issue = (await validateModuleMapReferences(directory, maps, identities))[0];
+  const issue = (await validateModuleMapReferences(directory, maps, documents, types))[0];
   if (issue) throw new Error(`地图 ${issue.path} 无效：${issue.message}`);
   return maps;
 }
@@ -85,7 +80,7 @@ export function loadFrozenModule(directory: string): Promise<FrozenModule> {
           })
         : undefined;
       if (launch) validateLaunch(launch, types, documents);
-      const maps = await loadValidatedMaps(directory, documents);
+      const maps = await loadValidatedMaps(directory, documents, types);
       return { types, documents, maps, launch };
     })();
     cached.set(directory, pending);

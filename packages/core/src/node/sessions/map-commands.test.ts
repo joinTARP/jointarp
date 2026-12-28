@@ -1,7 +1,7 @@
 import { test, onTestFinished } from "bun:test";
 import { strict as assert } from "node:assert";
 import { randomUUID } from "node:crypto";
-import { writeFile } from "node:fs/promises";
+import { mkdir, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 
 import { loadModuleMaps } from "@jointarp/module/node/module-maps";
@@ -14,6 +14,7 @@ import { prepareMovement } from "./map-intent";
 import { projectMapSection } from "./map-projection";
 import { initialMapState, readMapState } from "./map-state";
 import { updateAdventure } from "./room-storage";
+import { gameDirectoryForDatabase } from "./session-paths";
 import { createSession, openSessionDatabase } from "./session-store";
 
 const player = "8d03c680-4f8d-4d9e-ae52-6f95eaee7232";
@@ -31,7 +32,7 @@ async function room(prepare?: (root: string) => Promise<void>) {
   });
   const db = await openSessionDatabase(f.sessions, created.id);
   onTestFinished(() => db.close());
-  return { db, roomId: created.id };
+  return { db, roomId: created.id, sessions: f.sessions };
 }
 
 test("单起点地图在入队时把队伍角色放到起点", async () => {
@@ -160,6 +161,237 @@ test("移动意图只允许本人角色且不能穿墙，主持说明标注区�
   assert.deepEqual(moved.at, [27.5, 12.5]);
   assert.deepEqual(moved.regions, ["东室"]);
   await assert.rejects(moveToken(db, { token: "角色/旅人", to: { region: "暗室" } }), /无法到达/);
+});
+
+test("概览地图只能提交固定地点，并在主持确认后移动到地点坐标", async () => {
+  const { db, roomId } = await room(async (root) => {
+    const [base] = await loadModuleMaps(root);
+    await writeFile(join(root, "地点/集合点.json"), JSON.stringify({ discovered: false }));
+    await writeFile(
+      join(root, ".types/地点.fields.json"),
+      JSON.stringify({ fields: { discovered: { type: "boolean", mutable: true } } }),
+    );
+    await writeFile(
+      join(root, "maps/城镇.json"),
+      JSON.stringify({
+        ...base!.config,
+        name: "城镇概览",
+        type: "overview",
+        walls: [],
+        doors: [],
+        regions: [],
+        starts: [],
+        tokens: [],
+        locations: [
+          {
+            id: "tavern",
+            name: "老酒馆",
+            at: [650, 250],
+            document: "地点/集合点",
+            scene: "测试场景",
+          },
+          { id: "church", name: "旧教堂", at: [850, 450] },
+        ],
+      }),
+    );
+  });
+  await updateMap(db, {
+    action: "place",
+    map: "城镇",
+    label: "镇长",
+    at: { x: 42.5, y: 22.5 },
+  });
+  await updateMap(db, { action: "known", map: "城镇", known: true });
+  const withoutPartyMap = readMap(db, "城镇") as ReturnType<typeof readMap> & Record<string, any>;
+  assert.equal(withoutPartyMap.tokens.find((token: any) => token.id === "镇长").visible, true);
+  assert.deepEqual(
+    withoutPartyMap.locations.map((location: any) => [
+      location.id,
+      location.name,
+      location.at,
+      location.document,
+      location.visible,
+      location.scene,
+    ]),
+    [
+      ["tavern", "老酒馆", [32.5, 12.5], "地点/集合点", false, "测试场景"],
+      ["church", "旧教堂", [42.5, 22.5], undefined, true, undefined],
+    ],
+  );
+
+  await updateMap(db, {
+    action: "place",
+    map: "城镇",
+    document: "角色/旅人",
+    at: { x: 7.5, y: 12.5 },
+  });
+  const map = readMap(db, "城镇") as ReturnType<typeof readMap> & Record<string, any>;
+  assert.equal(map.type, "overview");
+  assert.deepEqual(
+    map.locations.map((location: any) => [
+      location.id,
+      location.name,
+      location.at,
+      location.document,
+      location.visible,
+      location.scene,
+    ]),
+    [
+      ["tavern", "老酒馆", [32.5, 12.5], "地点/集合点", false, "测试场景"],
+      ["church", "旧教堂", [42.5, 22.5], undefined, true, undefined],
+    ],
+  );
+
+  assert.throws(
+    () =>
+      prepareMovement(db, player, {
+        token: "角色/旅人",
+        map: "城镇",
+        location: "tavern",
+      }),
+    /没有可见地点/,
+  );
+  await mkdir(join(gameDirectoryForDatabase(db), "地点"), { recursive: true });
+  await writeFile(
+    join(gameDirectoryForDatabase(db), "地点/集合点.json"),
+    JSON.stringify({ $overlay: 1, values: { discovered: true }, removed: [] }),
+  );
+  const revealedMap = readMap(db, "城镇") as ReturnType<typeof readMap> & Record<string, any>;
+  assert.equal(revealedMap.locations.find((item: any) => item.id === "tavern").visible, true);
+
+  const intent = prepareMovement(db, player, {
+    token: "角色/旅人",
+    map: "城镇",
+    location: "tavern",
+  });
+  assert.equal("location" in intent && intent.location, "tavern");
+  assert.equal("locationName" in intent && intent.locationName, "老酒馆");
+  assert.equal("waypoints" in intent, false);
+  assert.equal(intent.length, null);
+
+  const messageId = randomUUID();
+  const prompt = movementPrompt(db, messageId, intent);
+  assert.match(prompt, /前往固定地点「老酒馆」/);
+  assert.match(prompt, /map_move/);
+  assert.match(prompt, new RegExp(`intent: "${messageId}"`));
+
+  const message: ChatMessage = {
+    id: messageId,
+    sequence: 1,
+    roomId,
+    createdAt: new Date().toISOString(),
+    status: "complete",
+    revision: 0,
+    kind: "message",
+    author: { kind: "player", id: player, label: "玩家" },
+    text: "去老酒馆",
+    intent: "action",
+    mentions: [],
+    movement: intent,
+  };
+  db.run(
+    db.query.insertInto("chat_messages").values({ id: messageId, data: JSON.stringify(message) }),
+  );
+  const moved = await moveToken(db, { intent: messageId });
+  assert.deepEqual(moved.at, [32.5, 12.5]);
+  assert.equal("location" in moved && moved.location, "tavern");
+  assert.equal("locationName" in moved && moved.locationName, "老酒馆");
+  assert.equal(readMapState(db).intents[messageId]?.progress, 1);
+  assert.equal(readMapState(db).tokens["角色/旅人"]!.map, "城镇");
+  assert.deepEqual(readMapState(db).tokens["角色/旅人"]!.at, [650, 250]);
+  await assert.rejects(
+    moveToken(db, { token: "角色/旅人", to: { x: 42.5, y: 22.5 } }),
+    /概览地图不支持自由坐标寻路/,
+  );
+  assert.throws(
+    () =>
+      prepareMovement(db, player, {
+        token: "角色/旅人",
+        map: "城镇",
+        waypoints: [[850, 450]],
+      }),
+    /概览地图只能前往固定地点/,
+  );
+});
+
+test("移动意图经过关闭的门中断后，开门可用同一意图恢复并完成探索", async () => {
+  const { db, roomId } = await room();
+  await updateMap(db, {
+    action: "place",
+    map: "测试场景",
+    document: "角色/旅人",
+    at: { start: "入口" },
+  });
+  const messageId = randomUUID();
+  const intent = prepareMovement(db, player, {
+    token: "角色/旅人",
+    map: "测试场景",
+    waypoints: [[650, 250]],
+  });
+  const message: ChatMessage = {
+    id: messageId,
+    sequence: 1,
+    roomId,
+    createdAt: new Date().toISOString(),
+    status: "complete",
+    revision: 0,
+    kind: "message",
+    author: { kind: "player", id: player, label: "玩家" },
+    text: "去看看守望者",
+    intent: "action",
+    mentions: [],
+    movement: intent,
+  };
+  db.run(
+    db.query.insertInto("chat_messages").values({ id: messageId, data: JSON.stringify(message) }),
+  );
+
+  const stopped = await moveToken(db, { intent: messageId, until: 100 });
+  assert.equal(stopped.stoppedBy, "门 中门 关闭");
+  assert.deepEqual(stopped.at, [22.5, 12.5]);
+  assert.equal(stopped.moved, 15);
+  assert.equal(stopped.remaining, 10);
+  assert.deepEqual(readMapState(db).tokens["角色/旅人"]?.at, [450, 250]);
+  assert.equal(readMapState(db).intents[messageId]?.progress, 15);
+
+  await updateMap(db, { action: "door", map: "测试场景", door: "中门", open: true });
+  const resumed = await moveToken(db, { intent: messageId });
+  assert.deepEqual(resumed.at, [32.5, 12.5]);
+  assert.equal(resumed.moved, 10);
+  assert.equal(resumed.remaining, 0);
+  assert.deepEqual(resumed.entered, ["东室"]);
+  assert.deepEqual(resumed.overlapping, ["守望者[守望者]"]);
+  assert.deepEqual(resumed.regions, ["东室"]);
+  assert.deepEqual(readMapState(db).tokens["角色/旅人"]?.at, [650, 250]);
+  assert.equal(readMapState(db).intents[messageId]?.progress, 25);
+  const explored = readMap(db, "测试场景") as ReturnType<typeof readMap> & Record<string, any>;
+  assert.ok(explored.regions.find((region: any) => region.id === "东室").explored > 0);
+});
+
+test("房间重启后恢复地图位置、门状态和探索记录", async () => {
+  const { db, roomId, sessions } = await room();
+  await updateMap(db, {
+    action: "place",
+    map: "测试场景",
+    document: "角色/旅人",
+    at: { start: "入口" },
+  });
+  await updateMap(db, { action: "door", map: "测试场景", door: "中门", open: true });
+  await moveToken(db, { token: "角色/旅人", to: { region: "东室" } });
+
+  const before = readMapState(db);
+  const beforeMap = readMap(db, "测试场景");
+  db.close();
+
+  const reopened = await openSessionDatabase(sessions, roomId);
+  onTestFinished(() => reopened.close());
+  const after = readMapState(reopened);
+  const afterMap = readMap(reopened, "测试场景");
+
+  assert.deepEqual(after.tokens["角色/旅人"], before.tokens["角色/旅人"]);
+  assert.deepEqual(after.maps["测试场景"]!.doors, before.maps["测试场景"]!.doors);
+  assert.equal(after.maps["测试场景"]!.explored, before.maps["测试场景"]!.explored);
+  assert.deepEqual(afterMap, beforeMap);
 });
 
 test("父子地图仅在两图均已知时公开关系，保持各自探索状态", async () => {

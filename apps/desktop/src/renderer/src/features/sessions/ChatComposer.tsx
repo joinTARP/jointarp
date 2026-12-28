@@ -579,7 +579,9 @@ export function ChatComposer({
                         composer.effectiveChatOnly
                           ? "移动意图只能随行动提交"
                           : plan
-                            ? "编辑移动路线"
+                            ? "location" in plan
+                              ? "更换目标地点"
+                              : "编辑移动路线"
                             : "在地图上规划本人角色的移动，随行动一起提交，由主持裁定结果"
                       }
                       onMouseDown={keepComposerFocus}
@@ -588,7 +590,9 @@ export function ChatComposer({
                       <Footprints aria-hidden="true" className="size-3.5" />
                       <span>
                         {plan && planSummary && planMap
-                          ? `移动 · ${distanceText(planSummary.length, planMap.resource.grid.unit, planSummary.explore)}`
+                          ? planSummary.location
+                            ? `移动 · 前往「${planSummary.location.name}」`
+                            : `移动 · ${distanceText(planSummary.length, planMap.resource.grid.unit, planSummary.explore)}`
                           : "移动"}
                       </span>
                     </Button>

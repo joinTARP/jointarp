@@ -129,9 +129,8 @@ export class ChatSync {
           this.projection(state).playerProjections.set(player.id, view);
         }
         // 聊天文本与运行指标频繁变化，文档未提交时复用公开投影。
-        const { entities, documentRevision, overlayRevision, overlays } = await projectEntities(
-          state.db,
-        );
+        const { entities, documents, documentRevision, overlayRevision, overlays } =
+          await projectEntities(state.db);
         if (state.closed) throw new ORPCError("UNAVAILABLE");
         if (generation !== roomGeneration(directory)) return;
         const selection = readAdventureState(state.db);
@@ -146,6 +145,7 @@ export class ChatSync {
               new Set(
                 selection.party.members.filter((member) => member.relay).map((member) => member.id),
               ),
+              documents,
             ),
           };
         return {

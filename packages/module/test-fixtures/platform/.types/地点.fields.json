@@ -1,1 +1,1 @@
-{ "fields": {} }
+{ "fields": { "discovered": { "type": "boolean", "mutable": true } } }

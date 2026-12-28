@@ -23,7 +23,7 @@ export function MovementCard({
   const progress = model.intents[messageId];
   const pending = submitted && progress === undefined;
   useEffect(() => {
-    if (!pending) return;
+    if (!pending || !("waypoints" in intent)) return;
     mapUi.showRoute(roomId, {
       messageId,
       sequence,
@@ -42,9 +42,11 @@ export function MovementCard({
     ? "已改为聊天，未提交"
     : progress === undefined
       ? "等待主持裁定"
-      : intent.length === null
-        ? `已走 ${progress} ${intent.unit}`
-        : `已走 ${progress} / ${intent.length} ${intent.unit}`;
+      : "location" in intent
+        ? "已抵达或由主持处理"
+        : intent.length === null
+          ? `已走 ${progress} ${intent.unit}`
+          : `已走 ${progress} / ${intent.length} ${intent.unit}`;
   return (
     <button
       type="button"
@@ -57,8 +59,10 @@ export function MovementCard({
       <Footprints aria-hidden="true" className="text-muted-foreground size-4 shrink-0" />
       <span className="min-w-0 flex-1">
         <span className="block truncate text-sm font-medium">
-          {name} · {intent.waypoints.length} 个路点 ·{" "}
-          {distanceText(intent.length, intent.unit, intent.explore)}
+          {name} ·{" "}
+          {"location" in intent
+            ? `前往「${intent.locationName}」`
+            : `${intent.waypoints.length} 个路点 · ${distanceText(intent.length, intent.unit, intent.explore)}`}
         </span>
         <span className="text-muted-foreground block text-xs">
           {map ? `${map.resource.name} · ` : ""}

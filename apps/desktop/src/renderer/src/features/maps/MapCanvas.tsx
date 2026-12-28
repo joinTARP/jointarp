@@ -179,6 +179,7 @@ export default function MapCanvas({
   interactive = false,
   maxFogResolution,
   onAddWaypoint,
+  onSelectLocation,
   className,
 }: {
   roomId: string;
@@ -192,6 +193,7 @@ export default function MapCanvas({
   interactive?: boolean;
   maxFogResolution?: number;
   onAddWaypoint?: (point: MapPoint) => void;
+  onSelectLocation?: (location: string) => void;
   className?: string;
 }) {
   const { resource, view } = map;
@@ -227,19 +229,30 @@ export default function MapCanvas({
   const transform = interactive ? camera : fit;
   const screen = 1 / transform.scale;
   const ownTokenView = view.tokens.find((token) => token.id === ownToken);
+  const selectedLocation =
+    plan && "location" in plan
+      ? view.locations.find((location) => location.id === plan.location)
+      : undefined;
+  const plannedPath = plan
+    ? "location" in plan
+      ? []
+      : ownTokenView
+        ? [ownTokenView.at, ...plan.waypoints]
+        : []
+    : [];
   const [pointer, setPointer] = useState<MapPoint>();
   const [dragging, setDragging] = useState(false);
-  const previewPoint = planning && !dragging ? pointer : undefined;
-  const last = plan?.waypoints.at(-1) ?? ownTokenView?.at;
+  const previewPoint = planning && !dragging && resource.type === "scene" ? pointer : undefined;
+  const last = plannedPath.at(-1) ?? ownTokenView?.at;
   const blocked = Boolean(
     last && previewPoint && firstBlocked([last, previewPoint], knownWalls(resource, view)),
   );
   const preview =
-    previewPoint && ownTokenView
+    previewPoint && ownTokenView && (!plan || !("location" in plan))
       ? summarizePlan(map, {
           map: resource.id,
           token: ownTokenView.id,
-          waypoints: [...(plan?.waypoints ?? []), previewPoint],
+          waypoints: [...(plan ? plan.waypoints : []), previewPoint],
         })
       : undefined;
   const pointAtPointer = (stage: Konva.Stage | null): MapPoint | undefined => {
@@ -251,6 +264,7 @@ export default function MapCanvas({
     ];
     if (point[0] < 0 || point[1] < 0 || point[0] > resource.width || point[1] > resource.height)
       return;
+    if (resource.type === "overview") return point;
     const snapped = snapToGrid(resource.grid, point, ownTokenView?.size ?? 1);
     if (
       snapped[0] >= 0 &&
@@ -275,9 +289,22 @@ export default function MapCanvas({
     if (event.evt.deltaY !== 0) zoom(event.evt.deltaY > 0 ? 1 / 1.15 : 1.15, pointer);
   };
   const handleClick = (event: Konva.KonvaEventObject<MouseEvent>) => {
-    if (!planning || !onAddWaypoint || event.evt.button !== 0 || dragging) return;
+    if (!planning || event.evt.button !== 0 || dragging) return;
     const point = pointAtPointer(event.target.getStage());
-    if (point) onAddWaypoint(point);
+    if (!point) return;
+    if (resource.type === "overview") {
+      const hitRadius = 24 / transform.scale;
+      const location = view.locations
+        .map((item) => ({
+          id: item.id,
+          distance: Math.hypot(item.at[0] - point[0], item.at[1] - point[1]),
+        }))
+        .filter((item) => item.distance <= hitRadius)
+        .sort((a, b) => a.distance - b.distance)[0];
+      if (location) onSelectLocation?.(location.id);
+      return;
+    }
+    onAddWaypoint?.(point);
   };
 
   return (
@@ -296,7 +323,7 @@ export default function MapCanvas({
           draggable={interactive}
           dragDistance={4}
           onMouseMove={(event) => {
-            if (!planning || dragging) return;
+            if (!planning || dragging || resource.type === "overview") return;
             const next = pointAtPointer(event.target.getStage());
             setPointer((current) => {
               if (!next && !current) return current;
@@ -358,31 +385,86 @@ export default function MapCanvas({
                 lineJoin="round"
               />
             ))}
-            {plan && ownTokenView ? (
+            {plan && ownTokenView && plannedPath.length > 1 ? (
               <>
                 <Line
-                  points={flatten([ownTokenView.at, ...plan.waypoints])}
+                  points={flatten(plannedPath)}
                   stroke="#60a5fa"
                   strokeWidth={3 * screen}
                   dash={[10 * screen, 6 * screen]}
                   lineCap="round"
                   lineJoin="round"
                 />
-                {plan.waypoints.map(([x, y], index) => (
-                  <Circle
-                    key={index}
-                    x={x}
-                    y={y}
-                    radius={(index === plan.waypoints.length - 1 ? 6 : 4) * screen}
-                    fill="#60a5fa"
-                    stroke="#eff6ff"
-                    strokeWidth={1.5 * screen}
-                  />
-                ))}
+                {"location" in plan
+                  ? null
+                  : plan.waypoints.map(([x, y], index) => (
+                      <Circle
+                        key={index}
+                        x={x}
+                        y={y}
+                        radius={(index === plan.waypoints.length - 1 ? 6 : 4) * screen}
+                        fill="#60a5fa"
+                        stroke="#eff6ff"
+                        strokeWidth={1.5 * screen}
+                      />
+                    ))}
               </>
             ) : null}
           </Layer>
           <Layer>
+            {resource.type === "overview"
+              ? view.locations.map((location) => {
+                  const isSelected = selectedLocation?.id === location.id;
+                  return (
+                    <Group
+                      key={location.id}
+                      x={location.at[0]}
+                      y={location.at[1]}
+                      onClick={(event) => {
+                        if (!planning || event.evt.button !== 0 || dragging) return;
+                        event.cancelBubble = true;
+                        onSelectLocation?.(location.id);
+                      }}
+                      onMouseEnter={(event) => {
+                        if (interactive) return;
+                        const point = event.target.getStage()?.getPointerPosition();
+                        if (point) setHover({ name: location.name, ...point });
+                      }}
+                      onMouseLeave={() => {
+                        if (!interactive) setHover(undefined);
+                      }}
+                    >
+                      {isSelected ? (
+                        <Circle
+                          radius={15 * screen}
+                          stroke="#60a5fa"
+                          strokeWidth={2.5 * screen}
+                          opacity={0.9}
+                        />
+                      ) : null}
+                      <Circle
+                        radius={10 * screen}
+                        fill={isSelected ? "#2563eb" : "#0f766e"}
+                        stroke={isSelected ? "#eff6ff" : "#ecfeff"}
+                        strokeWidth={2 * screen}
+                      />
+                      {interactive ? (
+                        <Text
+                          text={location.name}
+                          x={isSelected ? 18 * screen : 14 * screen}
+                          y={-7 * screen}
+                          fontSize={12 * screen}
+                          fontStyle={isSelected ? "bold" : "normal"}
+                          fill={isSelected ? "#dbeafe" : "#f8fafc"}
+                          shadowColor="#000"
+                          shadowBlur={3 * screen}
+                          shadowOpacity={0.8}
+                        />
+                      ) : null}
+                    </Group>
+                  );
+                })
+              : null}
             {view.tokens
               .filter((token) => token.document)
               .map((token) => {
@@ -481,11 +563,15 @@ export default function MapCanvas({
             className="bg-background/95 text-foreground pointer-events-none absolute bottom-3 left-3 max-w-[calc(100%-1.5rem)] rounded-lg px-3 py-2 text-xs shadow-lg"
           >
             {planning
-              ? blocked
-                ? "路线不能穿过墙"
-                : preview
-                  ? distanceText(preview.length, resource.grid.unit, preview.explore)
-                  : "点击添加路点 · 拖动平移 · 滚轮缩放"
+              ? resource.type === "overview"
+                ? selectedLocation
+                  ? `已选择「${selectedLocation.name}」 · 点击其他地点更换`
+                  : "点击固定地点 · 拖动平移 · 滚轮缩放"
+                : blocked
+                  ? "路线不能穿过墙"
+                  : preview
+                    ? distanceText(preview.length, resource.grid.unit, preview.explore)
+                    : "点击添加路点 · 拖动平移 · 滚轮缩放"
               : "拖动平移 · 滚轮缩放"}
           </div>
         </>

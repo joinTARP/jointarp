@@ -1,5 +1,7 @@
+import { documentIdentity } from "@jointarp/module/document-path";
 import type { MapPoint, ModuleMap } from "@jointarp/module/map";
 import { round } from "@jointarp/module/map-geometry";
+import type { ModuleDocument } from "@jointarp/module/module-document";
 
 import type { MapResource, MapSection, MapView } from "../../shared/map";
 import { isParty, partyVision, tokensOn, visibleTokens } from "./map-space";
@@ -10,6 +12,7 @@ export function mapResources(maps: readonly ModuleMap[]): MapResource[] {
     id,
     path,
     name: config.name,
+    type: config.type,
     ...(config.description ? { description: config.description } : {}),
     image: config.image,
     width: config.width,
@@ -30,7 +33,13 @@ export function projectMapSection(
   state: MapState,
   party: ReadonlyMap<string, string>,
   relayed: ReadonlySet<string> = new Set(),
+  documents: readonly Pick<ModuleDocument, "path" | "values">[] = [],
 ): MapSection {
+  const discovered = new Set(
+    documents
+      .filter((document) => document.values?.discovered === true)
+      .map((document) => documentIdentity(document.path)),
+  );
   const views: MapView[] = [];
   for (const map of maps) {
     const room = state.maps[map.id];
@@ -41,6 +50,7 @@ export function projectMapSection(
     const visible = visibleTokens(map, state, party, polygons);
     views.push({
       id: map.id,
+      type: map.config.type,
       ...(map.config.parent && state.maps[map.config.parent]?.known
         ? { parent: map.config.parent }
         : {}),
@@ -57,6 +67,14 @@ export function projectMapSection(
       barriers: map.config.doors
         .filter((door) => !room.doors[door.id]?.revealed)
         .map((door) => [door.from, door.to] as const),
+      locations: map.config.locations
+        .filter((location) => !location.document || discovered.has(location.document))
+        .map((location) => ({
+          id: location.id,
+          name: location.name,
+          at: location.at,
+          ...(location.scene ? { scene: location.scene } : {}),
+        })),
       tokens: tokensOn(state, map.id)
         .filter(([id]) => visible.has(id))
         .map(([id, token]) => {

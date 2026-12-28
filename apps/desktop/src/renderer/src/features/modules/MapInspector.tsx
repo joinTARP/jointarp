@@ -14,6 +14,7 @@ import {
   Scan,
   Spline,
   Undo2,
+  Redo2,
   X,
 } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
@@ -23,6 +24,7 @@ import { Button } from "../../components/ui/button";
 import { desktopOrpc, desktopRpc } from "../../desktop-rpc";
 import { withCleanup } from "../../with-cleanup";
 import { useDocumentImage } from "./document-image";
+import { pushMapEdit, redoMapEdit, undoMapEdit, type MapEditHistory } from "./map-editor-history";
 import { previewSight } from "./map-inspector-sight";
 import { MapConnections } from "./MapConnections";
 
@@ -69,30 +71,66 @@ export function MapInspector({ path }: { path: string }) {
         widthClassName="max-w-6xl"
       />
       <section className="mx-auto max-w-6xl space-y-3 px-4 py-4 sm:px-7">
-        <div className="flex flex-wrap items-center gap-3">
-          {selected && (
-            <select
-              aria-label="选择地图"
-              className="bg-background max-w-full min-w-0 rounded-lg border px-3 py-1.5 text-sm"
-              disabled={!!pinned}
-              value={selected.id}
-              onChange={(e) => setLastMap(maps.find((map) => map.id === e.target.value))}
+        <div className="bg-background rounded-xl border p-3">
+          <div className="mb-3 flex items-center justify-between gap-3">
+            <div>
+              <h2 className="font-medium">模组地图</h2>
+              <p className="text-muted-foreground text-xs">
+                {query.isPending ? "正在读取地图…" : `${maps.length} 张地图`}
+              </p>
+            </div>
+            <Button
+              variant="outline"
+              disabled={query.isFetching || !!pinned}
+              onClick={() => void query.refetch()}
             >
-              {stale && <option value={selected.id}>{selected.config.name}（上次有效配置）</option>}
-              {hierarchy.map((map) => (
-                <option key={map.id} value={map.id}>
-                  {map.label} · {map.id}
-                </option>
-              ))}
-            </select>
+              {query.isFetching ? "读取中…" : "重新加载"}
+            </Button>
+          </div>
+          {query.isPending && (
+            <p className="text-muted-foreground py-6 text-center">正在读取地图列表…</p>
           )}
-          <Button
-            variant="outline"
-            disabled={query.isFetching || !!pinned}
-            onClick={() => void query.refetch()}
-          >
-            {query.isFetching ? "读取中…" : "重新加载"}
-          </Button>
+          {!query.isPending && query.data && maps.length === 0 && (
+            <p className="text-muted-foreground py-6 text-center">
+              maps 目录中没有可用地图。添加 JSON 或 TOML 地图后重新加载。
+            </p>
+          )}
+          {maps.length > 0 && (
+            <div className="grid gap-2 sm:grid-cols-2 lg:grid-cols-3">
+              {hierarchy.map((entry) => {
+                const item = maps.find((map) => map.id === entry.id)!;
+                const active = selected?.id === item.id;
+                return (
+                  <div
+                    className={`rounded-lg border p-3 ${active ? "border-primary bg-primary/5" : ""}`}
+                    key={item.id}
+                  >
+                    <div className="flex items-start justify-between gap-2">
+                      <div className="min-w-0">
+                        <p className="truncate font-medium">{item.config.name}</p>
+                        <p className="text-muted-foreground truncate text-xs">{entry.label}</p>
+                      </div>
+                      <span className="text-muted-foreground shrink-0 text-xs">
+                        {item.config.type === "overview" ? "概览" : "场景"}
+                      </span>
+                    </div>
+                    <p className="text-muted-foreground mt-2 text-xs">
+                      {item.config.width} × {item.config.height} px
+                    </p>
+                    <Button
+                      className="mt-3 w-full"
+                      size="sm"
+                      variant={active ? "secondary" : "outline"}
+                      disabled={!!pinned}
+                      onClick={() => setLastMap(item)}
+                    >
+                      {active ? "当前地图" : "查看并编辑"}
+                    </Button>
+                  </div>
+                );
+              })}
+            </div>
+          )}
         </div>
         {query.error && <p role="alert">{query.error.message}</p>}
         {query.data?.issues.map((issue) => (
@@ -101,7 +139,10 @@ export function MapInspector({ path }: { path: string }) {
           </p>
         ))}
         {(stale || (query.error && selected)) && (
-          <p role="status">读取失败，画布保留上次有效配置。修正文件后可重新加载。</p>
+          <p role="status">
+            {selected.config.name}
+            （上次有效配置）：读取失败，画布保留上次有效配置。修正文件后可重新加载。
+          </p>
         )}
         {query.data && !selected && <p>模组的 maps 目录中没有可预览的地图。</p>}
         {selected && (
@@ -127,7 +168,8 @@ type Layer = keyof typeof layers;
 
 function useMapPreview(config: MapConfig) {
   const [session, setSession] = useState<{ config: MapConfig; revision: string }>();
-  const [edits, setEdits] = useState<MapEdit[]>([]);
+  const [history, setHistory] = useState<MapEditHistory>({ past: [], future: [] });
+  const edits = history.past;
   const [moving, setMoving] = useState<VertexEdit>();
   const m = (() => {
     if (!session) return config;
@@ -174,7 +216,8 @@ function useMapPreview(config: MapConfig) {
     session,
     setSession,
     edits,
-    setEdits,
+    history,
+    setHistory,
     moving,
     setMoving,
     visible,
@@ -211,7 +254,8 @@ function MapSheet({
     session,
     setSession,
     edits,
-    setEdits,
+    history,
+    setHistory,
     moving,
     setMoving,
     visible,
@@ -252,7 +296,7 @@ function MapSheet({
     setDiscard(false);
   }
   function commit(edit: MapEdit) {
-    setEdits((prev) => [...prev, edit]);
+    setHistory((prev) => pushMapEdit(prev, edit));
     setDiscard(false);
     setObjectKey("");
     selectTool("select");
@@ -261,7 +305,7 @@ function MapSheet({
     setRelationships(false);
     selectTool("select");
     setSession(undefined);
-    setEdits([]);
+    setHistory({ past: [], future: [] });
     setMoving(undefined);
     setDiscard(false);
     pin(undefined);
@@ -291,7 +335,11 @@ function MapSheet({
     return withCleanup(
       async () => {
         try {
-          await desktopRpc.modules.saveMapEdit({ ...file, revision: session.revision, edits });
+          await desktopRpc.modules.saveMapEdit({
+            ...file,
+            revision: session.revision,
+            edits: [...edits],
+          });
           await reload();
           finish();
           setMessage("地图已保存");
@@ -349,10 +397,16 @@ function MapSheet({
   function undo() {
     if (line.length) return setLine(line.slice(0, -1));
     if (first) return setFirst(undefined);
-    if (!edits.length) return;
+    if (!history.past.length) return;
     selectTool("select");
     setObjectKey("");
-    setEdits(edits.slice(0, -1));
+    setHistory((prev) => undoMapEdit(prev));
+  }
+  function redo() {
+    if (!history.future.length) return;
+    selectTool("select");
+    setObjectKey("");
+    setHistory((prev) => redoMapEdit(prev));
   }
   function chooseTool(value: typeof tool) {
     setRelationships(false);
@@ -373,8 +427,16 @@ function MapSheet({
         : relationships
           ? "点击底图选取起点位置，已有起点可直接配对。"
           : session
-            ? "点击墙线或门可选中，拖动白色顶点调整形状。"
+            ? "点击墙线或门选中，按 Delete 删除，拖动白色顶点调整形状。"
             : "点击底图查看坐标与视野，拖动画布平移。";
+  const deleteSelected = () => {
+    if (!object || (object.layer !== "walls" && object.layer !== "doors")) return;
+    commit({
+      kind: "delete",
+      layer: object.layer,
+      index: Number(object.key.match(/\d+/)![0]),
+    });
+  };
   return (
     <section
       aria-label="地图工作区"
@@ -387,9 +449,23 @@ function MapSheet({
         if (mod && !e.shiftKey && e.key.toLowerCase() === "s") {
           e.preventDefault();
           if (canSave) void save();
+        } else if (
+          (mod && e.shiftKey && e.key.toLowerCase() === "z") ||
+          (e.ctrlKey && !e.shiftKey && e.key.toLowerCase() === "y")
+        ) {
+          e.preventDefault();
+          redo();
         } else if (mod && !e.shiftKey && e.key.toLowerCase() === "z") {
           e.preventDefault();
           undo();
+        } else if (
+          (e.key === "Delete" || e.key === "Backspace") &&
+          tool === "select" &&
+          object &&
+          (object.layer === "walls" || object.layer === "doors")
+        ) {
+          e.preventDefault();
+          deleteSelected();
         } else if (e.key === "Escape" && tool !== "select") {
           e.preventDefault();
           chooseTool("select");
@@ -405,7 +481,12 @@ function MapSheet({
       }}
     >
       <header className="flex flex-wrap items-center gap-2 border-b px-3 py-2">
-        <strong className="mr-auto truncate">{m.name}</strong>
+        <div className="mr-auto min-w-0">
+          <strong className="block truncate">{m.name}</strong>
+          <span className="text-muted-foreground block truncate text-xs">
+            {session ? `编辑中 · ${path}` : path}
+          </span>
+        </div>
         {session ? (
           <>
             <span role="status" className="text-muted-foreground text-xs">
@@ -414,6 +495,15 @@ function MapSheet({
             <Button size="sm" variant="ghost" disabled={busy || !dirty} onClick={undo}>
               <Undo2 />
               撤销
+            </Button>
+            <Button
+              size="sm"
+              variant="ghost"
+              disabled={busy || !history.future.length}
+              onClick={redo}
+            >
+              <Redo2 />
+              重做
             </Button>
             <Button size="sm" disabled={!canSave} onClick={() => void save()}>
               <Save />
@@ -634,7 +724,7 @@ function MapSheet({
                       Math.max(0, Math.min(m.height, Math.round(pt.y))),
                     ];
                     if (at.some((v, i) => v !== start.handle!.at[i]))
-                      setEdits((prev) => [...prev, { ...start.handle!, at }]);
+                      setHistory((prev) => pushMapEdit(prev, { ...start.handle!, at }));
                     setDiscard(false);
                   }
                   setMoving(undefined);
@@ -724,10 +814,12 @@ function MapSheet({
                 m.regions.map((r, i) => (
                   <polygon
                     data-object={`regions[${i}]`}
+                    data-selected={objectKey === `regions[${i}]` ? "true" : undefined}
                     key={r.id}
                     points={r.points.join(" ")}
-                    fill="#38bdf833"
-                    stroke="#38bdf8"
+                    fill={objectKey === `regions[${i}]` ? "#22d3ee55" : "#38bdf833"}
+                    stroke={objectKey === `regions[${i}]` ? "#67e8f9" : "#38bdf8"}
+                    strokeWidth={objectKey === `regions[${i}]` ? 2.5 : 1}
                     vectorEffect="non-scaling-stroke"
                   >
                     <title>{r.name ?? r.id}</title>
@@ -735,7 +827,11 @@ function MapSheet({
                 ))}
               {visible.walls &&
                 m.walls.map((w, i) => (
-                  <g key={i} data-object={`walls[${i}]`}>
+                  <g
+                    key={i}
+                    data-object={`walls[${i}]`}
+                    data-selected={objectKey === `walls[${i}]` ? "true" : undefined}
+                  >
                     <polyline
                       points={w.points.join(" ")}
                       fill="none"
@@ -746,8 +842,8 @@ function MapSheet({
                     <polyline
                       points={w.points.join(" ")}
                       fill="none"
-                      stroke="#f8fafc"
-                      strokeWidth="2"
+                      stroke={objectKey === `walls[${i}]` ? "#22d3ee" : "#f8fafc"}
+                      strokeWidth={objectKey === `walls[${i}]` ? 4 : 2}
                       vectorEffect="non-scaling-stroke"
                     />
                   </g>
@@ -756,13 +852,14 @@ function MapSheet({
                 m.doors.map((d, i) => (
                   <line
                     data-object={`doors[${i}]`}
+                    data-selected={objectKey === `doors[${i}]` ? "true" : undefined}
                     key={d.id}
                     x1={d.from[0]}
                     y1={d.from[1]}
                     x2={d.to[0]}
                     y2={d.to[1]}
-                    stroke="#f59e0b"
-                    strokeWidth="5"
+                    stroke={objectKey === `doors[${i}]` ? "#fde047" : "#f59e0b"}
+                    strokeWidth={objectKey === `doors[${i}]` ? 8 : 5}
                     strokeDasharray={d.open ? "6 4" : undefined}
                     vectorEffect="non-scaling-stroke"
                   >
@@ -776,12 +873,14 @@ function MapSheet({
                 m.starts.map((s, i) => (
                   <circle
                     data-object={`starts[${i}]`}
+                    data-selected={objectKey === `starts[${i}]` ? "true" : undefined}
                     key={s.id}
                     cx={s.at[0]}
                     cy={s.at[1]}
-                    r={m.width / 180}
-                    fill="#2dd4bf"
-                    stroke="#111"
+                    r={objectKey === `starts[${i}]` ? m.width / 140 : m.width / 180}
+                    fill={objectKey === `starts[${i}]` ? "#5eead4" : "#2dd4bf"}
+                    stroke={objectKey === `starts[${i}]` ? "#ecfeff" : "#111"}
+                    strokeWidth={objectKey === `starts[${i}]` ? 2 : 1}
                   >
                     <title>{s.name}</title>
                   </circle>
@@ -963,7 +1062,9 @@ function MapSheet({
 
                 {object && (
                   <div className="space-y-2">
-                    <p>{object.name}</p>
+                    <p className="border-primary bg-primary/5 rounded-md border px-2 py-1.5 font-medium">
+                      已选中 · {layers[object.layer]} · {object.name}
+                    </p>
                     <code className="text-muted-foreground block max-h-24 overflow-auto text-xs break-all">
                       {object.key} · {JSON.stringify(object.points)}
                     </code>
@@ -974,16 +1075,9 @@ function MapSheet({
                           size="sm"
                           variant="destructive"
                           disabled={busy}
-                          onClick={() => {
-                            if (object.layer === "walls" || object.layer === "doors")
-                              commit({
-                                kind: "delete",
-                                layer: object.layer,
-                                index: Number(object.key.match(/\d+/)![0]),
-                              });
-                          }}
+                          onClick={deleteSelected}
                         >
-                          删除所选
+                          删除所选（Delete）
                         </Button>
                       )}
                   </div>

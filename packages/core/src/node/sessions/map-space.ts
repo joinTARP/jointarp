@@ -85,13 +85,24 @@ export function visionRadius(map: ModuleMap, token: MapTokenState): number | und
   return units === undefined ? undefined : units * pixelsPerUnit(map.config.grid);
 }
 
-/** 同图队伍角色各自的可见范围，全队共享。 */
+/** 同图队伍角色各自的可见范围，全队共享；已知概览地图始终整图可见。 */
 export function partyVision(
   map: ModuleMap,
   room: MapRoomState,
   state: MapState,
   party: ReadonlyMap<string, string>,
 ): { readonly token: string; readonly polygon: MapPoint[] }[] {
+  if (map.config.type === "overview") {
+    const polygon: MapPoint[] = [
+      [0, 0],
+      [map.config.width, 0],
+      [map.config.width, map.config.height],
+      [0, map.config.height],
+    ];
+    const members = tokensOn(state, map.id).filter(([, token]) => isParty(token, party));
+    if (members.length) return members.map(([id]) => ({ token: id, polygon }));
+    return room.known ? [{ token: map.id, polygon }] : [];
+  }
   const blockers = visionBlockers(map, room, state, party);
   return tokensOn(state, map.id)
     .filter(([, token]) => isParty(token, party))
