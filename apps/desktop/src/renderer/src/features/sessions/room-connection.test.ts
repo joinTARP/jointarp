@@ -14,7 +14,8 @@ import type { GameClient } from "./game-client";
 import { RoomConnection, type LocalRoomModuleLoader } from "./room-connection";
 
 async function until(predicate: () => boolean) {
-  for (let i = 0; i < 100; i++) {
+  // 合并确认最迟约 100 ms 发出，等待上限需覆盖这段延迟。
+  for (const deadline = Date.now() + 2000; Date.now() < deadline;) {
     if (predicate()) return;
     await new Promise((resolve) => setTimeout(resolve, 1));
   }
@@ -115,7 +116,7 @@ test("多个面板共享一个订阅，最后离开取消并清除房间数据",
   const releaseB = connection.retain();
   await until(() => connection.getSnapshot().connected);
   assert.equal(f.counts.subscriptions, 1);
-  await until(() => f.acknowledgments.length === 1);
+  await until(() => f.acknowledgments.at(-1) === 1);
   releaseA();
   assert.equal(f.counts.active, 1);
   releaseB();
@@ -133,11 +134,17 @@ test("重连从已应用聊天游标恢复，新状态快照不重置聊天，�
   try {
     await until(
       () =>
-        connection.getSnapshot().submissionMode.mode === "manual" && f.acknowledgments.length === 2,
+        connection.getSnapshot().submissionMode.mode === "manual" && f.acknowledgments.at(-1) === 2,
     );
     f.state.entities.monster.document = { ...f.state.entities.monster.document, values: { hp: 2 } };
+    const acknowledged = f.acknowledgments.length;
     connection.reconnect();
-    await until(() => f.counts.subscriptions === 2 && f.acknowledgments.length === 4);
+    await until(
+      () =>
+        f.counts.subscriptions === 2 &&
+        f.acknowledgments.length > acknowledged &&
+        f.acknowledgments.at(-1) === 2,
+    );
     assert.deepEqual(f.cursors, [0, 1]);
     assert.equal(f.counts.histories, 1);
     assert.equal(f.counts.resources, 1);
@@ -145,6 +152,58 @@ test("重连从已应用聊天游标恢复，新状态快照不重置聊天，�
     assert.deepEqual(connection.getSnapshot().submissionMode, { mode: "manual", revision: 1 });
   } finally {
     release();
+  }
+});
+
+test("确认合并发送不阻塞处理，空闲时限时确认，确认失败后重新同步", async () => {
+  const f = fixture();
+  f.enqueue(
+    Array.from({ length: 20 }, (_, i) => ({
+      type: "mode" as const,
+      cursor: i + 1,
+      snapshot: { mode: "manual" as const, revision: i + 1 },
+    })),
+  );
+  const requests: { sequence: number; resolve: () => void; reject: (error: Error) => void }[] = [];
+  f.client.room.acknowledge = (input) =>
+    new Promise<void>((resolve, reject) =>
+      requests.push({ sequence: input.sequence, resolve, reject }),
+    );
+  const settle = async () => {
+    for (let i = 0; i < 10; i++) await new Promise((resolve) => setImmediate(resolve));
+  };
+  useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+  const connection = new RoomConnection(f.client, f.state.sections.room.id, f.localModule);
+  const release = connection.retain();
+  try {
+    await settle();
+    // 首个确认在途时其余通知照常应用，只有一个请求在途。
+    assert.equal(connection.getSnapshot().submissionMode.revision, 20);
+    assert.deepEqual(
+      requests.map((request) => request.sequence),
+      [16],
+    );
+    requests[0]!.resolve();
+    await settle();
+    assert.equal(requests.length, 1);
+    // 不再有新通知时，剩余已处理序号在限定延迟内确认。
+    advanceTimersByTime(100);
+    await settle();
+    assert.deepEqual(
+      requests.map((request) => request.sequence),
+      [16, 21],
+    );
+    requests[1]!.reject(new Error("确认请求失败"));
+    await settle();
+    assert.match(connection.getSnapshot().error?.message ?? "", /确认请求失败/);
+    assert.equal(f.counts.active, 0);
+    advanceTimersByTime(1_000);
+    await settle();
+    assert.equal(f.counts.subscriptions, 2);
+    assert.equal(connection.getSnapshot().connected, true);
+  } finally {
+    release();
+    useRealTimers();
   }
 });
 
@@ -341,7 +400,7 @@ test("事件流过期后刷新已加载旧消息和离线新增消息，分页�
         last?.kind === "message" &&
         last.text === "分页期间到达的新内容" &&
         snapshot.connected &&
-        f.acknowledgments.length >= 4
+        f.acknowledgments.at(-1) === 3
       );
     });
     const first = connection.getSnapshot().messages[0];
@@ -883,7 +942,7 @@ test("房间订阅直接应用运行和草稿快照，确认旧版本但不重�
   connection.onChat((event) => seen.push(event.cursor));
   const release = connection.retain();
   try {
-    await until(() => f.acknowledgments.length === 6);
+    await until(() => f.acknowledgments.at(-1) === 6);
     assert.equal(lookups, 0);
     assert.deepEqual(seen, [1, 3, 4, 5]);
     assert.equal(connection.getSnapshot().runs[0]?.status, "complete");

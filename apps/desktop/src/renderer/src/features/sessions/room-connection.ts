@@ -12,6 +12,7 @@ import type { ModuleDocument } from "@shared/desktop-api";
 
 import type { RendererDocumentEvaluator } from "../documents/computation/document-worker-protocol";
 import { WorkerDocumentEvaluator } from "../documents/computation/worker-document-evaluator";
+import { DeliveryAcknowledger } from "./delivery-acknowledger";
 import { reconnectDelay, type GameClient } from "./game-client";
 import { RoomChatStore, emptyRoomChat, type RoomChatSnapshot } from "./room-chat-store";
 import { RoomStateStore } from "./room-state-store";
@@ -380,65 +381,75 @@ export class RoomConnection {
           if (!refreshChat) this.chat.initialize(page);
           refreshChat = false;
         }
-        const stream = await this.client.room.subscribe(
-          {
-            roomId: this.roomId,
-            protocolVersion: ROOM_PROTOCOL_VERSION,
-            baselineVersion: this.state.resources!.baseline.version,
-            afterChatCursor: this.cursor,
-            afterChatStreamId: this.chatStreamId,
-          },
-          { signal },
-        );
-        if (signal.aborted) return;
-        this.replica!.resetBaseline();
+        // 确认失败或本次订阅结束时只中止这条订阅；旧订阅的迟到确认房主按未知订阅忽略。
+        const subscription = new AbortController();
+        const abortSubscription = () => subscription.abort(signal.reason);
+        signal.addEventListener("abort", abortSubscription, { once: true });
         let deliveryId: string | undefined;
-        let deliverySequence = 0;
-        for await (const notification of stream) {
-          if (signal.aborted) return;
-          if (
-            (deliveryId && deliveryId !== notification.delivery.id) ||
-            notification.delivery.seq !== deliverySequence + 1
-          )
-            throw new Error("房间通知不连续，需要重新同步");
-          deliveryId = notification.delivery.id;
-          if (notification.type === "state") {
-            if (this.replica!.apply(notification.frame)) {
-              const current = this.replica!.getSnapshot()!;
-              this.syncEvaluator(this.state.replica, current);
-              this.publish({ replica: current, connected: true, error: undefined });
-            }
-          } else {
-            const event = notification.event;
-            if (event.cursor <= this.cursor) {
-              await this.client.room.acknowledge(
-                {
-                  roomId: this.roomId,
-                  subscriptionId: notification.delivery.id,
-                  sequence: notification.delivery.seq,
-                },
-                { signal },
-              );
-              deliverySequence = notification.delivery.seq;
-              continue;
-            }
-            const previousChat = this.chat.getSnapshot();
-            this.chat.applyEvent(event);
-            this.cursor = event.cursor;
-            if (this.chat.getSnapshot() !== previousChat)
-              for (const listener of this.eventListeners) listener(event);
-          }
-          await this.client.room.acknowledge(
+        let acknowledgeError: { cause: unknown } | undefined;
+        const acknowledger = new DeliveryAcknowledger(
+          (sequence) =>
+            this.client.room.acknowledge(
+              { roomId: this.roomId, subscriptionId: deliveryId!, sequence },
+              { signal: subscription.signal },
+            ),
+          (cause) => {
+            acknowledgeError ??= { cause };
+            subscription.abort(cause);
+          },
+        );
+        try {
+          const stream = await this.client.room.subscribe(
             {
               roomId: this.roomId,
-              subscriptionId: notification.delivery.id,
-              sequence: notification.delivery.seq,
+              protocolVersion: ROOM_PROTOCOL_VERSION,
+              baselineVersion: this.state.resources!.baseline.version,
+              afterChatCursor: this.cursor,
+              afterChatStreamId: this.chatStreamId,
             },
-            { signal },
+            { signal: subscription.signal },
           );
-          deliverySequence = notification.delivery.seq;
-          attempt = 0;
+          if (signal.aborted) return;
+          this.replica!.resetBaseline();
+          let deliverySequence = 0;
+          for await (const notification of stream) {
+            if (signal.aborted) return;
+            if (acknowledgeError) break;
+            if (
+              (deliveryId && deliveryId !== notification.delivery.id) ||
+              notification.delivery.seq !== deliverySequence + 1
+            )
+              throw new Error("房间通知不连续，需要重新同步");
+            deliveryId = notification.delivery.id;
+            if (notification.type === "state") {
+              if (this.replica!.apply(notification.frame)) {
+                const current = this.replica!.getSnapshot()!;
+                this.syncEvaluator(this.state.replica, current);
+                this.publish({ replica: current, connected: true, error: undefined });
+              }
+            } else {
+              const event = notification.event;
+              // 重复事件不再派发，但仍计入累计确认。
+              if (event.cursor > this.cursor) {
+                const previousChat = this.chat.getSnapshot();
+                this.chat.applyEvent(event);
+                this.cursor = event.cursor;
+                if (this.chat.getSnapshot() !== previousChat)
+                  for (const listener of this.eventListeners) listener(event);
+              }
+            }
+            deliverySequence = notification.delivery.seq;
+            acknowledger.processed(deliverySequence);
+            attempt = 0;
+          }
+        } catch (error) {
+          throw acknowledgeError ? acknowledgeError.cause : error;
+        } finally {
+          acknowledger.close();
+          signal.removeEventListener("abort", abortSubscription);
+          subscription.abort();
         }
+        if (acknowledgeError) throw acknowledgeError.cause;
         if (!signal.aborted) this.publish({ connected: false });
       } catch (error) {
         if (signal.aborted) return;

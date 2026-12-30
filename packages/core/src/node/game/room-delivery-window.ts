@@ -2,7 +2,10 @@ import { randomUUID } from "node:crypto";
 
 import { ORPCError } from "@orpc/server";
 
-/** MessagePort 的事件流没有接收端背压，用累计确认限制真正进入传输层的数据。 */
+/**
+ * MessagePort 的事件流没有接收端背压，用累计确认限制真正进入传输层的数据。
+ * 16 MiB 容纳最大状态帧的 base64 通知（约 13.4 MiB）；客户端合并确认，64 条额度不按单条往返消耗。
+ */
 export class RoomDeliveryWindow {
   readonly id = randomUUID();
   private sequence = 0;

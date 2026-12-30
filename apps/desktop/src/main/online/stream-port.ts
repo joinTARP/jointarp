@@ -8,7 +8,8 @@ export interface ByteStream extends AsyncIterable<Uint8Array | { subarray(): Uin
   addEventListener(type: "close", listener: () => void, options?: { once?: boolean }): void;
 }
 
-// 传输协议：4 字节长度 + 1 字节类型 + 正文。长度包含类型，单帧最多 16 MiB，覆盖 10 MiB 状态帧编码后的载荷。
+// 传输协议：4 字节长度 + 1 字节类型 + 正文。长度包含类型，单帧最多 16 MiB。
+// oRPC 事件流只承载 JSON，10 MiB 状态帧经 base64 后约 13.4 MiB，连同事件封装仍在单帧内。
 export const MAX_FRAME = 16 * 1024 * 1024;
 const MAX_QUEUE = 2 * MAX_FRAME;
 export class StreamPort extends EventTarget {
