@@ -93,17 +93,7 @@ export function ConnectionError({ message, error }: { message: string; error?: u
     },
   });
   const copied = copiedDetail === detail;
-  const summary = diagnostic
-    ? diagnosticSummaries[diagnostic.code]
-    : message.startsWith("联机握手超时；")
-      ? diagnosticSummaries.HANDSHAKE_TIMEOUT
-      : message.startsWith("等待房主协商超时；")
-        ? diagnosticSummaries.HOST_NEGOTIATION_TIMEOUT
-        : message.startsWith("协调连接超时（")
-          ? diagnosticSummaries.COORDINATOR_TIMEOUT
-          : message.startsWith("对端连接已断开；")
-            ? diagnosticSummaries.PEER_DISCONNECTED
-            : undefined;
+  const summary = diagnostic ? diagnosticSummaries[diagnostic.code] : undefined;
   return (
     <div className="space-y-2 text-sm">
       <p role="alert" className="text-destructive break-words">

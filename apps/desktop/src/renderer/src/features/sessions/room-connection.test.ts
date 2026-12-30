@@ -502,24 +502,12 @@ test("底层联机断开停止自动重试，显式重连后清除错误并恢�
     assert.equal(calls, 1);
     assert.equal(f.counts.resources, 1);
 
-    // 兼容无 data.reason 仅携带断连文案的 PRECONDITION_FAILED
-    disconnected = Object.assign(new Error("房间连接已断开，请重新加入"), {
-      code: "PRECONDITION_FAILED",
-    });
-    connection.reconnect();
-    await new Promise((resolve) => setImmediate(resolve));
-    assert.equal(calls, 2);
-    assert.match(connection.getSnapshot().error?.message ?? "", /房间连接已断开/);
-    advanceTimersByTime(30_000);
-    await new Promise((resolve) => setImmediate(resolve));
-    assert.equal(calls, 2);
-
     // 恢复后显式调用 reconnect() 重新连接并清除错误
     useRealTimers();
     disconnected = undefined;
     connection.reconnect();
     await until(() => connection.getSnapshot().connected);
-    assert.equal(calls, 3);
+    assert.equal(calls, 2);
     assert.equal(connection.getSnapshot().error, undefined);
     assert.equal(f.counts.resources, 1);
   } finally {

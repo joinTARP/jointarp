@@ -12,7 +12,7 @@ export function refreshSyncedRoom(client: QueryClient, roomId: string, version: 
       roomConnection(desktopRpc.game, roomId, localRoomModuleLoader).reconnect(true, true);
     },
   );
-  void client.invalidateQueries(desktopOrpc.sessions.load.queryOptions({ input: { id: roomId } }));
+  void client.invalidateQueries(desktopOrpc.sessions.load.queryOptions({ input: { roomId } }));
   void client.invalidateQueries(desktopOrpc.sessions.list.queryOptions());
   void client.invalidateQueries({ queryKey: desktopOrpc.sessions.module.source.key() });
   void client.invalidateQueries({ queryKey: desktopOrpc.tts.hostVoiceSettings.key() });

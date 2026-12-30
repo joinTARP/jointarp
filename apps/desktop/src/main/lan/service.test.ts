@@ -9,6 +9,7 @@ import { MessageChannel } from "node:worker_threads";
 import { ChatService, gameRouter } from "@jointarp/core/node";
 import { createSession } from "@jointarp/core/node/sessions/session-store";
 import type { RoomStateFrame } from "@jointarp/core/shared/room-state";
+import { routeAccess } from "@jointarp/core/shared/route-access";
 import { writeTestFile as writeFile } from "@jointarp/module/testing/files";
 import { createORPCClient } from "@orpc/client";
 import { RPCLink as PortLink } from "@orpc/client/message-port";
@@ -19,6 +20,7 @@ import { z } from "zod";
 import { RoomStateStore } from "../../renderer/src/features/sessions/room-state-store";
 import type { DesktopRpcContext } from "../desktop-rpc-context";
 import { createMediaServer } from "../media-protocol";
+import { OnlineError } from "../online/online-error";
 import { loadLocalSessionModuleResources } from "../sessions/local-room-resources";
 import { roomNotesRouter } from "../sessions/room-notes-router";
 import { lanForwarder } from "./forwarder";
@@ -32,6 +34,7 @@ const router = {
     notes: roomNotesRouter,
     module: {
       resources: procedure
+        .meta(routeAccess("remote"))
         .input(z.object({ roomId: z.string().uuid() }))
         .handler(({ context, input }) =>
           loadLocalSessionModuleResources(context.sessionsRoot, input.roomId),
@@ -145,6 +148,11 @@ test("完全离线：开局前入房、审批、双向聊天与订阅、私有�
     await assert.rejects(direct.config.get(), { code: "FORBIDDEN" });
     await assert.rejects(direct.game.chat.history({ roomId: randomUUID(), limit: 10 }), {
       code: "FORBIDDEN",
+    });
+    // 绕过访客本机转发直接调用仅房主过程，房主入口同样拒绝。
+    await assert.rejects(direct.game.chat.setSubmissionMode({ roomId: room.id, mode: "manual" }), {
+      code: "FORBIDDEN",
+      message: "请由房主操作",
     });
     await assert.rejects(client.game.chat.setSubmissionMode({ roomId: room.id, mode: "manual" }), {
       code: "FORBIDDEN",
@@ -730,7 +738,10 @@ test("watchStatus 实时推送房间状态并在取消时干净退出，lanRoute
     const originalHost = fixture.host.online.host.bind(fixture.host.online);
     try {
       fixture.host.online.host = async () => {
-        throw new Error("联机握手超时；P2P=failed，通道=0/2。当前仅支持直连");
+        throw new OnlineError(
+          "HANDSHAKE_TIMEOUT",
+          "联机握手超时；P2P=failed，通道=0/2。当前仅支持直连",
+        );
       };
       await assert.rejects(client.lan.onlineHost({ roomId: fixture.room.id }), (error: unknown) => {
         assert(error && typeof error === "object" && "code" in error);

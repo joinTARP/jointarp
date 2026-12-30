@@ -42,17 +42,13 @@ function baselineMismatch(error: unknown): boolean {
 
 function roomDisconnected(error: unknown): boolean {
   if (!error || typeof error !== "object" || !("code" in error)) return false;
-  if (error.code !== "PRECONDITION_FAILED") return false;
-  const reason =
-    "data" in error && error.data && typeof error.data === "object" && "reason" in error.data
-      ? error.data.reason
-      : undefined;
-  if (reason === "ROOM_DISCONNECTED") return true;
-  if (reason !== undefined) return false;
   return (
-    "message" in error &&
-    typeof error.message === "string" &&
-    error.message.includes("房间连接已断开")
+    error.code === "PRECONDITION_FAILED" &&
+    "data" in error &&
+    !!error.data &&
+    typeof error.data === "object" &&
+    "reason" in error.data &&
+    error.data.reason === "ROOM_DISCONNECTED"
   );
 }
 

@@ -6,15 +6,10 @@ import { RPCLink } from "@orpc/client/message-port";
 import { os, ORPCError, type Router, type RouterClient } from "@orpc/server";
 import { RPCHandler } from "@orpc/server/message-port";
 
-import type {
-  DisconnectReason,
-  OnlineDiagnosticData,
-  OnlineProgress,
-  OnlineStage,
-} from "../../shared/online-progress";
+import type { DisconnectReason, OnlineProgress, OnlineStage } from "../../shared/online-progress";
 import type { DesktopRpcContext } from "../desktop-rpc-context";
+import { assertRemoteAccess } from "../lan/route-access";
 import {
-  assertLanAccess,
   type Hosted,
   type LanService,
   type Member,
@@ -24,14 +19,11 @@ import {
 import { Coordinator } from "./coordinator";
 import { challengeSchema, createChallenge, proofSchema, verifyProof } from "./identity";
 import { type NativePeer } from "./native-peer";
+import { OnlineError } from "./online-error";
 import { fetchResource, resourceRouter } from "./resources";
 
 const credentials = proofSchema;
 const procedure = os.$context<DesktopRpcContext>();
-
-function diagnosticError(message: string, diagnostic: OnlineDiagnosticData) {
-  return Object.assign(new Error(message), { diagnostic });
-}
 
 export function attachHost(
   host: Hosted,
@@ -147,7 +139,7 @@ export function attachHost(
     { ...router, connection },
     {
       clientInterceptors: [
-        ({ path, input, next }) => {
+        ({ path, procedure: called, input, next }) => {
           const name = path.join(".");
           if (name === "connection.waitDisconnect") {
             if (!authenticated) authorize();
@@ -155,7 +147,7 @@ export function attachHost(
           }
           if (!["connection.join", "connection.challenge"].includes(name)) {
             authorize();
-            if (path[0] !== "connection") assertLanAccess(path, input, host.roomId);
+            if (path[0] !== "connection") assertRemoteAccess(called, input, host.roomId);
           }
           return next();
         },
@@ -366,7 +358,7 @@ export class OnlineRooms {
         };
         timeout = setTimeout(() => {
           const detail = `等待房主协商超时；协调服务=${coordinator.online ? "已连接" : "已断开"}${coordinator.error ? `；${coordinator.error}` : ""}。请确认房主仍在线并重新开放房间`;
-          reject(diagnosticError(detail, { code: "HOST_NEGOTIATION_TIMEOUT", detail }));
+          reject(new OnlineError("HOST_NEGOTIATION_TIMEOUT", detail));
         }, 30_000);
       });
       try {

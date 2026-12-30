@@ -29,6 +29,7 @@ import {
   loadLocalSessionModuleResources,
 } from "../sessions/local-room-resources";
 import { ModuleCache, ModulePublisher } from "./module-cache";
+import { assertRemoteAccess } from "./route-access";
 
 const secretSchema = z.string().regex(/^[a-f0-9]{64}$/);
 const joinSchema = proofSchema;
@@ -38,30 +39,6 @@ const replySchema = z.object({
   token: secretSchema,
 });
 const token = () => randomBytes(32).toString("hex");
-
-const allowedSessions = new Set([
-  "sessions.module.resources",
-  "sessions.display.get",
-  "sessions.details",
-  "sessions.notes.get",
-  "sessions.notes.save",
-  "sessions.ai.get",
-  "sessions.companion.get",
-  "sessions.companion.reclaim",
-]);
-export function assertLanAccess(path: readonly string[], input: unknown, roomId: string) {
-  const name = path.join(".");
-  if (
-    !(name.startsWith("game.") || allowedSessions.has(name)) ||
-    !input ||
-    typeof input !== "object" ||
-    !("roomId" in input) ||
-    input.roomId !== roomId
-  )
-    throw new ORPCError("FORBIDDEN", { message: "无法访问此房间或操作" });
-  if (["game.launch.open", "game.launch.chooseStart"].includes(name))
-    throw new ORPCError("FORBIDDEN", { message: "请由房主操作" });
-}
 
 function isPrivateIPv4(host: string) {
   const parts = host.split(".");
@@ -324,8 +301,8 @@ export class LanService {
     const sockets = new Set<ServerWebSocket<SocketData>>();
     const handler = new RPCHandler(this.router, {
       clientInterceptors: [
-        ({ path, input, next }) => {
-          assertLanAccess(path, input, roomId);
+        ({ procedure, input, next }) => {
+          assertRemoteAccess(procedure, input, roomId);
           return next();
         },
       ],

@@ -3,6 +3,7 @@ import { createHash } from "node:crypto";
 import { PeerConnection, type DataChannel } from "node-datachannel";
 import { z } from "zod";
 
+import { OnlineError } from "./online-error";
 import { StreamPort, type ByteStream } from "./stream-port";
 
 const signalSchema = z.discriminatedUnion("kind", [
@@ -187,7 +188,10 @@ export class NativePeer extends EventTarget {
     this.timer = setTimeout(
       () =>
         this.close(
-          Error(`联机握手超时；${this.diagnostics()}。当前仅支持直连，可尝试切换网络后重试`),
+          new OnlineError(
+            "HANDSHAKE_TIMEOUT",
+            `联机握手超时；${this.diagnostics()}。当前仅支持直连，可尝试切换网络后重试`,
+          ),
         ),
       30_000,
     );
@@ -229,12 +233,14 @@ export class NativePeer extends EventTarget {
         this.disconnectTimer = setTimeout(() => {
           this.disconnectTimer = undefined;
           if (!this.closed && this.state !== "connected")
-            this.close(Error(`对端连接已断开；${this.diagnostics()}`));
+            this.close(
+              new OnlineError("PEER_DISCONNECTED", `对端连接已断开；${this.diagnostics()}`),
+            );
         }, disconnectGraceMs);
         return;
       }
       if (state === "failed" || state === "closed")
-        this.close(Error(`对端连接已断开；${this.diagnostics()}`));
+        this.close(new OnlineError("PEER_DISCONNECTED", `对端连接已断开；${this.diagnostics()}`));
     });
     this.peer.onDataChannel((channel) => this.attach(channel));
     if (options.initiator) {

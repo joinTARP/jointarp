@@ -18,7 +18,7 @@ import {
   resolveModulesPath,
   updateAppConfig,
 } from "../config/app-config";
-import { desktopProcedure as procedure } from "../desktop-rpc-context";
+import { localProcedure as procedure } from "../desktop-rpc-context";
 import { allowDocumentMediaRoots } from "../media-path";
 import { documentsPath, showPathPicker } from "../native-dialog";
 import { importLocalModule } from "./import-local-module";

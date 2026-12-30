@@ -12,6 +12,7 @@ import { verify } from "../../../scripts/p2p-probe/verify";
 import { Coordinator } from "./coordinator";
 import { coordinatorFixture } from "./coordinator.fixture";
 import { NativeChannelStream, NativePeer, type PeerSignal } from "./native-peer";
+import { OnlineError } from "./online-error";
 
 afterAll(() => native.cleanup());
 
@@ -141,7 +142,8 @@ test("握手超时保留诊断状态，错误不泄漏候选地址", async () =>
     const error = peer.ready.catch((error: Error) => error);
     advanceTimersByTime(30_000);
     const failure = await error;
-    expect(failure).toBeInstanceOf(Error);
+    expect(failure).toBeInstanceOf(OnlineError);
+    expect((failure as OnlineError).code).toBe("HANDSHAKE_TIMEOUT");
     const message = (failure as Error).message;
     expect(message).toContain("联机握手超时");
     expect(message).toContain("候选发送/接收=0/1");

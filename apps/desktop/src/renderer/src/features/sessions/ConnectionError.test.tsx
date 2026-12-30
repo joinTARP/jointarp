@@ -21,12 +21,16 @@ const {
   resolveConnectionSteps,
 } = await import("./OnlineConnectionProgress");
 
-test("直连超时显示行动提示，原始状态收在默认关闭的诊断详情中", async () => {
+test("直连超时显示行动提示，原始状态收在默认关闭的诊断详情中，无错误码时原样展示文案", async () => {
   const message = "联机握手超时；P2P=connecting，ICE=checking，通道=0/2";
   const stream = await renderToReadableStream(
     <QueryClientProvider client={new QueryClient()}>
-      <ConnectionError message={message} />
+      <ConnectionError
+        message={message}
+        error={{ data: { code: "HANDSHAKE_TIMEOUT", detail: message } }}
+      />
       <ConnectionError message="本机已有同名存档，不能作为访客加入" />
+      <ConnectionError message="联机握手超时；仅有文案" />
     </QueryClientProvider>,
   );
   await stream.allReady;
@@ -39,6 +43,8 @@ test("直连超时显示行动提示，原始状态收在默认关闭的诊断�
   expect(html).not.toMatch(/<details[^>]*\bopen/);
   expect(html).not.toMatch(/role="alert"[^>]*>[^<]*ICE=/);
   expect(html).toContain("本机已有同名存档，不能作为访客加入");
+  expect(html).toMatch(/role="alert"[^>]*>联机握手超时；仅有文案</);
+  expect(html.match(/没能连上对方的电脑/g)).toHaveLength(1);
 });
 
 test("结构化诊断错误优先按错误码映射行动提示并折叠详情，不依赖中文前缀", async () => {

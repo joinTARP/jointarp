@@ -156,7 +156,7 @@ export function RoomDisplaySettings(props: RoomSettingsProps) {
 
 function RoomDisplayForm({ roomId }: RoomSettingsProps) {
   const client = useQueryClient();
-  const sessionOptions = desktopOrpc.sessions.load.queryOptions({ input: { id: roomId } });
+  const sessionOptions = desktopOrpc.sessions.load.queryOptions({ input: { roomId } });
   const displayOptions = desktopOrpc.sessions.display.get.queryOptions({ input: { roomId } });
   const display = useQuery(displayOptions);
   // 同一房间内连续提交共用字段版本和回滚记录。
@@ -277,7 +277,7 @@ export function RoomAdventureManagement({ roomId }: RoomSettingsProps) {
   const flush = useFlushSettings();
   const navigate = useNavigate();
   const client = useQueryClient();
-  const sessionOptions = desktopOrpc.sessions.load.queryOptions({ input: { id: roomId } });
+  const sessionOptions = desktopOrpc.sessions.load.queryOptions({ input: { roomId } });
   const session = useRoomSession(roomId);
   const [action, setAction] = useState<"end" | "remove" | null>(null);
   const dialogOpen = action !== null;
@@ -285,8 +285,8 @@ export function RoomAdventureManagement({ roomId }: RoomSettingsProps) {
   const manage = useMutation({
     mutationFn: async (kind: "end" | "remove") => {
       if (!(await flush())) throw new Error("请先修正并保存当前配置。");
-      if (kind === "remove") await desktopRpc.sessions.remove({ id: roomId });
-      else await desktopRpc.sessions.end({ id: roomId });
+      if (kind === "remove") await desktopRpc.sessions.remove({ roomId });
+      else await desktopRpc.sessions.end({ roomId });
     },
     onSuccess: async (_value, kind) => {
       await client.invalidateQueries(desktopOrpc.sessions.list.queryOptions());

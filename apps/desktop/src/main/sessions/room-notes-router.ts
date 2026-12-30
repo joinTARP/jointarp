@@ -1,5 +1,6 @@
 import { loadRoomNotes, saveRoomNotes } from "@jointarp/core/node/sessions/session-store";
 import { playerSchema, type Player } from "@jointarp/core/shared/game";
+import { routeAccess } from "@jointarp/core/shared/route-access";
 import { os, ORPCError } from "@orpc/server";
 import { z } from "zod";
 
@@ -8,7 +9,8 @@ interface RoomNotesContext {
   readonly player: Player;
 }
 
-const procedure = os.$context<RoomNotesContext>();
+// 私有笔记按当前玩家身份读写，房间成员可远端访问。
+const procedure = os.$context<RoomNotesContext>().meta(routeAccess("remote"));
 const notesInput = z.object({ roomId: z.string().uuid(), playerId: playerSchema.shape.id });
 
 function notesPlayer(context: RoomNotesContext, expectedPlayerId: string): string {

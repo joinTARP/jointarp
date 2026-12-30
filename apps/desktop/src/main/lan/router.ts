@@ -1,38 +1,28 @@
-import { ORPCError } from "@orpc/server";
+import { os, ORPCError } from "@orpc/server";
 import { z } from "zod";
 
-import type { OnlineDiagnosticData, OnlineErrorCode } from "../../shared/online-progress";
-import { desktopProcedure } from "../desktop-rpc-context";
+import type { OnlineDiagnosticData } from "../../shared/online-progress";
+import { hostProcedure, localProcedure } from "../desktop-rpc-context";
 import type { DesktopRpcContext } from "../desktop-rpc-context";
+import { OnlineError } from "../online/online-error";
 
-function diagnosticData(error: Error): OnlineDiagnosticData | undefined {
-  if ("diagnostic" in error && error.diagnostic && typeof error.diagnostic === "object") {
-    const value = error.diagnostic as Partial<OnlineDiagnosticData>;
-    if (typeof value.code === "string" && typeof value.detail === "string") {
-      return { code: value.code as OnlineErrorCode, detail: value.detail };
-    }
-  }
-  const message = error.message;
-  if (message.startsWith("联机握手超时；")) return { code: "HANDSHAKE_TIMEOUT", detail: message };
-  if (message.startsWith("等待房主协商超时；"))
-    return { code: "HOST_NEGOTIATION_TIMEOUT", detail: message };
-  if (message.startsWith("协调连接超时（")) return { code: "COORDINATOR_TIMEOUT", detail: message };
-  if (message.startsWith("对端连接已断开；")) return { code: "PEER_DISCONNECTED", detail: message };
-  return undefined;
-}
-
-const procedure = desktopProcedure.use(async ({ next }) => {
+const lanErrors = os.$context<DesktopRpcContext>().middleware(async ({ next }) => {
   try {
     return await next();
   } catch (error) {
     if (error instanceof ORPCError) throw error;
-    const data = error instanceof Error ? diagnosticData(error) : undefined;
+    const data: OnlineDiagnosticData | undefined =
+      error instanceof OnlineError ? { code: error.code, detail: error.detail } : undefined;
     throw new ORPCError("PRECONDITION_FAILED", {
       message: error instanceof Error ? error.message : "内网操作失败",
       ...(data ? { data } : {}),
     });
   }
 });
+
+// 联机控制面只作用于本机的房间服务，不向远端转发；移除成员仅限房主。
+const procedure = localProcedure.use(lanErrors);
+const hostOnly = hostProcedure.use(lanErrors);
 const room = z.object({ roomId: z.string().uuid() });
 function service(context: DesktopRpcContext) {
   if (!context.lan) throw new Error("内网联机尚未初始化");
@@ -43,12 +33,9 @@ export const lanRouter = {
     .input(room)
     .handler(({ context, input }) => service(context).forgetRecent(input.roomId)),
   recent: procedure.handler(({ context }) => service(context).recent()),
-  removeMember: procedure
+  removeMember: hostOnly
     .input(room.extend({ playerId: z.string() }))
-    .handler(({ context, input }) => {
-      if (!context.isHost) throw new ORPCError("FORBIDDEN");
-      return service(context).removeMember(input.roomId, input.playerId);
-    }),
+    .handler(({ context, input }) => service(context).removeMember(input.roomId, input.playerId)),
   onlineProgress: procedure
     .input(z.object({ target: z.string().min(1).max(80) }))
     .handler(({ context, input }) => service(context).online.progress(input.target)),

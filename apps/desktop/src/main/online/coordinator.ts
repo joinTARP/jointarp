@@ -2,6 +2,7 @@ import { z } from "zod";
 
 import type { OnlineStage } from "../../shared/online-progress";
 import type { NativePeer, PeerSignal } from "./native-peer";
+import { OnlineError } from "./online-error";
 
 const credentialSchema = z.object({
   code: z.string().regex(/^\d{6}$/),
@@ -362,7 +363,7 @@ export class Coordinator {
         if (this.socket === socket) socket.close();
         if (!reconnect) {
           this.error = `协调连接超时（${this.base}）；请检查协调服务及 WebSocket 网络连通性`;
-          finishReject(Error(this.error));
+          finishReject(new OnlineError("COORDINATOR_TIMEOUT", this.error));
         }
         handleClose();
       }, this.timing.connectTimeoutMs);

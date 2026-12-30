@@ -6,6 +6,7 @@ import { join } from "node:path";
 
 import { ChatService, gameRouter } from "@jointarp/core/node";
 import { createSession } from "@jointarp/core/node/sessions/session-store";
+import { routeAccess } from "@jointarp/core/shared/route-access";
 import { writeTestFile } from "@jointarp/module/testing/files";
 import { createTestModule } from "@jointarp/module/testing/test-module";
 import { createORPCClient } from "@orpc/client";
@@ -27,6 +28,7 @@ const router = {
     module: {
       resources: os
         .$context<DesktopRpcContext>()
+        .meta(routeAccess("remote"))
         .input(z.object({ roomId: z.string().uuid() }))
         .handler(({ context, input }) =>
           loadLocalSessionModuleResources(context.sessionsRoot, input.roomId),

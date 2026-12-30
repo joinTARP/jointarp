@@ -20,7 +20,7 @@ import { ttsVoiceOverrideSchema } from "@shared/tts";
 import { z } from "zod";
 
 import { assertAbsolutePath } from "../config/app-config";
-import { desktopProcedure as procedure } from "../desktop-rpc-context";
+import { hostProcedure, localProcedure, remoteProcedure } from "../desktop-rpc-context";
 import { resolveModuleRoot } from "../modules/module-root";
 import { showPathPicker, type PathPickerOptions } from "../native-dialog";
 import {
@@ -30,7 +30,7 @@ import {
 } from "./local-room-resources";
 import { roomNotesRouter } from "./room-notes-router";
 
-const moduleProcedure = procedure.use(async ({ next }) => {
+const moduleProcedure = hostProcedure.use(async ({ next }) => {
   try {
     return await next();
   } catch (error) {
@@ -41,14 +41,15 @@ const moduleProcedure = procedure.use(async ({ next }) => {
   }
 });
 
+// 成员可读的房间资源与展示设置按 `roomId` 转发到房主；其余房间配置与生命周期仅房主本机可用。
 export const sessionRouter = {
   settings: {
-    get: procedure
+    get: hostProcedure
       .input(z.object({ roomId: z.string().uuid() }))
       .handler(({ context, input }) =>
         readRoomSettings(roomDirectory(context.sessionsRoot, input.roomId)),
       ),
-    update: procedure
+    update: hostProcedure
       .input(z.object({ roomId: z.string().uuid(), patch: roomConfigurationPatchSchema }))
       .handler(({ context, input }) =>
         patchRoomSettings(roomDirectory(context.sessionsRoot, input.roomId), input.patch),
@@ -76,26 +77,25 @@ export const sessionRouter = {
     sync: moduleProcedure
       .input(z.object({ roomId: z.string().uuid() }))
       .handler(({ context, input }) => context.chat.syncModule(input.roomId)),
-    resources: procedure
+    resources: remoteProcedure
       .input(z.object({ roomId: z.string().uuid() }))
       .handler(({ context, input }) =>
         loadLocalSessionModuleResources(context.sessionsRoot, input.roomId),
       ),
   },
   companion: {
-    relay: procedure
+    relay: hostProcedure
       .input(z.object({ roomId: z.string().uuid(), playerId: identityIdSchema }))
-      .handler(({ context, input }) => {
-        if (!context.isHost) throw new Error("请由房主开启 AI 接力");
-        return context.chat.setMemberRelay(input.roomId, input.playerId, true);
-      }),
-    reclaim: procedure
+      .handler(({ context, input }) =>
+        context.chat.setMemberRelay(input.roomId, input.playerId, true),
+      ),
+    reclaim: remoteProcedure
       .input(z.object({ roomId: z.string().uuid() }))
       .handler(({ context, input }) =>
         context.chat.setMemberRelay(input.roomId, context.player.id, false),
       ),
 
-    select: procedure
+    select: hostProcedure
       .input(
         z.object({
           roomId: z.string().uuid(),
@@ -106,10 +106,10 @@ export const sessionRouter = {
       .handler(({ context, input }) =>
         context.chat.selectCompanion(input.roomId, input.characterId, input.id),
       ),
-    get: procedure
+    get: remoteProcedure
       .input(z.object({ roomId: z.string().uuid() }))
       .handler(({ context, input }) => context.chat.companionSettings(input.roomId)),
-    save: procedure
+    save: hostProcedure
       .input(
         z.object({
           roomId: z.string().uuid(),
@@ -120,7 +120,7 @@ export const sessionRouter = {
       .handler(({ context, input }) =>
         context.chat.saveCompanion(input.roomId, input.id, input.companion, context.player),
       ),
-    setModel: procedure
+    setModel: hostProcedure
       .input(
         z.object({
           roomId: z.string().uuid(),
@@ -140,12 +140,12 @@ export const sessionRouter = {
         );
         return context.chat.setCompanionModel(input.roomId, input.id, model);
       }),
-    clearModel: procedure
+    clearModel: hostProcedure
       .input(z.object({ roomId: z.string().uuid(), id: identityIdSchema }))
       .handler(({ context, input }) =>
         context.chat.setCompanionModel(input.roomId, input.id, null),
       ),
-    setVoice: procedure
+    setVoice: hostProcedure
       .input(
         z.object({
           roomId: z.string().uuid(),
@@ -156,12 +156,12 @@ export const sessionRouter = {
       .handler(({ context, input }) =>
         context.chat.setCompanionVoice(input.roomId, input.id, input.voice),
       ),
-    setDocumentAccess: procedure
+    setDocumentAccess: hostProcedure
       .input(z.object({ roomId: z.string().uuid(), id: identityIdSchema, enabled: z.boolean() }))
       .handler(({ context, input }) =>
         context.chat.setCompanionDocumentAccess(input.roomId, input.id, input.enabled),
       ),
-    setInitiative: procedure
+    setInitiative: hostProcedure
       .input(
         z.object({
           roomId: z.string().uuid(),
@@ -174,10 +174,10 @@ export const sessionRouter = {
       ),
   },
   display: {
-    get: procedure
+    get: remoteProcedure
       .input(z.object({ roomId: z.string().uuid() }))
       .handler(({ context, input }) => roomDisplaySettings(context.sessionsRoot, input.roomId)),
-    save: procedure
+    save: hostProcedure
       .input(
         z.object({
           roomId: z.string().uuid(),
@@ -192,7 +192,7 @@ export const sessionRouter = {
         }),
       ),
   },
-  details: procedure
+  details: remoteProcedure
     .input(z.object({ roomId: z.string().uuid(), messageId: z.string().uuid() }))
     .handler(async ({ context, input }) => {
       const settings = await roomDisplaySettings(context.sessionsRoot, input.roomId);
@@ -200,16 +200,16 @@ export const sessionRouter = {
     }),
   notes: roomNotesRouter,
   ai: {
-    context: procedure
+    context: hostProcedure
       .input(z.object({ roomId: z.string().uuid(), companionId: identityIdSchema.optional() }))
       .handler(({ context, input }) => context.chat.context(input.roomId, input.companionId)),
-    compact: procedure
+    compact: hostProcedure
       .input(z.object({ roomId: z.string().uuid(), companionId: identityIdSchema.optional() }))
       .handler(({ context, input }) => context.chat.compact(input.roomId, input.companionId)),
-    compaction: procedure
+    compaction: hostProcedure
       .input(z.object({ roomId: z.string().uuid() }))
       .handler(({ context, input }) => context.roomAi.compaction(input.roomId)),
-    saveCompaction: procedure
+    saveCompaction: hostProcedure
       .input(
         z.object({
           roomId: z.string().uuid(),
@@ -220,10 +220,10 @@ export const sessionRouter = {
       .handler(({ context, input }) =>
         context.roomAi.saveCompaction(input.roomId, input.role, input.settings),
       ),
-    get: procedure
+    get: remoteProcedure
       .input(z.object({ roomId: z.string().uuid() }))
       .handler(({ context, input }) => context.roomAi.get(input.roomId)),
-    select: procedure
+    select: hostProcedure
       .input(
         z.object({
           roomId: z.string().uuid(),
@@ -243,8 +243,8 @@ export const sessionRouter = {
         ),
       ),
   },
-  list: procedure.handler(({ context }) => listLocalSessions(context.sessionsRoot)),
-  create: procedure
+  list: localProcedure.handler(({ context }) => listLocalSessions(context.sessionsRoot)),
+  create: localProcedure
     .input(z.object({ modulePath: z.string().min(1), name: z.string().trim().min(1).max(80) }))
     .handler(async ({ context, input }) =>
       createSession(
@@ -254,16 +254,16 @@ export const sessionRouter = {
         await context.gameSettings.defaults(),
       ),
     ),
-  end: procedure
-    .input(z.object({ id: z.string().uuid() }))
-    .handler(({ context, input }) => context.sessionLifecycle.end(input.id)),
-  reopen: procedure
-    .input(z.object({ id: z.string().uuid() }))
-    .handler(({ context, input }) => context.sessionLifecycle.reopen(input.id)),
-  remove: procedure
-    .input(z.object({ id: z.string().uuid() }))
-    .handler(({ context, input }) => context.sessionLifecycle.remove(input.id)),
-  load: procedure
-    .input(z.object({ id: z.string().uuid() }))
-    .handler(({ context, input }) => loadLocalSession(context.sessionsRoot, input.id)),
+  end: hostProcedure
+    .input(z.object({ roomId: z.string().uuid() }))
+    .handler(({ context, input }) => context.sessionLifecycle.end(input.roomId)),
+  reopen: hostProcedure
+    .input(z.object({ roomId: z.string().uuid() }))
+    .handler(({ context, input }) => context.sessionLifecycle.reopen(input.roomId)),
+  remove: hostProcedure
+    .input(z.object({ roomId: z.string().uuid() }))
+    .handler(({ context, input }) => context.sessionLifecycle.remove(input.roomId)),
+  load: hostProcedure
+    .input(z.object({ roomId: z.string().uuid() }))
+    .handler(({ context, input }) => loadLocalSession(context.sessionsRoot, input.roomId)),
 };
