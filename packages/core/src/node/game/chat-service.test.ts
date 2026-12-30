@@ -1723,6 +1723,53 @@ describe("房间聊天业务", () => {
       { type: "mode", snapshot: { mode: "manual", revision: 1 }, cursor: cursor + 1 },
     ]);
   });
+  it("连续草稿只保留最新全文，补发不误判过期且仍按容量淘汰", () => {
+    const events = new ChatEvents();
+    const sourceRunId = randomUUID();
+    const draft = (id: string, text: string) => ({
+      type: "stream" as const,
+      sourceRunId,
+      stream: {
+        id,
+        roomId: randomUUID(),
+        runId: sourceRunId,
+        sourceRunId,
+        author: { kind: "host" as const, id: "agent", label: "主持人" },
+        text,
+        intent: "chat" as const,
+        createdAt: new Date().toISOString(),
+      },
+    });
+    const first = randomUUID();
+    for (let i = 1; i <= 2000; i++) events.publish([draft(first, "字".repeat(i))]);
+    const midway = events.cursor - 1;
+    // 已收到被替换草稿的客户端也能接上，只得到最新全文。
+    for (const cursor of [0, midway]) {
+      const replay = events.after(events.streamId, cursor, 32);
+      assert.equal(replay.length, 1);
+      assert.equal(replay[0].type === "stream" && replay[0].stream?.text.length, 2000);
+      assert.equal(replay[0].cursor, events.cursor);
+    }
+    // 其他事件隔开后保留旧草稿，避免改变清理或多份草稿的先后。
+    const second = randomUUID();
+    events.publish([draft(second, "乙")]);
+    events.publish([draft(first, "甲")]);
+    events.publish([draft(first, "甲甲")]);
+    assert.deepEqual(
+      events
+        .after(events.streamId, 0, 32)
+        .map((event) => (event.type === "stream" ? event.stream?.text : undefined)),
+      ["字".repeat(2000), "乙", "甲甲"],
+    );
+    events.publish(
+      Array.from({ length: 1024 }, (_, revision) => ({
+        type: "mode" as const,
+        snapshot: { mode: "auto" as const, revision },
+      })),
+    );
+    assert.throws(() => events.after(events.streamId, 0, 32), /快照/);
+    assert.equal(events.after(events.streamId, events.cursor - 1, 32).length, 1);
+  });
   it("消息提交后启动失败，发送与继续重试仍返回已保存结果", async () => {
     const f = await fixture();
     const start = spyOn(ChatRuns.prototype, "start");
@@ -4371,10 +4418,10 @@ describe("公开消息流式预览", () => {
     done.resolve();
     const { updates, discarded } = await delivery;
     assert.deepEqual(discarded, []);
+    // 补发时紧邻的同一草稿只保留最新全文。
     assert.deepEqual(updates, [
       [host.id, "夜色"],
       [npc.id, "站住"],
-      [host.id, "夜色笼罩"],
       [host.id, "夜色笼罩广场。"],
       [npc.id, "站住，口令！"],
     ]);
