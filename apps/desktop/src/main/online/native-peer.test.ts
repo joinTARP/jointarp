@@ -9,9 +9,10 @@ import native, { type DataChannel, type PeerConnection } from "node-datachannel"
 
 import { createProbeRouter, type ProbeRouter } from "../../../scripts/p2p-probe/router";
 import { verify } from "../../../scripts/p2p-probe/verify";
+import { ChannelPort } from "./channel-port";
 import { Coordinator } from "./coordinator";
 import { coordinatorFixture } from "./coordinator.fixture";
-import { NativeChannelStream, NativePeer, type PeerSignal } from "./native-peer";
+import { NativePeer, type PeerSignal } from "./native-peer";
 import { OnlineError } from "./online-error";
 
 afterAll(() => native.cleanup());
@@ -99,7 +100,7 @@ test("握手前限制非法信令和候选队列，主动关闭结束等待", as
   }
 });
 
-test("原生通道承载最大房间状态编码帧，分块重组不损坏内容", async () => {
+test("原生通道承载最大房间状态编码帧，分片还原不损坏内容", async () => {
   const pending: PeerSignal[] = [];
   let host: NativePeer | undefined;
   const player = new NativePeer({
@@ -300,76 +301,135 @@ test("resourcePort 异常关闭不连坐主通道，主通道关闭和 peer.clos
   }
 }, 15_000);
 
-test("NativeChannelStream.onDrain 事件驱动背压、限速与取消/关闭即时唤醒", async () => {
-  function fakeChannel() {
-    let buffered = 0;
-    let threshold = -1;
-    let onLow: (() => void) | undefined;
-    let open = true;
-    const channel = {
-      isOpen: () => open,
-      bufferedAmount: () => buffered,
-      setBufferedAmountLowThreshold: (size: number) => {
-        threshold = size;
-      },
-      onBufferedAmountLow: (cb: () => void) => {
-        onLow = cb;
-      },
-      sendMessageBinary: (data: Uint8Array) => {
-        buffered += data.length;
-        return true;
-      },
-      onMessage: () => {},
-      onClosed: () => {},
-      onError: () => {},
-      close: () => {
-        open = false;
-      },
-    } as unknown as DataChannel;
-    return {
-      channel,
-      getThreshold: () => threshold,
-      setBuffered: (size: number) => {
-        buffered = size;
-      },
-      emitLow: () => onLow?.(),
-    };
-  }
+function fakeChannel() {
+  let buffered = 0;
+  let threshold = -1;
+  let onLow: (() => void) | undefined;
+  let onMessage: ((message: string | Buffer) => void) | undefined;
+  let onClosed: (() => void) | undefined;
+  let open = true;
+  const sent: Buffer[] = [];
+  const channel = {
+    isOpen: () => open,
+    bufferedAmount: () => buffered,
+    setBufferedAmountLowThreshold: (size: number) => {
+      threshold = size;
+    },
+    onBufferedAmountLow: (cb: () => void) => {
+      onLow = cb;
+    },
+    sendMessageBinary: (data: Uint8Array) => {
+      buffered += data.length;
+      sent.push(Buffer.from(data));
+      return true;
+    },
+    onMessage: (cb: typeof onMessage) => {
+      onMessage = cb;
+    },
+    onClosed: (cb: () => void) => {
+      onClosed = cb;
+    },
+    onError: () => {},
+    close: () => {
+      open = false;
+    },
+  } as unknown as DataChannel;
+  return {
+    channel,
+    sent,
+    getThreshold: () => threshold,
+    setBuffered: (size: number) => {
+      buffered = size;
+    },
+    emitLow: () => onLow?.(),
+    emit: (message: string | Buffer) => onMessage?.(message),
+    emitClosed: () => onClosed?.(),
+  };
+}
 
+test("消息通道分片：背压等待低水位事件、资源限速，分片可在另一端还原", async () => {
   const main = fakeChannel();
-  const stream = new NativeChannelStream(main.channel, false);
+  const port = new ChannelPort(main.channel);
   expect(main.getThreshold()).toBe(256 * 1024 - 1);
   main.setBuffered(256 * 1024);
-  let drained = false;
-  const controller = new AbortController();
-  const waiting = stream.onDrain({ signal: controller.signal }).then(() => {
-    drained = true;
-  });
+  port.postMessage("拥塞时排队");
   await Bun.sleep(15);
-  expect(drained).toBe(false);
-  main.setBuffered(128 * 1024);
+  expect(main.sent).toHaveLength(0);
+  main.setBuffered(0);
   main.emitLow();
-  await waiting;
-  expect(drained).toBe(true);
+  for (let i = 0; i < 20 && !main.sent.length; i++) await Bun.sleep(1);
+  expect(main.sent).toHaveLength(1);
 
+  const binary = new Uint8Array(40 * 1024).map((_, index) => index % 251);
+  port.postMessage(binary);
+  for (let i = 0; i < 20 && main.sent.length < 4; i++) await Bun.sleep(1);
+  // 40 KiB 拆为 16 + 16 + 8 KiB，仅末片带结束标志。
+  expect(main.sent.slice(1).map((fragment) => [fragment[0], fragment.length - 1])).toEqual([
+    [1, 16 * 1024],
+    [1, 16 * 1024],
+    [3, 8 * 1024],
+  ]);
+  const receiver = fakeChannel();
+  const received: unknown[] = [];
+  new ChannelPort(receiver.channel).addEventListener("message", (event) =>
+    received.push((event as MessageEvent).data),
+  );
+  for (const fragment of main.sent) receiver.emit(fragment);
+  expect(received[0]).toBe("拥塞时排队");
+  expect(Buffer.from(received[1] as Uint8Array).equals(Buffer.from(binary))).toBe(true);
+
+  // 等待中的发送在关闭时立即结束，不再写入通道。
   main.setBuffered(256 * 1024);
-  const abortController = new AbortController();
-  const aborted = stream.onDrain({ signal: abortController.signal });
-  abortController.abort(Error("手动取消"));
-  await expect(aborted).rejects.toThrow("手动取消");
+  port.postMessage("关闭前未发出");
+  port.close();
+  await Bun.sleep(5);
+  expect(main.sent).toHaveLength(4);
+  expect(() => port.postMessage("x")).toThrow("已关闭");
 
-  const closing = stream.onDrain({ signal: new AbortController().signal });
-  stream.abort(Error("主动中断"));
-  await expect(closing).rejects.toThrow("等待发送时数据通道关闭");
-
-  const res = fakeChannel();
-  const resourceStream = new NativeChannelStream(res.channel, true);
-  expect(resourceStream.send(new Uint8Array(64 * 1024))).toBe(false);
-  res.setBuffered(0);
+  const resource = fakeChannel();
+  const throttled = new ChannelPort(resource.channel, 1024 * 1024);
   const start = performance.now();
-  await resourceStream.onDrain({ signal: new AbortController().signal });
-  expect(performance.now() - start).toBeGreaterThanOrEqual(20);
-  resourceStream.abort(Error("done"));
+  throttled.postMessage(new Uint8Array(32 * 1024));
+  for (let i = 0; i < 100 && resource.sent.length < 2; i++) await Bun.sleep(2);
+  expect(resource.sent).toHaveLength(2);
+  // 第二片需等第一片按 1 MiB/s 计算的约 16 ms 间隔。
+  expect(performance.now() - start).toBeGreaterThanOrEqual(12);
+  throttled.close();
+});
+
+test("消息通道拒绝畸形、超限与被截断的分片并关闭通道", () => {
+  const fragment = (flags: number, size = 1) =>
+    Buffer.concat([Buffer.from([flags]), Buffer.alloc(size)]);
+  const cases: Array<[string, Array<string | Buffer>]> = [
+    ["文本消息", ["text"]],
+    ["空消息", [Buffer.alloc(0)]],
+    ["未知标志", [fragment(0b100)]],
+    ["分片类型不一致", [fragment(0), fragment(3)]],
+    ["超过 16 MiB", [...Array.from({ length: 16 }, () => fragment(1, 1024 * 1024)), fragment(3)]],
+  ];
+  for (const [, messages] of cases) {
+    const channel = fakeChannel();
+    const port = new ChannelPort(channel.channel);
+    let delivered = 0;
+    let closed = false;
+    port.addEventListener("message", () => delivered++);
+    port.addEventListener("close", () => (closed = true));
+    for (const message of messages) channel.emit(message);
+    expect([delivered, closed, channel.channel.isOpen()]).toEqual([0, true, false]);
+  }
+  // 恰好 16 MiB 的消息可以送达；中途关闭的消息被丢弃。
+  const channel = fakeChannel();
+  const port = new ChannelPort(channel.channel);
+  const sizes: number[] = [];
+  port.addEventListener("message", (event) =>
+    sizes.push(((event as MessageEvent).data as Uint8Array).length),
+  );
+  for (let i = 0; i < 15; i++) channel.emit(fragment(1, 1024 * 1024));
+  channel.emit(fragment(3, 1024 * 1024));
+  channel.emit(fragment(1, 1024));
+  channel.emitClosed();
+  expect(sizes).toEqual([16 * 1024 * 1024]);
+  expect(port.isClosed).toBe(true);
 });
 
 test("Coordinator：ping/pong 活性探测、房主断线自动重连复用 ICE，以及离线不发 decision", async () => {

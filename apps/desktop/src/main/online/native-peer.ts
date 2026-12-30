@@ -2,147 +2,31 @@ import { createHash } from "node:crypto";
 
 import { PeerConnection, type DataChannel } from "node-datachannel";
 
+import { ChannelPort } from "./channel-port";
 import { OnlineError } from "./online-error";
 import { signalSchema, type PeerSignal } from "./peer-signal";
-import { StreamPort, type ByteStream } from "./stream-port";
 
 export type { PeerSignal };
 
-const DRAIN_THRESHOLD = 256 * 1024;
 /** 互联网资源通道默认限速；内网入口按局域网带宽单独传入。 */
 export const DEFAULT_RESOURCE_RATE = 2 * 1024 * 1024;
 
-export class NativeChannelStream extends EventTarget implements ByteStream {
-  maxReadBufferLength = 2 * 1024 * 1024;
-  maxWriteBufferLength = 1024 * 1024;
-  private queue: Buffer[] = [];
-  private buffered = 0;
-  private closed = false;
-  private wake?: () => void;
-  private nextSend = 0;
-  private drainWaiters = new Set<() => void>();
-  private readonly lowBufferEvents: boolean;
-  constructor(
-    private readonly channel: DataChannel,
-    private readonly resource = false,
-    private readonly resourceRate = DEFAULT_RESOURCE_RATE,
-  ) {
-    super();
-    this.lowBufferEvents =
-      typeof channel.setBufferedAmountLowThreshold === "function" &&
-      typeof channel.onBufferedAmountLow === "function";
-    if (this.lowBufferEvents) {
-      channel.setBufferedAmountLowThreshold(DRAIN_THRESHOLD - 1);
-      channel.onBufferedAmountLow(() => this.wakeDrain());
-    }
-    channel.onMessage((message) => {
-      if (this.closed) return;
-      if (typeof message === "string") return this.abort(Error("数据通道需要二进制消息"));
-      const data = Buffer.isBuffer(message)
-        ? Buffer.from(message)
-        : Buffer.from(new Uint8Array(message));
-      if (this.buffered + data.length > this.maxReadBufferLength)
-        return this.abort(Error("数据通道接收缓冲超限"));
-      this.queue.push(data);
-      this.buffered += data.length;
-      this.wake?.();
-    });
-    channel.onClosed(() => this.abort(Error("数据通道关闭")));
-    channel.onError((message) => this.abort(Error(message)));
-  }
-  private wakeDrain() {
-    for (const wake of [...this.drainWaiters]) wake();
-  }
-  private waitDrain(signal: AbortSignal, delayMs?: number) {
-    return new Promise<void>((resolve) => {
-      let done = false;
-      let timer: ReturnType<typeof setTimeout> | undefined;
-      const finish = () => {
-        if (done) return;
-        done = true;
-        if (timer !== undefined) clearTimeout(timer);
-        this.drainWaiters.delete(finish);
-        signal.removeEventListener("abort", finish);
-        resolve();
-      };
-      this.drainWaiters.add(finish);
-      signal.addEventListener("abort", finish, { once: true });
-      if (signal.aborted || this.closed) {
-        finish();
-        return;
-      }
-      if (delayMs !== undefined) timer = setTimeout(finish, Math.max(1, Math.ceil(delayMs)));
-    });
-  }
-  send(data: Uint8Array) {
-    if (this.closed || !this.channel.isOpen()) throw Error("数据通道不可用");
-    if (this.channel.bufferedAmount() + data.length > this.maxWriteBufferLength)
-      throw Error("数据通道发送缓冲超限");
-    // libdatachannel 返回 false 也可能表示消息已入队，不能再次发送。
-    this.channel.sendMessageBinary(data);
-    if (this.resource)
-      this.nextSend =
-        Math.max(performance.now(), this.nextSend) + (data.length / this.resourceRate) * 1000;
-    return !this.resource && this.channel.bufferedAmount() < DRAIN_THRESHOLD;
-  }
-  async onDrain({ signal }: { signal: AbortSignal }) {
-    while (true) {
-      signal.throwIfAborted();
-      if (this.closed) throw Error("等待发送时数据通道关闭");
-      if (this.channel.bufferedAmount() >= DRAIN_THRESHOLD) {
-        await this.waitDrain(signal, this.lowBufferEvents ? undefined : 5);
-        continue;
-      }
-      const remaining = this.resource ? this.nextSend - performance.now() : 0;
-      if (remaining > 0) {
-        await this.waitDrain(signal, remaining);
-        continue;
-      }
-      return;
-    }
-  }
-  async *[Symbol.asyncIterator]() {
-    while (!this.closed) {
-      const data = this.queue.shift();
-      if (data) {
-        this.buffered -= data.length;
-        yield data;
-      } else {
-        await new Promise<void>((resolve) => {
-          this.wake = resolve;
-        });
-        this.wake = undefined;
-      }
-    }
-  }
-  abort(_error: Error) {
-    if (this.closed) return;
-    this.closed = true;
-    this.queue = [];
-    this.buffered = 0;
-    this.wake?.();
-    this.wakeDrain();
-    this.channel.close();
-    this.dispatchEvent(new Event("close"));
-  }
-}
-
 /** 单个已授权玩家的可靠有序 RPC 连接；身份与房间准入由调用方验证。 */
 export class NativePeer extends EventTarget {
-  readonly ready: Promise<StreamPort>;
-  readonly resourcesReady: Promise<StreamPort>;
+  readonly ready: Promise<ChannelPort>;
+  readonly resourcesReady: Promise<ChannelPort>;
   /** 本机候选收集完成；非逐条交换信令的入口据此一次性发送全部候选。 */
   readonly gathered: Promise<void>;
   private resolveGathered!: () => void;
   private readonly resourceRate: number;
-  private resourcePort?: StreamPort;
-  private resolveResources!: (port: StreamPort) => void;
+  private resourcePort?: ChannelPort;
+  private resolveResources!: (port: ChannelPort) => void;
   private rejectResources!: (error: Error) => void;
   get isClosed() {
     return this.closed;
   }
   private readonly peer: PeerConnection;
-  private port?: StreamPort;
+  private port?: ChannelPort;
   private closed = false;
   private described = false;
   private opened = 0;
@@ -153,7 +37,7 @@ export class NativePeer extends EventTarget {
   private localCandidates = 0;
   private remoteCandidates = 0;
   private candidates: Extract<PeerSignal, { kind: "candidate" }>[] = [];
-  private resolve!: (port: StreamPort) => void;
+  private resolve!: (port: ChannelPort) => void;
   private reject!: (error: Error) => void;
   private timer?: ReturnType<typeof setTimeout>;
   private disconnectTimer?: ReturnType<typeof setTimeout>;
@@ -259,7 +143,7 @@ export class NativePeer extends EventTarget {
       channel.close();
       return;
     }
-    const port = new StreamPort(new NativeChannelStream(channel, resource, this.resourceRate));
+    const port = new ChannelPort(channel, resource ? this.resourceRate : undefined);
     if (resource) this.resourcePort = port;
     else this.port = port;
     if (resource) {
