@@ -24,6 +24,8 @@ export class OnlineRooms {
     private readonly hosts: HostSlot,
     private readonly guest: RoomGuest,
     options?: { coordinatorUrl?: string; iceServers?: string[] },
+    /** 当前尝试的阶段或连接指标变化；推送方负责合并频率。 */
+    private readonly onProgress: () => void = () => {},
   ) {
     this.base =
       options?.coordinatorUrl ??
@@ -45,10 +47,12 @@ export class OnlineRooms {
       peer: undefined as NativePeer | undefined,
     };
     this.attempt = attempt;
+    this.onProgress();
     return {
       attempt,
       update: (stage: OnlineStage) => {
         attempt.progress.stage = stage;
+        if (this.attempt === attempt) this.onProgress();
       },
     };
   }
@@ -130,6 +134,10 @@ export class OnlineRooms {
         }, 30_000);
         const peer = await native.promise;
         attempt.peer = peer;
+        peer.addEventListener("progress", () => {
+          if (this.attempt === attempt) this.onProgress();
+        });
+        if (this.attempt === attempt) this.onProgress();
         return { peer, close: () => coordinator.close() };
       } catch (error) {
         coordinator.close();
@@ -140,11 +148,12 @@ export class OnlineRooms {
       }
     })();
   }
-  async join(code: string, signal?: AbortSignal, expectedRoomId?: string) {
+  async join(code: string, signal?: AbortSignal, expectedRoomId?: string, awaitDecision = false) {
     if (!/^\d{6}$/.test(code)) throw Error("请输入六位房间码");
     const reply = await this.guest.join(code, (abort) => this.open(code, abort), {
       signal,
       expectedRoomId,
+      awaitDecision,
       wrongRoom: "房间码属于另一个房间，请输入原房间的新房间码",
       // 房主重新开房会换码，旧房间码在协调服务失效后自动重连不再重试。
       terminal: (error) =>
@@ -152,10 +161,15 @@ export class OnlineRooms {
         error.status !== undefined &&
         [401, 403, 404, 410].includes(error.status),
       onStage: (stage) => {
-        if (this.attempt?.target === code) this.attempt.progress.stage = stage;
+        if (this.attempt?.target !== code) return;
+        this.attempt.progress.stage = stage;
+        this.onProgress();
       },
     });
-    if (reply.status === "rejected" && this.attempt?.target === code) this.attempt = undefined;
+    if (reply.status === "rejected" && this.attempt?.target === code) {
+      this.attempt = undefined;
+      this.onProgress();
+    }
     return reply;
   }
   cancelJoin(code?: string) {
@@ -163,8 +177,10 @@ export class OnlineRooms {
     if (
       this.attempt &&
       (code ? this.attempt.target === code : this.attempt.target !== this.hostingRoomId)
-    )
+    ) {
       this.attempt = undefined;
+      this.onProgress();
+    }
   }
   /** 停止协调；已交给 RoomHost 的连接由其按断开原因关闭，这里不重复关闭。 */
   stop(roomId: string) {

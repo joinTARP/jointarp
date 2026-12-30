@@ -96,9 +96,11 @@ export class NativePeer extends EventTarget {
     this.peer.onLocalCandidate((candidate, mid) => {
       this.localCandidates++;
       emit({ kind: "candidate", candidate, mid });
+      this.changed();
     });
     this.peer.onIceStateChange((state) => {
       this.iceState = state;
+      this.changed();
     });
     this.peer.onGatheringStateChange((state) => {
       this.gatheringState = state;
@@ -106,6 +108,7 @@ export class NativePeer extends EventTarget {
     });
     this.peer.onStateChange((state) => {
       this.state = state;
+      this.changed();
       if (state === "connected") {
         if (this.disconnectTimer !== undefined) {
           clearTimeout(this.disconnectTimer);
@@ -161,6 +164,7 @@ export class NativePeer extends EventTarget {
         clearTimeout(this.timer);
         this.timer = undefined;
       }
+      this.changed();
       if (resource) this.resolveResources(port);
       else this.resolve(port);
     };
@@ -184,6 +188,11 @@ export class NativePeer extends EventTarget {
       this.remoteCandidates++;
       this.candidates.push(signal);
     }
+    this.changed();
+  }
+  /** 进度指标（候选数、连接状态、通道开放）变化；监听方自行合并推送频率。 */
+  private changed() {
+    if (!this.closed) this.dispatchEvent(new Event("progress"));
   }
   /** 候选收集完成后的完整本机描述，SDP 已内含全部候选，用于一次性交换的信令入口。 */
   async gatheredDescription(): Promise<Extract<PeerSignal, { kind: "description" }>> {

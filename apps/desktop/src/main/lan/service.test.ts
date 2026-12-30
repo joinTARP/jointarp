@@ -873,6 +873,75 @@ test("P2P 图片未读取就中断和模组清单失败都不会占住后续下�
   }
 });
 
+test("入房申请一次调用等到房主同意或拒绝，进度经 watchProgress 推送", async () => {
+  const fixture = await createMinimalLanFixture();
+  const { room } = fixture;
+  const ports = new MessageChannel();
+  const controller = new AbortController();
+  const testRouter = { lan: lanRouter };
+  const other = new LanService(
+    join(fixture.root, "other"),
+    async () => ({
+      ...fixture.guestContext,
+      sessionsRoot: join(fixture.root, "other", "sessions"),
+      player: { id: randomUUID(), nickname: "另一位访客" },
+    }),
+    router,
+  );
+  try {
+    await mkdir(join(fixture.root, "other", "sessions"), { recursive: true });
+    await fixture.host.host(room.id);
+    new PortHandler(testRouter).upgrade(ports.port1, {
+      context: { ...fixture.guestContext, lan: fixture.guest },
+    });
+    const client: RouterClient<typeof testRouter> = createORPCClient(
+      new PortLink({ port: ports.port2 }),
+    );
+    const address = lanTarget(fixture.host);
+    const progress = await client.lan.watchProgress(
+      { target: address },
+      { signal: controller.signal },
+    );
+    assert.deepEqual((await progress.next()).value, { progress: null });
+    const nextStage = async (stage: string) => {
+      for (;;) {
+        const next = await progress.next();
+        assert.equal(next.done, false);
+        if (next.value?.progress?.stage === stage) return next.value.progress;
+      }
+    };
+
+    // 渲染端只调用一次 join：主进程在同一连接上等待审批，房主同意后直接返回结果。
+    const joining = client.lan.join({ address });
+    assert((await nextStage("approval")).startedAt > 0);
+    await waitFor(() => fixture.host.status(room.id).pending.length === 1);
+    await fixture.host.decide(room.id, fixture.host.status(room.id).pending[0]!.id, true);
+    assert.deepEqual(await joining, { status: "approved", roomId: room.id });
+    await nextStage("connected");
+    assert.equal(fixture.guest.status(room.id).connection, "connected");
+
+    // 房主拒绝同样即时送达，等待中的申请不需要轮询或重新签名。
+    const rejected = other.join(address, undefined, undefined, true);
+    await waitFor(() => fixture.host.status(room.id).pending.length === 1);
+    await fixture.host.decide(room.id, fixture.host.status(room.id).pending[0]!.id, false);
+    assert.deepEqual(await rejected, { status: "rejected", roomId: room.id });
+    assert.equal(other.remote(room.id), undefined);
+
+    // 取消申请：等待中的调用失败，房主侧申请随连接关闭而清除。
+    const cancelled = other.join(address, undefined, undefined, true);
+    await waitFor(() => fixture.host.status(room.id).pending.length === 1);
+    other.cancelJoin(address);
+    await assert.rejects(cancelled);
+    await waitFor(() => fixture.host.status(room.id).pending.length === 0);
+  } finally {
+    controller.abort();
+    ports.port1.close();
+    ports.port2.close();
+    other.close();
+    await fixture.cleanup();
+  }
+});
+
 test("watchStatus 实时推送房间状态并在取消时干净退出，lanRouter 保留结构化诊断错误", async () => {
   const fixture = await createMinimalLanFixture();
   const ports = new MessageChannel();

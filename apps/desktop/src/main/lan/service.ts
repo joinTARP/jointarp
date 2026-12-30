@@ -3,6 +3,7 @@ import type { Router } from "@orpc/server";
 import type {
   ModuleSyncProgress,
   DisconnectReason,
+  OnlineProgress,
   ReconnectStatus,
 } from "../../shared/online-progress";
 import type { DesktopRpcContext } from "../desktop-rpc-context";
@@ -36,6 +37,9 @@ type Hosted = { room: RoomHost; kind: "lan" | "online"; server?: LanSignalServer
 export class LanService {
   private hosted?: Hosted;
   private readonly listeners = new Map<string, Set<() => void>>();
+  private readonly progressListeners = new Set<() => void>();
+  /** 内网入房尝试的阶段；互联网尝试由 OnlineRooms 记录。 */
+  private lanAttempt?: { target: string; progress: OnlineProgress };
   readonly guest: RoomGuest;
   readonly online: OnlineRooms;
   constructor(
@@ -58,6 +62,7 @@ export class LanService {
       },
       this.guest,
       options,
+      () => this.notifyProgress(),
     );
   }
   subscribe(roomId: string, listener: () => void): () => void {
@@ -76,6 +81,19 @@ export class LanService {
     const set = this.listeners.get(roomId);
     if (!set) return;
     for (const listener of [...set]) listener();
+  }
+  /** 入房或开房进度的变化通知，`lan.watchProgress` 据此推送。 */
+  subscribeProgress(listener: () => void): () => void {
+    this.progressListeners.add(listener);
+    return () => this.progressListeners.delete(listener);
+  }
+  private notifyProgress() {
+    for (const listener of [...this.progressListeners]) listener();
+  }
+  progress(target: string): OnlineProgress | null {
+    const online = this.online.progress(target);
+    if (online) return online;
+    return this.lanAttempt?.target === target ? { ...this.lanAttempt.progress } : null;
   }
   private hostedRoom(roomId: string) {
     return this.hosted?.room.roomId === roomId ? this.hosted : undefined;
@@ -191,17 +209,44 @@ export class LanService {
     this.hostedRoom(roomId)?.room.kick(playerId);
     this.notify(roomId);
   }
-  async join(address: string, signal?: AbortSignal, expectedRoomId?: string) {
+  async join(
+    address: string,
+    signal?: AbortSignal,
+    expectedRoomId?: string,
+    awaitDecision = false,
+  ) {
     const target = address.trim();
     lanAddress(target);
-    return this.guest.join(target, (abort) => openLanPeer(target, abort), {
-      signal,
-      expectedRoomId,
-      wrongRoom: "连接信息属于另一个房间，请输入原房间的新地址",
-    });
+    if (this.lanAttempt?.target !== target) {
+      this.lanAttempt = { target, progress: { stage: "signaling", startedAt: Date.now() } };
+      this.notifyProgress();
+    }
+    const attempt = this.lanAttempt;
+    try {
+      return await this.guest.join(target, (abort) => openLanPeer(target, abort), {
+        signal,
+        expectedRoomId,
+        wrongRoom: "连接信息属于另一个房间，请输入原房间的新地址",
+        awaitDecision,
+        onStage: (stage) => {
+          if (this.lanAttempt !== attempt) return;
+          attempt.progress = { ...attempt.progress, stage };
+          this.notifyProgress();
+        },
+      });
+    } catch (error) {
+      if (this.lanAttempt === attempt && !signal?.aborted) this.clearLanAttempt();
+      throw error;
+    }
+  }
+  private clearLanAttempt(target?: string) {
+    if (!this.lanAttempt || (target && this.lanAttempt.target !== target)) return;
+    this.lanAttempt = undefined;
+    this.notifyProgress();
   }
   cancelJoin(address: string) {
     this.guest.cancelJoin(address.trim());
+    this.clearLanAttempt(address.trim());
   }
   retryReconnect(roomId: string) {
     this.guest.retryReconnect(roomId);

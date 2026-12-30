@@ -284,6 +284,8 @@ export class RoomGuest {
       wrongRoom: string;
       terminal?: (error: unknown) => boolean;
       onStage?: (stage: OnlineStage) => void;
+      /** 待审批时在同一连接上等待房主决定，而不是立即返回 `pending`。 */
+      awaitDecision?: boolean;
     },
   ): Promise<JoinReply> {
     const { signal } = options;
@@ -310,7 +312,17 @@ export class RoomGuest {
       if (!signal?.aborted && !connection.approved) this.cancelJoin(target);
       throw error;
     }
-    const { reply, host, context } = result;
+    const { host, context } = result;
+    let reply = result.reply;
+    if (reply.status === "pending" && options.awaitDecision) {
+      options.onStage?.("approval");
+      try {
+        reply = await this.awaitDecision(connection, host.roomId, signal);
+      } catch (error) {
+        if (!signal?.aborted && !connection.approved) this.cancelJoin(target);
+        throw error;
+      }
+    }
     signal?.throwIfAborted();
     if (reply.status === "rejected") {
       this.cancelJoin(target);
@@ -341,6 +353,18 @@ export class RoomGuest {
       this.bind(reply.roomId, remote, connection);
     }
     await this.remember(reply.roomId, target, host.key);
+    return reply;
+  }
+  private async awaitDecision(connection: Connection, roomId: string, signal?: AbortSignal) {
+    let reply: JoinReply;
+    try {
+      reply = joinReplySchema.parse(await connection.client.waitDecision(undefined, { signal }));
+    } catch (error) {
+      if (!signal?.aborted && connection.transport.peer.isClosed)
+        throw Error("加入申请已过期或连接已断开，请重新申请");
+      throw error;
+    }
+    if (reply.roomId !== roomId) throw new JoinRefusedError("房间身份不一致，不能加入");
     return reply;
   }
   /** 接上当前连接的断线通知：房主告知原因则终止，否则按网络断开自动重连。 */

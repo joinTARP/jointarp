@@ -11,7 +11,14 @@ import {
   type CopyFeedbackTimers,
 } from "./ConnectionError";
 mock.module("../../desktop-rpc", () => ({
-  desktopRpc: { lan: { onlineProgress: async () => null } },
+  desktopRpc: {
+    lan: {
+      watchProgress: async () =>
+        (async function* () {
+          yield { progress: null };
+        })(),
+    },
+  },
   desktopOrpc: {},
 }));
 const {

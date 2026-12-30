@@ -240,6 +240,8 @@ export class RoomHost {
     let hostProved = false;
     let disconnectReason: DisconnectReason | undefined;
     const disconnect = Promise.withResolvers<DisconnectReason>();
+    const decision = Promise.withResolvers<"approved" | "rejected">();
+    void decision.promise.catch(() => undefined);
     let deadline: ReturnType<typeof setTimeout> | undefined;
     const expire = () => peer.close(Error("玩家认证或审批超时"));
     const bind = () => {
@@ -315,6 +317,7 @@ export class RoomHost {
             clearTimeout(deadline);
             deadline = setTimeout(() => peer.close(), 5000);
           }
+          decision.resolve(approve ? "approved" : "rejected");
         };
         if (first) {
           clearTimeout(deadline);
@@ -322,6 +325,21 @@ export class RoomHost {
         }
         if (admitted.status === "approved") bind();
         return { status: admitted.status, roomId };
+      }),
+      /** 待审批时在同一连接上等待房主决定；审批期限到期时连接关闭，调用随之失败。 */
+      waitDecision: procedure.handler(async ({ signal }): Promise<JoinReply> => {
+        if (!member) throw new ORPCError("FORBIDDEN", { message: "尚未提交加入申请" });
+        if (member.status !== "pending") return { status: member.status, roomId };
+        const status = await new Promise<"approved" | "rejected">((resolve, reject) => {
+          const abort = () => reject(signal?.reason ?? Error("已取消"));
+          if (signal?.aborted) return abort();
+          signal?.addEventListener("abort", abort, { once: true });
+          void decision.promise.then((value) => {
+            signal?.removeEventListener("abort", abort);
+            resolve(value);
+          });
+        });
+        return { status, roomId };
       }),
       waitDisconnect: procedure.handler(async ({ signal }) => {
         if (disconnectReason) return disconnectReason;
@@ -339,7 +357,12 @@ export class RoomHost {
         });
       }),
     };
-    const unauthenticated = ["connection.hostProof", "connection.challenge", "connection.join"];
+    const unauthenticated = [
+      "connection.hostProof",
+      "connection.challenge",
+      "connection.join",
+      "connection.waitDecision",
+    ];
     const handler = new RPCHandler(
       { ...router, connection },
       {
