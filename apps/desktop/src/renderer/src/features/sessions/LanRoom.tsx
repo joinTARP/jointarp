@@ -4,7 +4,7 @@ import { cn } from "cn";
 import { Check, Copy, Globe, LoaderCircle, Network, TriangleAlert, UserPlus } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
 
-import type { DisconnectReason } from "../../../../shared/online-progress";
+import type { DisconnectReason, ReconnectStatus } from "../../../../shared/online-progress";
 import { Button } from "../../components/ui/button";
 import {
   Dialog,
@@ -47,6 +47,91 @@ function getDisconnectCopy(reason?: DisconnectReason | null) {
     title: "房间连接已断开",
     hint: "请检查网络后尝试重新连接。",
   };
+}
+
+function useNow(active: boolean) {
+  const [now, setNow] = useState(() => Date.now());
+  useEffect(() => {
+    if (!active) return;
+    const timer = setInterval(() => setNow(Date.now()), 1000);
+    return () => clearInterval(timer);
+  }, [active]);
+  return now;
+}
+
+/** 访客自动重连：显示进度，可立即重试或放弃并进入断线提示。 */
+function GuestReconnecting({
+  roomId,
+  reconnect,
+  compact = false,
+}: {
+  roomId: string;
+  reconnect: ReconnectStatus | null | undefined;
+  compact?: boolean;
+}) {
+  const client = useQueryClient();
+  const queryKey = desktopOrpc.lan.status.queryOptions({ input: { roomId } }).queryKey;
+  const action = useMutation({
+    mutationFn: (operation: "retry" | "cancel") =>
+      operation === "retry"
+        ? desktopRpc.lan.retryReconnect({ roomId })
+        : desktopRpc.lan.cancelReconnect({ roomId }),
+    onSuccess: (value) => client.setQueryData(queryKey, value),
+  });
+  const waiting = reconnect?.nextAttemptAt ?? null;
+  const now = useNow(waiting !== null);
+  const seconds = waiting === null ? 0 : Math.max(0, Math.ceil((waiting - now) / 1000));
+  const detail =
+    waiting === null
+      ? `正在进行第 ${reconnect?.attempt || 1} 次尝试…`
+      : seconds > 0
+        ? `${seconds} 秒后重试`
+        : "即将重试…";
+  const size = compact ? "xs" : "sm";
+  return (
+    <div
+      role="status"
+      className={cn(
+        "text-muted-foreground flex flex-wrap items-center gap-2",
+        compact
+          ? "bg-muted/40 mx-1 mb-3 rounded-lg p-2.5 text-xs"
+          : "bg-muted/40 justify-between border-b px-4 py-2.5 text-sm",
+      )}
+    >
+      <div className="flex min-w-0 items-start gap-2">
+        <LoaderCircle
+          className={cn(
+            "mt-0.5 shrink-0 animate-spin motion-reduce:animate-none",
+            compact ? "size-3.5" : "size-4",
+          )}
+        />
+        <div className="min-w-0">
+          <p className="text-foreground font-medium">正在重新连接…</p>
+          <p className="text-xs tabular-nums">网络中断，{detail}</p>
+        </div>
+      </div>
+      <div className="flex shrink-0 items-center gap-1.5">
+        <Button
+          type="button"
+          variant="outline"
+          size={size}
+          disabled={action.isPending || waiting === null}
+          onClick={() => action.mutate("retry")}
+        >
+          立即重试
+        </Button>
+        <Button
+          type="button"
+          variant="ghost"
+          size={size}
+          disabled={action.isPending}
+          onClick={() => action.mutate("cancel")}
+        >
+          取消
+        </Button>
+      </div>
+    </div>
+  );
 }
 
 function RoomInvite({ value, online }: { value: string; online: boolean }) {
@@ -155,6 +240,8 @@ export function LanRoom({ roomId }: { roomId: string }) {
   }
   if (status.data?.remote) {
     const disconnected = status.data.connection === "disconnected";
+    if (status.data.connection === "reconnecting")
+      return <GuestReconnecting roomId={roomId} reconnect={status.data.reconnect} compact />;
     if (!disconnected) {
       return (
         <div className="text-muted-foreground mx-1 mb-3 flex items-center gap-2 px-2 py-1.5 text-xs">
@@ -463,6 +550,12 @@ export function RoomLanBanner({
   if (!data) return null;
 
   if (data.remote) {
+    if (data.connection === "reconnecting")
+      return (
+        <div className={insetTop ? "border-border/60 mt-12 border-t" : undefined}>
+          <GuestReconnecting roomId={roomId} reconnect={data.reconnect} />
+        </div>
+      );
     if (data.connection !== "disconnected") return null;
     const disconnectCopy = getDisconnectCopy(data.disconnectReason);
     return (

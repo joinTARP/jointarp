@@ -2,13 +2,21 @@ import type { AgentRun } from "@jointarp/core/shared/game";
 import { useQuery } from "@tanstack/react-query";
 import { Brain, ChevronRight, Wrench } from "lucide-react";
 import { AnimatePresence, motion, useReducedMotion } from "motion/react";
-import { useId, useState } from "react";
+import { useEffect, useId, useRef, useState } from "react";
 
 import { Button } from "../../components/ui/button";
 import { ScrollAreaPane } from "../../components/ui/scroll-area";
-import { desktopRpc } from "../../desktop-rpc";
+import { desktopOrpc, desktopRpc } from "../../desktop-rpc";
 
 const accordionEase = [0.22, 1, 0.36, 1] as const;
+/** 运行事件触发的刷新最短间隔。 */
+const RUN_REFRESH_MIN_MS = 500;
+/**
+ * 推理增量不产生房间事件，仍需兜底轮询。本机读取开销小保留 700 ms；
+ * 远端房间每次读取都经加密通道拉取全量细节，放宽到 3 秒，工具调用与消息边界由运行事件即时刷新。
+ */
+const LOCAL_POLL_MS = 700;
+const REMOTE_POLL_MS = 3000;
 
 export function AgentDetails({ run }: { run: AgentRun }) {
   const [open, setOpen] = useState(false);
@@ -16,6 +24,8 @@ export function AgentDetails({ run }: { run: AgentRun }) {
   const reducedMotion = Boolean(useReducedMotion());
   const running = run.status === "running";
   const [mountedWhileRunning] = useState(running);
+  const lan = useQuery(desktopOrpc.lan.status.queryOptions({ input: { roomId: run.roomId } }));
+  const remote = lan.data?.remote === true;
   const details = useQuery({
     // 结束状态重新读取 Pi 会话，补齐最后一批事件。
     queryKey: ["agent-details", run.roomId, run.id, run.status],
@@ -24,8 +34,23 @@ export function AgentDetails({ run }: { run: AgentRun }) {
     staleTime: running ? 0 : Infinity,
     // 状态切换时保留已读取的详情，避免结束生成时入口闪烁。
     placeholderData: (previous) => previous,
-    refetchInterval: running ? 700 : false,
+    refetchInterval: running ? (remote ? REMOTE_POLL_MS : LOCAL_POLL_MS) : false,
   });
+  // 房间推送的运行快照变化（新消息、首次工具调用、用量）时刷新细节，按最短间隔合并。
+  const { refetch, dataUpdatedAt } = details;
+  const updatedAt = useRef(dataUpdatedAt);
+  useEffect(() => {
+    updatedAt.current = dataUpdatedAt;
+  }, [dataUpdatedAt]);
+  const seenRun = useRef(run);
+  useEffect(() => {
+    if (seenRun.current === run) return;
+    seenRun.current = run;
+    if (!running || !(run.attemptId || run.pi)) return;
+    const wait = Math.max(0, updatedAt.current + RUN_REFRESH_MIN_MS - Date.now());
+    const timer = setTimeout(() => void refetch(), wait);
+    return () => clearTimeout(timer);
+  }, [run, running, refetch]);
   const entries = details.data?.filter((detail) => detail.text.trim());
   // 先读取记录再决定是否呈现；空推理块和旧记录不显示入口或占位说明。
   if (!entries?.length) return null;

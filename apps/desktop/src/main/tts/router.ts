@@ -5,7 +5,7 @@ import { ttsVoiceOverrideSchema, ttsChunkSchema, ttsSynthesizeSchema } from "@sh
 import { z } from "zod";
 
 import { AppConfigError } from "../config/app-config";
-import { desktopProcedure as procedure } from "../desktop-rpc-context";
+import { hostProcedure, localProcedure } from "../desktop-rpc-context";
 import { TtsError } from "./provider";
 
 async function ttsOperation<T>(operation: () => Promise<T>): Promise<T> {
@@ -19,26 +19,27 @@ async function ttsOperation<T>(operation: () => Promise<T>): Promise<T> {
   }
 }
 
+// 房间语音设置只在房主本机读写；连接、目录与合成属于本机能力。
 export const ttsRouter = {
-  roomSettings: procedure
+  roomSettings: hostProcedure
     .input(z.object({ roomId: z.string().uuid() }))
     .handler(({ context, input }) => ttsOperation(() => context.tts.roomSettings(input.roomId))),
-  saveRoomSettings: procedure
+  saveRoomSettings: hostProcedure
     .input(z.object({ roomId: z.string().uuid(), enabled: z.boolean() }))
     .handler(({ context, input }) =>
       ttsOperation(() => context.tts.saveRoomSettings(input.roomId, input.enabled)),
     ),
-  voiceSettings: procedure
+  voiceSettings: hostProcedure
     .input(z.object({ roomId: z.string().uuid(), companionId: identityIdSchema }))
     .handler(({ context, input }) =>
       ttsOperation(() => context.tts.voiceSettings(input.roomId, input.companionId)),
     ),
-  hostVoiceSettings: procedure
+  hostVoiceSettings: hostProcedure
     .input(z.object({ roomId: z.string().uuid() }))
     .handler(({ context, input }) =>
       ttsOperation(() => context.tts.hostVoiceSettings(input.roomId)),
     ),
-  saveHostVoice: procedure
+  saveHostVoice: hostProcedure
     .input(
       z.object({
         roomId: z.string().uuid(),
@@ -48,22 +49,24 @@ export const ttsRouter = {
     .handler(({ context, input }) =>
       ttsOperation(() => context.tts.saveHostVoice(input.roomId, input.voice)),
     ),
-  catalog: procedure.handler(({ context }) => context.tts.catalog()),
-  automatic: procedure
+  catalog: localProcedure.handler(({ context }) => context.tts.catalog()),
+  automatic: hostProcedure
     .input(z.object({ roomId: z.string().uuid(), enabled: z.boolean() }))
     .handler(({ context, input }) =>
       ttsOperation(() => context.tts.setRoomAutomatic(input.roomId, input.enabled)),
     ),
-  connections: procedure.handler(({ context }) => ttsOperation(() => context.tts.connections())),
-  connect: procedure
+  connections: localProcedure.handler(({ context }) =>
+    ttsOperation(() => context.tts.connections()),
+  ),
+  connect: localProcedure
     .input(z.object({ provider: z.string().min(1), apiKey: z.string().trim().min(1).max(4096) }))
     .handler(({ context, input }) =>
       ttsOperation(() => context.tts.connect(input.provider, input.apiKey)),
     ),
-  disconnect: procedure
+  disconnect: localProcedure
     .input(z.object({ provider: z.string().min(1) }))
     .handler(({ context, input }) => ttsOperation(() => context.tts.disconnect(input.provider))),
-  stream: procedure
+  stream: localProcedure
     .input(ttsSynthesizeSchema)
     .output(eventIterator(ttsChunkSchema))
     .handler(async function* ({ context, input, signal }) {
@@ -75,7 +78,7 @@ export const ttsRouter = {
         });
       }
     }),
-  synthesize: procedure
+  synthesize: localProcedure
     .input(ttsSynthesizeSchema)
     .handler(({ context, input, signal }) =>
       ttsOperation(() => context.tts.synthesize(input.text, input.speaker, signal, input.preview)),

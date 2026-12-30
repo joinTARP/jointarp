@@ -12,6 +12,7 @@ import type { ModuleDocument } from "@shared/desktop-api";
 
 import type { RendererDocumentEvaluator } from "../documents/computation/document-worker-protocol";
 import { WorkerDocumentEvaluator } from "../documents/computation/worker-document-evaluator";
+import { DeliveryAcknowledger } from "./delivery-acknowledger";
 import { reconnectDelay, type GameClient } from "./game-client";
 import { RoomChatStore, emptyRoomChat, type RoomChatSnapshot } from "./room-chat-store";
 import { RoomStateStore } from "./room-state-store";
@@ -39,21 +40,22 @@ function baselineMismatch(error: unknown): boolean {
   );
 }
 
-function roomDisconnected(error: unknown): boolean {
+function roomConnectionError(error: unknown, reason: "ROOM_DISCONNECTED" | "ROOM_RECONNECTING") {
   if (!error || typeof error !== "object" || !("code" in error)) return false;
-  if (error.code !== "PRECONDITION_FAILED") return false;
-  const reason =
-    "data" in error && error.data && typeof error.data === "object" && "reason" in error.data
-      ? error.data.reason
-      : undefined;
-  if (reason === "ROOM_DISCONNECTED") return true;
-  if (reason !== undefined) return false;
   return (
-    "message" in error &&
-    typeof error.message === "string" &&
-    error.message.includes("房间连接已断开")
+    error.code === "PRECONDITION_FAILED" &&
+    "data" in error &&
+    !!error.data &&
+    typeof error.data === "object" &&
+    "reason" in error.data &&
+    error.data.reason === reason
   );
 }
+/** 联机终态断开：停止自动重试，等待用户重新加入。 */
+const roomDisconnected = (error: unknown) => roomConnectionError(error, "ROOM_DISCONNECTED");
+/** 主进程正在替换底层连接：继续重试，间隔封顶较短以便恢复后尽快续传。 */
+const roomReconnecting = (error: unknown) => roomConnectionError(error, "ROOM_RECONNECTING");
+const RECONNECTING_RETRY_MAX_MS = 2000;
 
 export interface LocalRoomModuleLoader {
   resources(roomId: string, signal: AbortSignal): Promise<SessionModuleResources>;
@@ -353,12 +355,14 @@ export class RoomConnection {
     let attempt = 0;
     let refreshChat = false;
     while (!signal.aborted) {
+      let retryMax = 15000;
       try {
         if (!this.state.resources) {
           let resources: SessionModuleResources;
           try {
             resources = await this.localModule.resources(this.roomId, signal);
           } catch (cause) {
+            if (roomReconnecting(cause)) throw cause;
             throw Object.assign(
               new Error(
                 `本地冻结模组读取失败：${cause instanceof Error ? cause.message : String(cause)}`,
@@ -380,65 +384,75 @@ export class RoomConnection {
           if (!refreshChat) this.chat.initialize(page);
           refreshChat = false;
         }
-        const stream = await this.client.room.subscribe(
-          {
-            roomId: this.roomId,
-            protocolVersion: ROOM_PROTOCOL_VERSION,
-            baselineVersion: this.state.resources!.baseline.version,
-            afterChatCursor: this.cursor,
-            afterChatStreamId: this.chatStreamId,
-          },
-          { signal },
-        );
-        if (signal.aborted) return;
-        this.replica!.resetBaseline();
+        // 确认失败或本次订阅结束时只中止这条订阅；旧订阅的迟到确认房主按未知订阅忽略。
+        const subscription = new AbortController();
+        const abortSubscription = () => subscription.abort(signal.reason);
+        signal.addEventListener("abort", abortSubscription, { once: true });
         let deliveryId: string | undefined;
-        let deliverySequence = 0;
-        for await (const notification of stream) {
-          if (signal.aborted) return;
-          if (
-            (deliveryId && deliveryId !== notification.delivery.id) ||
-            notification.delivery.seq !== deliverySequence + 1
-          )
-            throw new Error("房间通知不连续，需要重新同步");
-          deliveryId = notification.delivery.id;
-          if (notification.type === "state") {
-            if (this.replica!.apply(notification.frame)) {
-              const current = this.replica!.getSnapshot()!;
-              this.syncEvaluator(this.state.replica, current);
-              this.publish({ replica: current, connected: true, error: undefined });
-            }
-          } else {
-            const event = notification.event;
-            if (event.cursor <= this.cursor) {
-              await this.client.room.acknowledge(
-                {
-                  roomId: this.roomId,
-                  subscriptionId: notification.delivery.id,
-                  sequence: notification.delivery.seq,
-                },
-                { signal },
-              );
-              deliverySequence = notification.delivery.seq;
-              continue;
-            }
-            const previousChat = this.chat.getSnapshot();
-            this.chat.applyEvent(event);
-            this.cursor = event.cursor;
-            if (this.chat.getSnapshot() !== previousChat)
-              for (const listener of this.eventListeners) listener(event);
-          }
-          await this.client.room.acknowledge(
+        let acknowledgeError: { cause: unknown } | undefined;
+        const acknowledger = new DeliveryAcknowledger(
+          (sequence) =>
+            this.client.room.acknowledge(
+              { roomId: this.roomId, subscriptionId: deliveryId!, sequence },
+              { signal: subscription.signal },
+            ),
+          (cause) => {
+            acknowledgeError ??= { cause };
+            subscription.abort(cause);
+          },
+        );
+        try {
+          const stream = await this.client.room.subscribe(
             {
               roomId: this.roomId,
-              subscriptionId: notification.delivery.id,
-              sequence: notification.delivery.seq,
+              protocolVersion: ROOM_PROTOCOL_VERSION,
+              baselineVersion: this.state.resources!.baseline.version,
+              afterChatCursor: this.cursor,
+              afterChatStreamId: this.chatStreamId,
             },
-            { signal },
+            { signal: subscription.signal },
           );
-          deliverySequence = notification.delivery.seq;
-          attempt = 0;
+          if (signal.aborted) return;
+          this.replica!.resetBaseline();
+          let deliverySequence = 0;
+          for await (const notification of stream) {
+            if (signal.aborted) return;
+            if (acknowledgeError) break;
+            if (
+              (deliveryId && deliveryId !== notification.delivery.id) ||
+              notification.delivery.seq !== deliverySequence + 1
+            )
+              throw new Error("房间通知不连续，需要重新同步");
+            deliveryId = notification.delivery.id;
+            if (notification.type === "state") {
+              if (this.replica!.apply(notification.frame)) {
+                const current = this.replica!.getSnapshot()!;
+                this.syncEvaluator(this.state.replica, current);
+                this.publish({ replica: current, connected: true, error: undefined });
+              }
+            } else {
+              const event = notification.event;
+              // 重复事件不再派发，但仍计入累计确认。
+              if (event.cursor > this.cursor) {
+                const previousChat = this.chat.getSnapshot();
+                this.chat.applyEvent(event);
+                this.cursor = event.cursor;
+                if (this.chat.getSnapshot() !== previousChat)
+                  for (const listener of this.eventListeners) listener(event);
+              }
+            }
+            deliverySequence = notification.delivery.seq;
+            acknowledger.processed(deliverySequence);
+            attempt = 0;
+          }
+        } catch (error) {
+          throw acknowledgeError ? acknowledgeError.cause : error;
+        } finally {
+          acknowledger.close();
+          signal.removeEventListener("abort", abortSubscription);
+          subscription.abort();
         }
+        if (acknowledgeError) throw acknowledgeError.cause;
         if (!signal.aborted) this.publish({ connected: false });
       } catch (error) {
         if (signal.aborted) return;
@@ -458,6 +472,7 @@ export class RoomConnection {
           refreshChat = true;
           continue;
         }
+        if (roomReconnecting(error)) retryMax = RECONNECTING_RETRY_MAX_MS;
         if (
           baselineMismatch(error) ||
           roomDisconnected(error) ||
@@ -475,7 +490,7 @@ export class RoomConnection {
         )
           return;
       }
-      await reconnectDelay(signal, Math.min(1000 * 2 ** attempt++, 15000));
+      await reconnectDelay(signal, Math.min(1000 * 2 ** attempt++, retryMax));
     }
   }
 }

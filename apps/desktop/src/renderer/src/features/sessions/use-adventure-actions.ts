@@ -12,9 +12,9 @@ export function useAdventureActions() {
   const [pendingAction, setPendingAction] = useState<PendingAction | null>(null);
   const manage = useMutation({
     mutationFn: async ({ room, action }: PendingAction) => {
-      if (action === "end") return desktopRpc.sessions.end({ id: room.id });
-      if (action === "reopen") return desktopRpc.sessions.reopen({ id: room.id });
-      return desktopRpc.sessions.remove({ id: room.id });
+      if (action === "end") return desktopRpc.sessions.end({ roomId: room.id });
+      if (action === "reopen") return desktopRpc.sessions.reopen({ roomId: room.id });
+      return desktopRpc.sessions.remove({ roomId: room.id });
     },
     onSuccess: async (_value, { room, action }) => {
       setPendingAction(null);

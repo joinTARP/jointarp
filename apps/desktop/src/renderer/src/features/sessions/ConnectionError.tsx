@@ -53,6 +53,8 @@ const diagnosticSummaries: Record<OnlineErrorCode, string> = {
   HOST_NEGOTIATION_TIMEOUT: "未收到房主响应，请让房主重新开放房间后再加入。",
   COORDINATOR_TIMEOUT: "连接联机服务超时，请检查网络后重试。",
   PEER_DISCONNECTED: "与对方的连接已断开，请重新加入房间。",
+  HOST_IDENTITY_MISMATCH:
+    "房主身份与上次加入时不同，可能有人冒充房主。若确认房主换了电脑，请先在最近加入中移除该房间再加入。",
 };
 
 function isOnlineErrorCode(code: unknown): code is OnlineErrorCode {
@@ -93,17 +95,7 @@ export function ConnectionError({ message, error }: { message: string; error?: u
     },
   });
   const copied = copiedDetail === detail;
-  const summary = diagnostic
-    ? diagnosticSummaries[diagnostic.code]
-    : message.startsWith("联机握手超时；")
-      ? diagnosticSummaries.HANDSHAKE_TIMEOUT
-      : message.startsWith("等待房主协商超时；")
-        ? diagnosticSummaries.HOST_NEGOTIATION_TIMEOUT
-        : message.startsWith("协调连接超时（")
-          ? diagnosticSummaries.COORDINATOR_TIMEOUT
-          : message.startsWith("对端连接已断开；")
-            ? diagnosticSummaries.PEER_DISCONNECTED
-            : undefined;
+  const summary = diagnostic ? diagnosticSummaries[diagnostic.code] : undefined;
   return (
     <div className="space-y-2 text-sm">
       <p role="alert" className="text-destructive break-words">

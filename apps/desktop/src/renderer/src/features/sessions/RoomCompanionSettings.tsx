@@ -219,9 +219,7 @@ export function RoomCompanionSettings({ roomId }: { roomId: string }) {
       await client.cancelQueries({ queryKey: options.queryKey });
       setPicking(false);
       client.setQueryData(options.queryKey, value);
-      void client.invalidateQueries(
-        desktopOrpc.sessions.load.queryOptions({ input: { id: roomId } }),
-      );
+      void client.invalidateQueries(desktopOrpc.sessions.load.queryOptions({ input: { roomId } }));
     },
     onError: () => {
       void query.refetch();

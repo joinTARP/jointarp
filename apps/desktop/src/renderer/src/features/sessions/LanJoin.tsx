@@ -18,7 +18,7 @@ import {
 import { Input } from "../../components/ui/input";
 import { desktopOrpc, desktopRpc } from "../../desktop-rpc";
 import { ConnectionError } from "./ConnectionError";
-import { OnlineConnectionProgress } from "./OnlineConnectionProgress";
+import { OnlineConnectionProgress, useJoinProgress } from "./OnlineConnectionProgress";
 
 export function normalizeJoinTarget(raw: string): string {
   const trimmed = raw.trim();
@@ -67,6 +67,13 @@ export function LanJoin({ className }: { className?: string }) {
   );
 }
 
+function cancelJoin(target: string) {
+  const cancelled = isRoomCode(target)
+    ? desktopRpc.lan.cancelOnlineJoin({ code: target })
+    : desktopRpc.lan.cancelJoin({ address: target });
+  void cancelled.catch(() => undefined);
+}
+
 export function JoinForm({
   target = "",
   roomId,
@@ -97,12 +104,11 @@ export function JoinForm({
       }
       return result;
     },
+    // 主进程在同一连接上等待房主审批，一次调用即得到同意、拒绝或过期结果。
     enabled: Boolean(submitted),
     retry: false,
     staleTime: 0,
     gcTime: 0,
-    refetchInterval: (query) => (query.state.data?.status === "pending" ? 1500 : false),
-    refetchIntervalInBackground: true,
   });
   useEffect(() => {
     if (join.data?.status !== "approved") return;
@@ -113,6 +119,7 @@ export function JoinForm({
         remote: true,
         connection: "connected",
         disconnectReason: null,
+        reconnect: null,
         syncProgress: null,
         hosting: false,
         online: null,
@@ -126,10 +133,8 @@ export function JoinForm({
     void navigate({ to: "/game/$roomId", params: { roomId: connectedRoomId } });
   }, [join.data, client, navigate]);
   useEffect(() => {
-    if (!isRoomCode(submitted)) return;
-    return () => {
-      void desktopRpc.lan.cancelOnlineJoin({ code: submitted }).catch(() => undefined);
-    };
+    if (!submitted) return;
+    return () => cancelJoin(submitted);
   }, [submitted]);
   const waiting = Boolean(submitted) && !join.error && join.data?.status !== "rejected";
   return (
@@ -163,9 +168,7 @@ export function JoinForm({
       {waiting && isRoomCode(submitted) ? (
         <OnlineConnectionProgress target={submitted} />
       ) : waiting ? (
-        <p role="status" className="text-muted-foreground text-sm">
-          {join.data?.status === "pending" ? "等待房主同意…申请两分钟内有效。" : "正在连接…"}
-        </p>
+        <LanJoinProgress target={submitted} />
       ) : null}
       {join.error ? (
         <ConnectionError key={join.error.message} message={join.error.message} error={join.error} />
@@ -185,8 +188,7 @@ export function JoinForm({
             type="button"
             variant="outline"
             onClick={() => {
-              if (isRoomCode(submitted))
-                void desktopRpc.lan.cancelOnlineJoin({ code: submitted }).catch(() => undefined);
+              cancelJoin(submitted);
               setSubmitted("");
             }}
           >
@@ -195,6 +197,15 @@ export function JoinForm({
         ) : null}
       </div>
     </form>
+  );
+}
+
+function LanJoinProgress({ target }: { target: string }) {
+  const progress = useJoinProgress(target);
+  return (
+    <p role="status" className="text-muted-foreground text-sm">
+      {progress.data?.stage === "approval" ? "等待房主同意…申请两分钟内有效。" : "正在连接…"}
+    </p>
   );
 }
 

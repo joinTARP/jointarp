@@ -10,6 +10,9 @@ import { onRoomChanged, roomGeneration } from "../sessions/room-changes";
 import { RoomDeliveryWindow } from "./room-delivery-window";
 import { RoomStateEncoder } from "./room-state-encoder";
 
+/** 除载荷外，状态通知连同 oRPC 事件封装的 JSON 最多约 460 字节（序号取安全整数上限）。 */
+const FRAME_OVERHEAD_BYTES = 512;
+
 /** 按消费速度编码最新状态；最多持有一帧和一个有界聊天批次，不排队无限 patch。 */
 export async function* subscribeRoomState(
   options: {
@@ -46,8 +49,9 @@ export async function* subscribeRoomState(
         const frame = encoder.update(replica);
         generation = latest;
         if (frame) {
+          // base64 载荷只含 ASCII，长度即字节数；元数据与通知封装按固定开销计入，不再序列化整帧。
           const delivery = await options.delivery.reserve(
-            Buffer.byteLength(JSON.stringify(frame)) + 128,
+            frame.payload.length + FRAME_OVERHEAD_BYTES,
             signal,
           );
           yield { type: "state", frame, delivery };

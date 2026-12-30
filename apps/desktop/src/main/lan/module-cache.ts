@@ -226,22 +226,25 @@ export class ModulePublisher {
       this.refreshing = undefined;
     }
   }
-  async handle(request: Request): Promise<Response> {
-    const url = new URL(request.url);
-    const gzip = /\bgzip\b/.test(request.headers.get("Accept-Encoding") ?? "");
-    if (url.pathname === "/module/manifest") {
+  /** 按资源路径（含查询串）分派模组清单与 blob；`etag` 对应条件请求，`gzip` 表示接收方可解压。 */
+  async handle(path: string, options: { etag?: string; gzip?: boolean } = {}): Promise<Response> {
+    const query = path.indexOf("?");
+    const pathname = query === -1 ? path : path.slice(0, query);
+    const searchParams = new URLSearchParams(query === -1 ? "" : path.slice(query + 1));
+    const gzip = options.gzip ?? false;
+    if (pathname === "/module/manifest") {
       const snapshot = await this.refresh();
       const etag = `"${snapshot.tag}"`;
-      if (request.headers.get("If-None-Match") === etag)
+      if (options.etag === etag)
         return new Response(null, { status: 304, headers: { ETag: etag } });
       return responseBody(new Blob([snapshot.serialized]).stream(), gzip, {
         ETag: etag,
       });
     }
-    const match = /^\/module\/blob\/([a-f0-9]{64})$/.exec(url.pathname);
+    const match = /^\/module\/blob\/([a-f0-9]{64})$/.exec(pathname);
     const snapshot = this.snapshot;
     if (!match || !snapshot) return new Response(null, { status: 404 });
-    if (url.searchParams.get("version") !== snapshot.manifest.version)
+    if (searchParams.get("version") !== snapshot.manifest.version)
       return new Response(null, { status: 409 });
     if (match[1] === snapshot.manifest.resources.hash)
       return responseBody(new Blob([snapshot.resources]).stream(), gzip);

@@ -82,7 +82,7 @@ export function useRoomSession(roomId: string, debug = false) {
     () => connection.getSnapshot().resources,
   );
   const publicDocumentTypes = resources?.documentTypes.map(publicDocumentType);
-  const debugOptions = desktopOrpc.sessions.load.queryOptions({ input: { id: roomId } });
+  const debugOptions = desktopOrpc.sessions.load.queryOptions({ input: { roomId } });
   const local = useQuery({ ...debugOptions, enabled: debug, staleTime: Infinity });
   const sessionSlice = useRoomReplicaSelector(
     roomId,

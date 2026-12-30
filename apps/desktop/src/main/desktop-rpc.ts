@@ -6,7 +6,7 @@ import { appConfigSchema } from "@shared/app-config";
 import { z } from "zod";
 
 import { readAppConfig, updateAppConfig } from "./config/app-config";
-import { desktopProcedure as procedure } from "./desktop-rpc-context";
+import { localProcedure as procedure } from "./desktop-rpc-context";
 import { connectProviderSchema } from "./game/local-settings";
 import { lanForwarder } from "./lan/forwarder";
 import { lanRouter } from "./lan/router";

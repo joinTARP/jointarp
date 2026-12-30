@@ -9,6 +9,7 @@ import { movementIntentInputSchema, movementIntentSchema } from "./map";
 import { mentionTargetSchema, mentionReplyLimitSchema } from "./mentions";
 import { messageContentSchema } from "./public-message";
 import { ROOM_PROTOCOL_VERSION, roomStateFrameSchema, type RoomLaunchState } from "./room-state";
+import { routeAccess } from "./route-access";
 
 export const playerSchema = z.object({
   id: identityIdSchema,
@@ -310,9 +311,12 @@ const sendSchema = room
   })
   .refine((input) => input.text || input.movement, { message: "消息不能为空", path: ["text"] });
 export type SendInput = z.infer<typeof sendSchema>;
+// 游戏契约逐个声明访问级别：成员可用的过程向远端开放，仅房主过程由宿主统一拒绝远端调用。
+const memberRoute = oc.meta(routeAccess("remote"));
+const hostRoute = oc.meta(routeAccess("host"));
 export const gameContract = {
   room: {
-    subscribe: oc
+    subscribe: memberRoute
       .input(
         room.extend({
           protocolVersion: z.literal(ROOM_PROTOCOL_VERSION),
@@ -322,7 +326,7 @@ export const gameContract = {
         }),
       )
       .output(eventIterator(roomNotificationSchema, z.void())),
-    acknowledge: oc
+    acknowledge: memberRoute
       .input(
         room.extend({
           subscriptionId: z.string().uuid(),
@@ -332,31 +336,35 @@ export const gameContract = {
       .output(z.void()),
   },
   launch: {
-    get: oc.input(room).output(z.custom<RoomLaunchState | null>()),
-    advance: oc.input(launchActionSchema).output(z.custom<RoomLaunchState | null>()),
-    confirmReady: oc.input(room.extend({ messageId: z.string().uuid() })).output(z.void()),
-    chooseStart: oc
+    get: memberRoute.input(room).output(z.custom<RoomLaunchState | null>()),
+    advance: memberRoute.input(launchActionSchema).output(z.custom<RoomLaunchState | null>()),
+    confirmReady: memberRoute.input(room.extend({ messageId: z.string().uuid() })).output(z.void()),
+    chooseStart: hostRoute
       .input(room.extend({ messageId: z.string().uuid(), startId: z.string() }))
       .output(z.void()),
-    open: oc.input(room).output(z.void()),
+    open: hostRoute.input(room).output(z.void()),
   },
   dice: {
-    roll: oc.input(room.extend({ messageId: z.string().uuid() })).output(messageSchema),
+    roll: memberRoute.input(room.extend({ messageId: z.string().uuid() })).output(messageSchema),
   },
   chat: {
-    mentionTargets: oc.input(room).output(z.array(mentionTargetSchema)),
-    setMentionReplyLimit: oc
+    mentionTargets: memberRoute.input(room).output(z.array(mentionTargetSchema)),
+    setMentionReplyLimit: hostRoute
       .input(room.extend({ limit: mentionReplyLimitSchema }))
       .output(mentionReplyLimitSchema),
-    get: oc.input(room.extend({ messageId: z.string().uuid() })).output(messageSchema),
-    getRun: oc.input(room.extend({ runId: z.string().uuid() })).output(agentRunSchema),
-    send: oc.input(sendSchema).output(messageSchema),
-    convertToChat: oc.input(room.extend({ messageId: z.string().uuid() })).output(messageSchema),
-    setSubmissionMode: oc
+    get: memberRoute.input(room.extend({ messageId: z.string().uuid() })).output(messageSchema),
+    getRun: memberRoute.input(room.extend({ runId: z.string().uuid() })).output(agentRunSchema),
+    send: memberRoute.input(sendSchema).output(messageSchema),
+    convertToChat: memberRoute
+      .input(room.extend({ messageId: z.string().uuid() }))
+      .output(messageSchema),
+    setSubmissionMode: hostRoute
       .input(room.extend({ mode: submissionModeSchema }))
       .output(submissionModeSnapshotSchema),
-    continue: oc.input(room.extend({ clientRequestId: z.string().uuid() })).output(agentRunSchema),
-    resolveInput: oc
+    continue: hostRoute
+      .input(room.extend({ clientRequestId: z.string().uuid() }))
+      .output(agentRunSchema),
+    resolveInput: hostRoute
       .input(
         room.extend({
           runId: z.string().uuid(),
@@ -365,10 +373,10 @@ export const gameContract = {
         }),
       )
       .output(agentRunSchema),
-    retry: oc
+    retry: hostRoute
       .input(room.extend({ runId: z.string().uuid(), clientRequestId: z.string().uuid() }))
       .output(agentRunSchema),
-    history: oc
+    history: memberRoute
       .input(
         room.extend({
           beforeSequence: z.number().int().positive().optional(),
@@ -391,8 +399,10 @@ export const gameContract = {
       ),
   },
   steering: {
-    get: oc.input(room).output(z.object({ snapshot: steeringSnapshotSchema, isHost: z.boolean() })),
-    enqueue: oc
+    get: memberRoute
+      .input(room)
+      .output(z.object({ snapshot: steeringSnapshotSchema, isHost: z.boolean() })),
+    enqueue: memberRoute
       .input(
         room.extend({
           clientRequestId: z.string().uuid(),
@@ -400,14 +410,18 @@ export const gameContract = {
         }),
       )
       .output(steeringSnapshotSchema),
-    remove: oc.input(room.extend({ entryId: z.string().uuid() })).output(steeringSnapshotSchema),
-    setEnabled: oc.input(room.extend({ enabled: z.boolean() })).output(steeringSnapshotSchema),
-    submit: oc
+    remove: memberRoute
+      .input(room.extend({ entryId: z.string().uuid() }))
+      .output(steeringSnapshotSchema),
+    setEnabled: hostRoute
+      .input(room.extend({ enabled: z.boolean() }))
+      .output(steeringSnapshotSchema),
+    submit: hostRoute
       .input(room.extend({ clientRequestId: z.string().uuid(), interrupt: z.boolean() }))
       .output(steeringSnapshotSchema),
   },
   agent: {
-    cancel: oc.input(room.extend({ runId: z.string().uuid() })).output(z.void()),
+    cancel: hostRoute.input(room.extend({ runId: z.string().uuid() })).output(z.void()),
   },
 };
 

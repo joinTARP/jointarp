@@ -1,10 +1,11 @@
-import { useQuery } from "@tanstack/react-query";
+import { skipToken, useQuery, useQueryClient } from "@tanstack/react-query";
 import { cn } from "cn";
 import { Check, LoaderCircle } from "lucide-react";
 import { useEffect, useState } from "react";
 
-import type { OnlineStage } from "../../../../shared/online-progress";
+import type { OnlineProgress, OnlineStage } from "../../../../shared/online-progress";
 import { desktopRpc } from "../../desktop-rpc";
+import { reconnectDelay } from "./game-client";
 
 const labels: Record<OnlineStage, string> = {
   service: "正在联系联机服务…",
@@ -90,6 +91,53 @@ export function nextElapsedTickDelay(startedAt: number, now: number): number {
   return 1000 - (elapsedMs % 1000) + 20;
 }
 
+/** 持续读取主进程推送的进度；推送流中断时退避重连，直到 signal 取消。 */
+async function watchProgress(
+  target: string,
+  signal: AbortSignal,
+  onProgress: (progress: OnlineProgress | null) => void,
+  onError: (failed: boolean) => void,
+) {
+  let attempt = 0;
+  while (!signal.aborted) {
+    try {
+      const stream = await desktopRpc.lan.watchProgress({ target }, { signal });
+      for await (const next of stream) {
+        if (signal.aborted) return;
+        attempt = 0;
+        onError(false);
+        onProgress(next.progress);
+      }
+    } catch {
+      if (signal.aborted) return;
+      onError(true);
+    }
+    await reconnectDelay(signal, Math.min(1000 * 2 ** attempt++, 5000));
+  }
+}
+
+/** 订阅主进程推送的入房或开房进度并写入查询缓存；推送流中断时退避重连。 */
+export function useJoinProgress(target: string) {
+  const client = useQueryClient();
+  const progress = useQuery<OnlineProgress | null>({
+    queryKey: ["online-progress", target],
+    queryFn: skipToken,
+    gcTime: 0,
+  });
+  const [error, setError] = useState(false);
+  useEffect(() => {
+    const controller = new AbortController();
+    void watchProgress(
+      target,
+      controller.signal,
+      (next) => client.setQueryData(["online-progress", target], next),
+      setError,
+    );
+    return () => controller.abort();
+  }, [client, target]);
+  return { data: progress.data, error };
+}
+
 export function OnlineConnectionProgress({
   target,
   hosting = false,
@@ -97,15 +145,7 @@ export function OnlineConnectionProgress({
   target: string;
   hosting?: boolean;
 }) {
-  const progress = useQuery({
-    queryKey: ["online-progress", target],
-    queryFn: () => desktopRpc.lan.onlineProgress({ target }),
-    refetchInterval: 500,
-    refetchIntervalInBackground: true,
-    staleTime: 0,
-    gcTime: 0,
-    retry: false,
-  });
+  const progress = useJoinProgress(target);
   const startedAt = progress.data?.startedAt;
   const [now, setNow] = useState(() => Date.now());
   useEffect(() => {
@@ -126,9 +166,7 @@ export function OnlineConnectionProgress({
   const hostReady = hosting && stage === "connected";
   const steps = resolveConnectionSteps(stage, hosting);
   const elapsedSeconds =
-    startedAt !== undefined
-      ? computeElapsedSeconds(startedAt, Math.max(now, progress.dataUpdatedAt))
-      : undefined;
+    startedAt !== undefined ? computeElapsedSeconds(startedAt, now) : undefined;
 
   return (
     <div className="space-y-2 text-sm">
