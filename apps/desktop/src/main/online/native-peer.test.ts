@@ -377,11 +377,15 @@ test("Coordinator：ping/pong 活性探测、房主断线自动重连复用 ICE�
   let host: Coordinator | undefined;
   let guest: Coordinator | undefined;
   try {
-    host = await Coordinator.create(fixture.base, () => {}, undefined, undefined, {
-      pingIntervalMs: 40,
-      pongTimeoutMs: 40,
-      reconnectBackoffMs: [30, 60],
-      reconnectWindowMs: 1_500,
+    host = await Coordinator.create({
+      base: fixture.base,
+      onPeer: () => {},
+      timing: {
+        pingIntervalMs: 40,
+        pongTimeoutMs: 40,
+        reconnectBackoffMs: [30, 60],
+        reconnectWindowMs: 1_500,
+      },
     });
     expect(host.online).toBe(true);
     expect(fixture.stats().iceRequests).toBe(1);
@@ -403,7 +407,12 @@ test("Coordinator：ping/pong 活性探测、房主断线自动重连复用 ICE�
     expect(fixture.stats().iceRequests).toBe(1);
 
     // 离线期间关闭 peer 不应发送 /decision；恢复在线后不产生陈旧 decision。
-    guest = await Coordinator.join(fixture.base, fixture.code, () => {}, []);
+    guest = await Coordinator.join({
+      base: fixture.base,
+      code: fixture.code,
+      onPeer: () => {},
+      iceServers: [],
+    });
     for (let i = 0; i < 40 && host.peers.size === 0; i++) await Bun.sleep(15);
     expect(host.peers.size).toBe(1);
     const decisionsBefore = fixture.decisions.length;
@@ -424,9 +433,11 @@ test("Coordinator：404、room-closed 或超过重连窗口时停止重连并保
   const fixture404 = coordinatorFixture();
   let host404: Coordinator | undefined;
   try {
-    host404 = await Coordinator.create(fixture404.base, () => {}, [], undefined, {
-      reconnectBackoffMs: [20, 40],
-      reconnectWindowMs: 1_000,
+    host404 = await Coordinator.create({
+      base: fixture404.base,
+      onPeer: () => {},
+      iceServers: [],
+      timing: { reconnectBackoffMs: [20, 40], reconnectWindowMs: 1_000 },
     });
     fixture404.dropHost(404);
     for (let i = 0; i < 40 && !host404.error?.includes("404"); i++) await Bun.sleep(15);
@@ -443,9 +454,11 @@ test("Coordinator：404、room-closed 或超过重连窗口时停止重连并保
   const fixtureClosed = coordinatorFixture();
   let hostClosed: Coordinator | undefined;
   try {
-    hostClosed = await Coordinator.create(fixtureClosed.base, () => {}, [], undefined, {
-      reconnectBackoffMs: [20, 40],
-      reconnectWindowMs: 1_000,
+    hostClosed = await Coordinator.create({
+      base: fixtureClosed.base,
+      onPeer: () => {},
+      iceServers: [],
+      timing: { reconnectBackoffMs: [20, 40], reconnectWindowMs: 1_000 },
     });
     fixtureClosed.sendRoomClosed();
     for (let i = 0; i < 40 && hostClosed.online; i++) await Bun.sleep(15);
@@ -462,9 +475,11 @@ test("Coordinator：404、room-closed 或超过重连窗口时停止重连并保
   const fixtureExpired = coordinatorFixture();
   let hostExpired: Coordinator | undefined;
   try {
-    hostExpired = await Coordinator.create(fixtureExpired.base, () => {}, [], undefined, {
-      reconnectBackoffMs: [25, 40],
-      reconnectWindowMs: 80,
+    hostExpired = await Coordinator.create({
+      base: fixtureExpired.base,
+      onPeer: () => {},
+      iceServers: [],
+      timing: { reconnectBackoffMs: [25, 40], reconnectWindowMs: 80 },
     });
     fixtureExpired.disconnect();
     for (

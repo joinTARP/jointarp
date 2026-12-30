@@ -393,7 +393,7 @@ test("旧服务欢迎消息或 ICE 请求失败时给出具体错误，不冒充
     const fixture = coordinatorFixture(options);
     try {
       await assert.rejects(
-        Coordinator.create(fixture.base, () => {}),
+        Coordinator.create({ base: fixture.base, onPeer: () => {} }),
         (error: unknown) => error instanceof Error && error.message.includes(message),
       );
     } finally {
@@ -562,17 +562,16 @@ test("Coordinator 重连态 reconnecting 与 onStateChange 在断连、恢复、
     }
   };
   try {
-    coordinator = await Coordinator.create(
-      fixture.base,
-      () => {},
-      [],
-      undefined,
-      { reconnectBackoffMs: [25, 40], reconnectWindowMs: 500 },
-      () => {
+    coordinator = await Coordinator.create({
+      base: fixture.base,
+      onPeer: () => {},
+      iceServers: [],
+      timing: { reconnectBackoffMs: [25, 40], reconnectWindowMs: 500 },
+      onStateChange: () => {
         if (coordinator)
           snapshots.push({ online: coordinator.online, reconnecting: coordinator.reconnecting });
       },
-    );
+    });
     assert.equal(coordinator.online, true);
     assert.equal(coordinator.reconnecting, false);
 

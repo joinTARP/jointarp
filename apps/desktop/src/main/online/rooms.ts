@@ -83,12 +83,12 @@ export class OnlineRooms {
       }
       let coordinator: Coordinator;
       try {
-        coordinator = await Coordinator.create(
-          this.base,
-          (peer) => host.attach(peer),
-          this.ice,
-          update,
-        );
+        coordinator = await Coordinator.create({
+          base: this.base,
+          onPeer: (peer) => host.attach(peer),
+          iceServers: this.ice,
+          onProgress: update,
+        });
       } catch (error) {
         this.hosts.abandon(host);
         throw error;
@@ -112,7 +112,13 @@ export class OnlineRooms {
     const { attempt, update } = this.begin(code);
     return (async () => {
       const native = Promise.withResolvers<NativePeer>();
-      const coordinator = await Coordinator.join(this.base, code, native.resolve, this.ice, update);
+      const coordinator = await Coordinator.join({
+        base: this.base,
+        code,
+        onPeer: native.resolve,
+        iceServers: this.ice,
+        onProgress: update,
+      });
       let timeout: ReturnType<typeof setTimeout> | undefined;
       const abort = () => native.reject(signal.reason ?? Error("加入房间已取消"));
       signal.addEventListener("abort", abort, { once: true });
