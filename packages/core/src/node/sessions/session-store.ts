@@ -357,6 +357,19 @@ export async function saveRoomNotes(
   }));
 }
 
+/** 已打开房间的完整冻结模组资源；调用方须持有工作区锁。 */
+export async function sessionModuleResources(db: SessionDatabase): Promise<SessionModuleResources> {
+  const session = await sessionView(db, roomDirectoryForDatabase(db), false, false);
+  const launch = frozenModule(db).launch;
+  return {
+    ...session,
+    documentTypes: frozenModule(db).types,
+    launchConfig: launch ? publicLaunchConfig(launch) : undefined,
+    maps: mapResources(frozenModule(db).maps),
+    baseline: await projectRoomBaseline(db),
+  };
+}
+
 /** 读取房间的完整冻结模组资源；宿主负责授权，不能作为玩家公共接口直接公开。 */
 export async function loadSessionModuleResources(
   root: string,
@@ -369,16 +382,7 @@ export async function loadSessionModuleResources(
       forgetFrozenModule(join(directory, "module"));
       const db = await openSessionDatabase(root, roomId);
       try {
-        const session = await sessionView(db, directory, false, false);
-        const launch = frozenModule(db).launch;
-        const launchConfig = launch ? publicLaunchConfig(launch) : undefined;
-        return {
-          ...session,
-          documentTypes: frozenModule(db).types,
-          launchConfig,
-          maps: mapResources(frozenModule(db).maps),
-          baseline: await projectRoomBaseline(db),
-        };
+        return await sessionModuleResources(db);
       } finally {
         db.close();
       }

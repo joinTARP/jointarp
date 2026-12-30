@@ -26,11 +26,23 @@ async function fixture() {
     sessions = join(root, "sessions");
   await writeTestFile(
     join(source, "module.json"),
-    JSON.stringify({ name: "缓存测试", description: "完整模组" }),
+    JSON.stringify({ name: "缓存测试", description: "完整模组", hostPrompt: "HOST_PROMPT_SECRET" }),
   );
   await writeTestFile(join(source, ".types", "规则.fields.json"), "{}");
-  await writeTestFile(join(source, "规则", "开始.md"), "需要重复压缩的规则文字。".repeat(3000));
-  await writeTestFile(join(source, "hidden.txt"), "模组内的隐藏剧情也完整同步");
+  await writeTestFile(join(source, "规则", "开始.md"), "公开规则文字");
+  await writeTestFile(
+    join(source, ".types", "主持.fields.json"),
+    JSON.stringify({
+      displayWhen: " false ",
+      fields: { body: { type: "text", visibility: "gm" } },
+    }),
+  );
+  await writeTestFile(join(source, "主持", "幕后.md"), "HOST_DOCUMENT_SECRET");
+  await writeTestFile(join(source, "hidden.txt"), "模组内的其他文件不下发");
+  await writeTestFile(
+    join(source, "banner.svg"),
+    `<svg xmlns="http://www.w3.org/2000/svg">${"<rect/>".repeat(3000)}</svg>`,
+  );
   await writeTestFile(join(source, "cover.webp"), "已经压缩的图片测试内容");
   const room = await createSession(sessions, source, "房间");
   await writeTestFile(join(sessions, room.id, "host-private.txt"), "房主私有数据不应传输");
@@ -87,33 +99,55 @@ async function fixture() {
   };
 }
 
-test("完整模组持久缓存：首次压缩、重启命中、文件增删差量、跨房复用和图片", async () => {
+test("只发布图片与访客资源：原文件与主持资料不进清单和缓存，重启命中、差量、跨房复用", async () => {
   const f = await fixture();
   try {
     const resources = await f.cache.sync(f.room.id, f.request);
     const initial = await f.manifest();
     const firstBytes = f.bodyBytes();
     assert(firstBytes > 0);
-    assert.equal(initial.version, resources.baseline.version);
-    assert(initial.files.some((file) => file.path === "hidden.txt"));
-    assert(!initial.files.some((file) => file.path.includes("host-private")));
+    // module.json（含 hostPrompt）、类型、文档与其他文件都不下发，访客缓存只有图片和访客资源。
+    assert.deepEqual(initial.files.map((file) => file.path).sort(), ["banner.svg", "cover.webp"]);
+    assert.deepEqual(
+      new Set(await readdir(join(f.cacheRoot, "blobs"))),
+      new Set([initial.resources.hash, ...initial.files.map((file) => file.hash)]),
+    );
     for (const file of initial.files)
       assert.deepEqual(
         await readFile(join(f.cacheRoot, "blobs", file.hash)),
         await readFile(join(f.module, file.path)),
       );
-    const markdown = initial.files.find((file) => file.path.endsWith("开始.json"))!;
+    const cachedResources = await readFile(
+      join(f.cacheRoot, "blobs", initial.resources.hash),
+      "utf8",
+    );
+    assert(!cachedResources.includes("HOST_DOCUMENT_SECRET"));
+    assert(!cachedResources.includes("HOST_PROMPT_SECRET"));
+    assert(cachedResources.includes("公开规则文字"));
+    const documents = Object.values(resources.baseline.entities).map((item) => item.document.path);
+    assert(documents.some((path) => path.startsWith("规则/")));
+    assert(!documents.some((path) => path.startsWith("主持/")));
+    assert.deepEqual(resources.documentTypes.find((type) => type.id === "主持")?.fields, []);
+    const full = await loadLocalSessionModuleResources(f.sessions, f.room.id);
+    assert.notEqual(resources.baseline.version, full.baseline.version, "访客基线独立计版本");
+    const moduleFile = new Bun.CryptoHasher("sha256")
+      .update(await readFile(join(f.module, "module.json")))
+      .digest("hex");
+    assert.equal(
+      (await f.publisher.handle(`/module/blob/${moduleFile}?version=${initial.version}`)).status,
+      404,
+      "清单外的模组原文件不能按哈希下载",
+    );
+
+    const svg = initial.files.find((file) => file.path === "banner.svg")!;
     const tag = initial.version;
-    const compressed = await f.publisher.handle(`/module/blob/${markdown.hash}?version=${tag}`, {
+    const compressed = await f.publisher.handle(`/module/blob/${svg.hash}?version=${tag}`, {
       gzip: true,
     });
     assert.equal(compressed.headers.get("Content-Encoding"), "gzip");
     const zipped = new Uint8Array(await compressed.arrayBuffer());
-    assert(zipped.length < markdown.size / 4);
-    assert.deepEqual(
-      Buffer.from(Bun.gunzipSync(zipped)),
-      await readFile(join(f.module, markdown.path)),
-    );
+    assert(zipped.length < svg.size / 4);
+    assert.deepEqual(Buffer.from(Bun.gunzipSync(zipped)), await readFile(join(f.module, svg.path)));
     const picture = initial.files.find((file) => file.path === "cover.webp")!;
     const imageResponse = await f.publisher.handle(`/module/blob/${picture.hash}?version=${tag}`, {
       gzip: true,
@@ -134,18 +168,15 @@ test("完整模组持久缓存：首次压缩、重启命中、文件增删差�
     assert.equal((await restored.sync(f.room.id, f.request)).room.status, "ended");
     assert.deepEqual(f.requests, [{ path: "/module/manifest", status: 200 }]);
     await setSessionStatus(f.sessions, f.room.id, "active");
-    await chmod(join(f.module, markdown.path), 0o600);
-    await writeFile(
-      join(f.module, markdown.path),
-      JSON.stringify({ body: "更新后的规则".repeat(2000) }),
-    );
-    await writeFile(join(f.module, "new.txt"), "新增资料");
-    await rm(join(f.module, "hidden.txt"));
+    await chmod(join(f.module, "banner.svg"), 0o600);
+    await writeFile(join(f.module, "banner.svg"), "<svg/>");
+    await writeFile(join(f.module, "new.png"), "新增图片");
+    await rm(join(f.module, "cover.webp"));
     f.requests.length = 0;
     await restored.sync(f.room.id, f.request);
     const changed = await f.manifest();
     assert.notEqual(changed.version, initial.version);
-    assert(!changed.files.some((file) => file.path === "hidden.txt"));
+    assert(!changed.files.some((file) => file.path === "cover.webp"));
     const missing = new Set(
       [...changed.files, changed.resources]
         .filter(
@@ -161,6 +192,16 @@ test("完整模组持久缓存：首次压缩、重启命中、文件增删差�
       ),
       missing,
     );
+    // 只改非图片文件时清单文件集合不变，访客资源仍随模组更新。
+    // 冻结模组把 Markdown 文档保存为 JSON。
+    await chmod(join(f.module, "规则", "开始.json"), 0o600);
+    await writeFile(
+      join(f.module, "规则", "开始.json"),
+      JSON.stringify({ body: "更新后的公开规则" }),
+    );
+    const updated = await restored.sync(f.room.id, f.request);
+    assert.notEqual((await f.manifest()).resources.hash, changed.resources.hash);
+    assert.notEqual(updated.baseline.version, resources.baseline.version);
     const second = await createSession(f.sessions, f.source, "第二个房间");
     const publisher = new ModulePublisher(
       join(f.sessions, second.id, "module"),
@@ -193,8 +234,8 @@ test("缓存损坏会重下，下载被篡改或中断不发布半份清单，�
     await f.cache.sync(f.room.id, f.request);
     assert.equal(f.requests.filter((request) => request.path.includes("/blob/")).length, 1);
     const pointer = await readFile(join(f.cacheRoot, "rooms", `${f.room.id}.json`), "utf8");
-    await writeFile(join(f.module, "a-new.txt"), "第一个新增文件");
-    await writeFile(join(f.module, "b-new.txt"), "第二个新增文件");
+    await writeFile(join(f.module, "a-new.png"), "第一个新增文件");
+    await writeFile(join(f.module, "b-new.png"), "第二个新增文件");
     const firstDone = Promise.withResolvers<void>();
     let downloads = 0;
     await assert.rejects(
@@ -224,7 +265,7 @@ test("缓存损坏会重下，下载被篡改或中断不发布半份清单，�
       "只补齐第二个新文件，静态资料不受附件变化影响",
     );
     const published = await readFile(join(f.cacheRoot, "rooms", `${f.room.id}.json`), "utf8");
-    await writeFile(join(f.module, "cancelled.txt"), "取消传输");
+    await writeFile(join(f.module, "cancelled.png"), "取消传输");
     const controller = new AbortController();
     await assert.rejects(
       f.cache.sync(
@@ -317,9 +358,9 @@ test("并发下载有界、相同哈希去重且进度回调准确", async () =>
   const f = await fixture();
   try {
     for (let i = 1; i <= 5; i++)
-      await writeFile(join(f.module, `parallel-${i}.txt`), `并发文件内容-${i}`);
-    await writeFile(join(f.module, "dup-1.txt"), "完全相同的重复文件内容");
-    await writeFile(join(f.module, "dup-2.txt"), "完全相同的重复文件内容");
+      await writeFile(join(f.module, `parallel-${i}.png`), `并发文件内容-${i}`);
+    await writeFile(join(f.module, "dup-1.png"), "完全相同的重复文件内容");
+    await writeFile(join(f.module, "dup-2.png"), "完全相同的重复文件内容");
 
     let inFlight = 0;
     let maxInFlight = 0;
@@ -349,8 +390,8 @@ test("并发下载有界、相同哈希去重且进度回调准确", async () =>
     );
 
     const manifest = await f.manifest();
-    const dup1 = manifest.files.find((file) => file.path === "dup-1.txt")!;
-    const dup2 = manifest.files.find((file) => file.path === "dup-2.txt")!;
+    const dup1 = manifest.files.find((file) => file.path === "dup-1.png")!;
+    const dup2 = manifest.files.find((file) => file.path === "dup-2.png")!;
     assert.equal(dup1.hash, dup2.hash);
 
     const unique = new Map<string, number>();
@@ -392,7 +433,7 @@ test("同步中途遇到 409 版本漂移自动重试一次成功，持续 409 �
     await f.cache.sync(f.room.id, async (path, headers) => {
       if (!mutated && path.includes("/blob/")) {
         mutated = true;
-        await writeFile(join(f.module, "drifted.txt"), "同步中途房主新增的资料");
+        await writeFile(join(f.module, "drifted.png"), "同步中途房主新增的资料");
         // 触发房主刷新快照，使旧版本 blob 请求返回 409。
         await f.request("/module/manifest");
       }
@@ -405,7 +446,7 @@ test("同步中途遇到 409 版本漂移自动重试一次成功，持续 409 �
       "应实际触发过 409 版本冲突",
     );
     const updated = await f.manifest();
-    const drifted = updated.files.find((file) => file.path === "drifted.txt");
+    const drifted = updated.files.find((file) => file.path === "drifted.png");
     assert(drifted, "重试后应同步到新版本清单中的文件");
     assert.equal(
       await readFile(join(f.cacheRoot, "blobs", drifted.hash), "utf8"),
@@ -432,15 +473,15 @@ test("同步中途遇到 409 版本漂移自动重试一次成功，持续 409 �
 test("forgetRoom 与 pruneUnused 清理孤儿 blob、保留共享 blob 且与并发同步安全", async () => {
   const f = await fixture();
   try {
-    await writeFile(join(f.module, "only-room1.txt"), "仅房间一独有的内容");
+    await writeFile(join(f.module, "only-room1.png"), "仅房间一独有的内容");
     await f.cache.sync(f.room.id, f.request);
     const manifest1 = await f.manifest();
-    const onlyRoom1 = manifest1.files.find((file) => file.path === "only-room1.txt")!;
+    const onlyRoom1 = manifest1.files.find((file) => file.path === "only-room1.png")!;
     const sharedCover = manifest1.files.find((file) => file.path === "cover.webp")!;
 
     const second = await createSession(f.sessions, f.source, "第二个房间");
     const secondModule = join(f.sessions, second.id, "module");
-    await writeFile(join(secondModule, "only-room2.txt"), "仅房间二独有的内容");
+    await writeFile(join(secondModule, "only-room2.png"), "仅房间二独有的内容");
     const secondPublisher = new ModulePublisher(
       secondModule,
       () => loadLocalSessionModuleResources(f.sessions, second.id),
@@ -452,7 +493,7 @@ test("forgetRoom 与 pruneUnused 清理孤儿 blob、保留共享 blob 且与并
     const manifest2 = JSON.parse(
       await readFile(join(f.cacheRoot, "rooms", `${second.id}.json`), "utf8"),
     ) as ModuleManifest;
-    const onlyRoom2 = manifest2.files.find((file) => file.path === "only-room2.txt")!;
+    const onlyRoom2 = manifest2.files.find((file) => file.path === "only-room2.png")!;
 
     // 写入孤儿 blob 与进行中的 .tmp 临时文件
     const orphanHash = "a".repeat(64);
@@ -479,8 +520,8 @@ test("forgetRoom 与 pruneUnused 清理孤儿 blob、保留共享 blob 且与并
     );
 
     // 并发安全：在同步写入新 blob 尚未发布清单时调用 pruneUnused，不能误删新 blob
-    await writeFile(join(f.module, "concurrent-a.txt"), "并发同步新文件 A");
-    await writeFile(join(f.module, "concurrent-b.txt"), "并发同步新文件 B");
+    await writeFile(join(f.module, "concurrent-a.png"), "并发同步新文件 A");
+    await writeFile(join(f.module, "concurrent-b.png"), "并发同步新文件 B");
     const firstNewDone = Promise.withResolvers<void>();
     const releaseSecond = Promise.withResolvers<void>();
     let newDownloads = 0;

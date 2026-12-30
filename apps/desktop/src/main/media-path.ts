@@ -6,6 +6,11 @@ import { isInsideDirectory } from "@jointarp/core/node/storage/path";
 
 export const mediaScheme = "tarp";
 const imagePattern = /\.(avif|gif|jpe?g|png|svg|webp)$/iu;
+
+/** 媒体协议可读取的图片扩展名；联机模组发布只下发这些文件。 */
+export function isMediaImagePath(path: string): boolean {
+  return imagePattern.test(path);
+}
 const documentRoots = new Map<string, readonly string[]>();
 
 /** 固定文档来源的真实目录；游戏覆盖优先于冻结模组。 */

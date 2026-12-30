@@ -3,11 +3,23 @@ import { createHash } from "node:crypto";
 import { ORPCError } from "@orpc/server";
 
 import type { AgentRun, Player } from "../../../shared/game";
-import type { ChatActivitySnapshot, RoomBaseline, RoomReplica } from "../../../shared/room-state";
-import type { RoomProjection } from "../../../shared/room-state";
+import type {
+  ChatActivitySnapshot,
+  RoomBaseline,
+  RoomEntity,
+  RoomEntityOverlay,
+  RoomProjection,
+  RoomReplica,
+} from "../../../shared/room-state";
 import { updateAdventureState, readAdventureState } from "../../sessions/adventure-state";
 import { frozenModule } from "../../sessions/frozen-module";
 import { stateRevision } from "../../sessions/game-state";
+import {
+  guestModuleResources,
+  guestRoomEntities,
+  guestRoomOverlays,
+  hostOnlyTypeIds,
+} from "../../sessions/guest-resources";
 import { launchState } from "../../sessions/launch-store";
 import { projectMapSection } from "../../sessions/map-projection";
 import { partyIndex } from "../../sessions/map-space";
@@ -15,7 +27,7 @@ import { readMapState } from "../../sessions/map-state";
 import { notifyRoomChanged, roomGeneration } from "../../sessions/room-changes";
 import { readRoomFileSync } from "../../sessions/room-file";
 import { gameDirectoryForDatabase, roomDirectoryForDatabase } from "../../sessions/session-paths";
-import { isSessionActive } from "../../sessions/session-store";
+import { isSessionActive, sessionModuleResources } from "../../sessions/session-store";
 import { withStateLock } from "../../sessions/state-lock";
 import { RoomDeliveryWindow } from "../room-delivery-window";
 import { projectEntities, projectLaunch, projectRoomBaseline } from "../room-state-projection";
@@ -42,6 +54,14 @@ export class ChatSync {
     RoomState,
     {
       baseline?: RoomBaseline;
+      /** 远端访客共用的裁剪基线与覆盖，按房间只算一份。 */
+      guest?: { baseline: RoomBaseline; hostTypes: ReadonlySet<string> };
+      guestView?: {
+        source: RoomProjection["overlays"];
+        entitiesSource: RoomProjection["entities"];
+        overlays: Record<string, RoomEntityOverlay>;
+        entities: Record<string, RoomEntity>;
+      };
       playerProjections: Map<
         string,
         {
@@ -76,6 +96,37 @@ export class ChatSync {
       gameDirectoryForDatabase(state.db),
       async () => (this.projection(state).baseline ??= await projectRoomBaseline(state.db)),
     );
+  }
+
+  /** 与房主发布给访客的资源同源计算，版本一致才能对上访客本地基线。 */
+  private guestBaseline(state: RoomState) {
+    return withStateLock(gameDirectoryForDatabase(state.db), async () => {
+      const projection = this.projection(state);
+      if (!projection.guest) {
+        const resources = await sessionModuleResources(state.db);
+        projection.guest = {
+          baseline: guestModuleResources(resources).baseline,
+          hostTypes: hostOnlyTypeIds(resources.documentTypes),
+        };
+      }
+      return projection.guest;
+    });
+  }
+
+  /** 远端访客的投影：去掉主持资料类型的实体与覆盖；同一份累计覆盖只裁剪一次。 */
+  private guestProjection(state: RoomState, projection: RoomProjection): RoomProjection {
+    const cache = this.projection(state);
+    const guest = cache.guest!;
+    let view = cache.guestView;
+    if (view?.source !== projection.overlays || view.entitiesSource !== projection.entities) {
+      view = cache.guestView = {
+        source: projection.overlays,
+        entitiesSource: projection.entities,
+        overlays: guestRoomOverlays(projection.overlays, guest.baseline, guest.hostTypes),
+        entities: guestRoomEntities(projection.entities, guest.hostTypes),
+      };
+    }
+    return { ...projection, overlays: view.overlays, entities: view.entities };
   }
 
   private chatActivity(state: RoomState): ChatActivitySnapshot {
@@ -194,10 +245,14 @@ export class ChatSync {
     },
     player: Player,
     signal?: AbortSignal,
+    /** 房主本机使用完整基线；其余订阅一律按访客裁剪。 */
+    isHost = false,
   ) {
     const state = await this.context.state(input.roomId, true);
     if (signal?.aborted) return;
-    const baseline = await this.roomBaseline(state);
+    const baseline = isHost
+      ? await this.roomBaseline(state)
+      : (await this.guestBaseline(state)).baseline;
     if (input.baselineVersion !== baseline.version)
       throw new ORPCError("PRECONDITION_FAILED", {
         message: "本地冻结模组版本与房间不匹配，请恢复相同版本的 session/module 后重试",
@@ -229,7 +284,10 @@ export class ChatSync {
           afterChatCursor: input.afterChatCursor,
           delivery,
           closed: () => state.closed || this.context.isClosing(),
-          project: () => this.roomProjection(input.roomId, player),
+          project: isHost
+            ? () => this.roomProjection(input.roomId, player)
+            : async () =>
+                this.guestProjection(state, await this.roomProjection(input.roomId, player)),
           chat: (cursor, limit) =>
             this.context.store.eventsAfter(state, input.afterChatStreamId, cursor, limit),
         },

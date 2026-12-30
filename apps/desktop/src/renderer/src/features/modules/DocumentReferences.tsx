@@ -1,6 +1,10 @@
 import { PreviewCard } from "@base-ui/react/preview-card";
-import { documentIdentity } from "@jointarp/module/document-path";
-import { defaultDocumentHover, type DocumentType } from "@jointarp/module/document-type";
+import { documentIdentity, documentTypeId } from "@jointarp/module/document-path";
+import {
+  defaultDocumentHover,
+  isHostOnlyDocumentType,
+  type DocumentType,
+} from "@jointarp/module/document-type";
 import { isDocumentVisible } from "@jointarp/module/module-document";
 import type { ModuleDocument } from "@shared/desktop-api";
 import { createContext, useContext, useState, useEffect, type ReactNode } from "react";
@@ -29,6 +33,15 @@ export type ReferenceDocument = Pick<ModuleDocument, "path" | "title" | "docType
 /** 集合共享已有公开资料索引，避免逐条请求或重复扫描文档。 */
 export function useDocumentReferenceIndex() {
   return useContext(ReferenceContext)?.documents;
+}
+
+/** 联机访客的资源不含主持资料；指向这类文档的引用与房主端的不可见文档一样不呈现链接。 */
+function hostOnlyReference(
+  context: { types: Map<string, DocumentType> } | null,
+  value: string,
+): boolean {
+  const type = context?.types.get(documentTypeId(value) ?? "");
+  return type !== undefined && isHostOnlyDocumentType(type);
 }
 
 export function useDocumentReferenceType(typeId: string | undefined): DocumentType | undefined {
@@ -102,6 +115,7 @@ export function DocumentReference({
   ) : undefined;
   if (!document) {
     if (preserveText && label !== undefined) return fallback;
+    if (hostOnlyReference(context, value)) return fallback ?? null;
     return (
       <span className={variant === "card" ? "block w-full" : undefined}>{children ?? value}</span>
     );
@@ -280,7 +294,10 @@ const MarkdownDocumentLink: NonNullable<Components["a"]> = ({
   const context = useContext(ReferenceContext);
   const path = href ? documentReferencePath(href) : undefined;
   const wiki = node?.properties?.["data-document-reference"] === "wiki";
-  if (path && (wiki || context?.documents.has(documentIdentity(path))))
+  if (
+    path &&
+    (wiki || context?.documents.has(documentIdentity(path)) || hostOnlyReference(context, path))
+  )
     return (
       <DocumentReference value={path} referenceStyle="link">
         {wiki ? undefined : children}

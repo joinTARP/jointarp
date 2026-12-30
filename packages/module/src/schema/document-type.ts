@@ -355,6 +355,14 @@ export interface DocumentType {
   readonly layout?: DocumentLayout;
 }
 
+/**
+ * 主持资料类型：显示条件为常量 `false`，玩家在任何状态下都看不到这类文档。
+ * 只识别字面量（解析时已去除首尾空白），不求值其他恒假公式。
+ */
+export function isHostOnlyDocumentType(type: Pick<DocumentType, "displayWhen">): boolean {
+  return type.displayWhen?.trim() === "false";
+}
+
 export interface GridDocumentLayout {
   readonly width?: number;
   readonly type: "grid";

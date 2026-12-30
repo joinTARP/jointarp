@@ -41,7 +41,7 @@ const moduleProcedure = hostProcedure.use(async ({ next }) => {
   }
 });
 
-// 成员可读的房间资源与展示设置按 `roomId` 转发到房主；其余房间配置与生命周期仅房主本机可用。
+// 成员可读的展示设置等按 `roomId` 转发到房主；其余房间配置与生命周期仅房主本机可用。
 export const sessionRouter = {
   settings: {
     get: hostProcedure
@@ -77,7 +77,8 @@ export const sessionRouter = {
     sync: moduleProcedure
       .input(z.object({ roomId: z.string().uuid() }))
       .handler(({ context, input }) => context.chat.syncModule(input.roomId)),
-    resources: remoteProcedure
+    // 完整资源含主持资料，只供本机；访客由转发层改走本地模组同步，房主只向远端发布访客资源。
+    resources: localProcedure
       .input(z.object({ roomId: z.string().uuid() }))
       .handler(({ context, input }) =>
         loadLocalSessionModuleResources(context.sessionsRoot, input.roomId),
@@ -108,7 +109,18 @@ export const sessionRouter = {
       ),
     get: remoteProcedure
       .input(z.object({ roomId: z.string().uuid() }))
-      .handler(({ context, input }) => context.chat.companionSettings(input.roomId)),
+      .handler(async ({ context, input }) => {
+        const settings = await context.chat.companionSettings(input.roomId);
+        // 扮演指令可能来自模组为 AI 队友预设的主持资料，只给房主；界面不展示该字段。
+        return {
+          ...settings,
+          seats: settings.seats.map((seat) => {
+            if (!seat.companion || context.isHost === true) return seat;
+            const { personality: _personality, ...companion } = seat.companion;
+            return { ...seat, companion };
+          }),
+        };
+      }),
     save: hostProcedure
       .input(
         z.object({
@@ -195,6 +207,8 @@ export const sessionRouter = {
   details: remoteProcedure
     .input(z.object({ roomId: z.string().uuid(), messageId: z.string().uuid() }))
     .handler(async ({ context, input }) => {
+      // 推理与执行细节可能引用主持资料，只对房主本机开放；访客一律得到空列表，界面不显示入口。
+      if (context.isHost !== true) return [];
       const settings = await roomDisplaySettings(context.sessionsRoot, input.roomId);
       return settings.showReasoning ? context.chat.details(input.roomId, input.messageId) : [];
     }),

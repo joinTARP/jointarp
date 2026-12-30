@@ -13,6 +13,7 @@ import {
 } from "node:fs/promises";
 import { join, posix } from "node:path";
 
+import { guestModuleResources } from "@jointarp/core/node/sessions/guest-resources";
 import { withFileMutation } from "@jointarp/core/node/storage/file-queue";
 import { isInsideDirectory } from "@jointarp/core/node/storage/path";
 import { writeFileAtomic } from "@jointarp/core/node/storage/write-file-atomic";
@@ -20,6 +21,8 @@ import type { SessionModuleResources } from "@jointarp/core/shared/room-state";
 import { stableJson } from "@jointarp/core/shared/room-state-schema";
 import { gameRoomSchema, type GameRoom } from "@jointarp/core/shared/session";
 import { z } from "zod";
+
+import { isMediaImagePath } from "../media-path";
 
 const MAX_FILE = 512 * 1024 * 1024;
 const MAX_TOTAL = 2 * 1024 * 1024 * 1024;
@@ -51,26 +54,33 @@ class VersionConflictError extends Error {
 const hash = (bytes: Uint8Array | string) => createHash("sha256").update(bytes).digest("hex");
 const textFile = /\.(json|md|markdown|txt|toml|yaml|yml|csv|html|css|js|ts|xml|svg)$/i;
 
+/** 清单版本覆盖访客资源与图片文件集合，任一变化都让旧版本的下载请求返回 409。 */
+function manifestVersion(resources: BlobSpec, files: ModuleManifest["files"]) {
+  const version = createHash("sha256").update(stableJson(["resources", resources.hash]));
+  for (const file of files) version.update(stableJson([file.path, file.hash]));
+  return version.digest("hex");
+}
+
 function parseManifest(value: unknown): ModuleManifest {
   const manifest = manifestSchema.parse(value);
   if (manifest.room.id !== manifest.roomId) throw new Error("模组清单房间信息不一致");
   const paths = new Set<string>();
   let total = manifest.resources.size;
-  const version = createHash("sha256");
   for (const file of manifest.files) {
     if (
       file.path.includes("\\") ||
       file.path.includes("\0") ||
       file.path.split("/").some((part) => !part || part === "." || part === "..") ||
-      paths.has(file.path)
+      paths.has(file.path) ||
+      !isMediaImagePath(file.path)
     )
       throw new Error("模组缓存清单路径无效");
     paths.add(file.path);
     total += file.size;
     if (total > MAX_TOTAL) throw new Error("模组超过同步容量（2 GiB）");
-    version.update(stableJson([file.path, file.hash]));
   }
-  if (version.digest("hex") !== manifest.version) throw new Error("模组清单校验失败");
+  if (manifestVersion(manifest.resources, manifest.files) !== manifest.version)
+    throw new Error("模组清单校验失败");
   return manifest;
 }
 
@@ -139,10 +149,15 @@ function responseBody(
   });
 }
 
-/** 只发布冻结模组目录与客户端所需资料，存档的其他文件不进入清单。 */
+/**
+ * 只发布冻结模组中的图片与房主生成的访客资源；模组原文件（`module.json`、类型、文档、地图源文件）
+ * 和存档的其他文件不进入清单，也不能按哈希下载。
+ */
 export class ModulePublisher {
   private digests = new FileDigests();
   private snapshot?: {
+    /** 完整冻结模组文件树的版本，与房主资源基线一致；仅房主内部用于判断资源是否需要重建。 */
+    tree: string;
     manifest: ModuleManifest;
     tag: string;
     serialized: string;
@@ -152,6 +167,7 @@ export class ModulePublisher {
   private refreshing?: Promise<NonNullable<ModulePublisher["snapshot"]>>;
   constructor(
     private root: string,
+    /** 房主完整资源；发布前裁剪为访客资源。 */
     private resources: () => Promise<SessionModuleResources>,
     private room: () => Promise<GameRoom>,
   ) {}
@@ -160,7 +176,9 @@ export class ModulePublisher {
     this.refreshing = (async () => {
       const root = await realpath(this.root);
       const digests = this.digests;
+      const tree = createHash("sha256");
       const files: ModuleManifest["files"] = [];
+      let count = 0;
       let total = 0;
       async function walk(prefix: string) {
         const dir = join(root, prefix);
@@ -179,29 +197,30 @@ export class ModulePublisher {
           } else if (entry.isFile()) {
             if (!isInsideDirectory(root, target)) throw new Error("模组包含符号链接或非法文件");
             const digest = await digests.read(target);
+            tree.update(stableJson([path, digest.hash]));
+            if (++count > 10_000) throw new Error("模组超过同步容量");
+            if (!isMediaImagePath(path)) continue;
             files.push({ path, ...digest });
             total += digest.size;
-            if (files.length > 10_000 || total > MAX_TOTAL) throw new Error("模组超过同步容量");
+            if (total > MAX_TOTAL) throw new Error("模组超过同步容量");
           } else throw new Error("冻结模组包含特殊文件");
         }
       }
       await walk("");
-      const versionHash = createHash("sha256");
-      for (const file of files) versionHash.update(stableJson([file.path, file.hash]));
-      const version = versionHash.digest("hex");
+      const treeVersion = tree.digest("hex");
       let bytes = this.snapshot?.resources;
       let resourceDigest = this.snapshot?.manifest.resources;
       let room: GameRoom;
-      if (!this.snapshot || this.snapshot.manifest.version !== version) {
-        const { room: currentRoom, ...resources } = await this.resources();
-        if (resources.baseline.version !== version) throw new Error("模组文件在同步时发生变化");
+      if (!this.snapshot || this.snapshot.tree !== treeVersion) {
+        const full = await this.resources();
+        if (full.baseline.version !== treeVersion) throw new Error("模组文件在同步时发生变化");
+        const { room: currentRoom, ...resources } = guestModuleResources(full);
         room = currentRoom;
-        // 房间信息和基线版本放在小清单中，避免图片更新或房间改名重传整份资料。
-        bytes = new TextEncoder().encode(
-          JSON.stringify({ ...resources, baseline: { entities: resources.baseline.entities } }),
-        );
+        // 房间信息放在小清单中，避免房间改名或状态变化重传整份资料。
+        bytes = new TextEncoder().encode(JSON.stringify(resources));
         resourceDigest = { hash: hash(bytes), size: bytes.length };
       } else room = await this.room();
+      const version = manifestVersion(resourceDigest!, files);
       const manifest = parseManifest({
         roomId: room.id,
         room,
@@ -216,7 +235,14 @@ export class ModulePublisher {
         this.snapshot?.manifest.version === version
           ? this.snapshot.filesByHash
           : new Map(files.map((file) => [file.hash, file]));
-      const snapshot = { manifest, tag, serialized, resources: bytes!, filesByHash };
+      const snapshot = {
+        tree: treeVersion,
+        manifest,
+        tag,
+        serialized,
+        resources: bytes!,
+        filesByHash,
+      };
       this.snapshot = snapshot;
       return snapshot;
     })();
@@ -488,15 +514,15 @@ export class ModuleCache {
           const resources = JSON.parse(
             await readFile(this.blob(manifest.resources.hash), "utf8"),
           ) as SessionModuleResources;
-          if (!resources.baseline?.entities) throw new Error("模组资料无效");
+          if (
+            !resources.baseline?.entities ||
+            !hashSchema.safeParse(resources.baseline.version).success
+          )
+            throw new Error("模组资料无效");
           signal?.throwIfAborted();
           if (response.status !== 304)
             await writeFileAtomic(pointer, JSON.stringify(manifest), { mode: 0o600 });
-          return {
-            ...resources,
-            room: manifest.room,
-            baseline: { ...resources.baseline, version: manifest.version },
-          };
+          return { ...resources, room: manifest.room };
         }
       } finally {
         for (const digest of held) {

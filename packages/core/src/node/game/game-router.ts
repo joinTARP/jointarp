@@ -18,7 +18,7 @@ export const gameRouter = game.router({
       context.chat.acknowledgeRoom(input, context.player),
     ),
     subscribe: game.room.subscribe.handler(({ context, input, signal }) =>
-      context.chat.subscribeRoom(input, context.player, signal),
+      context.chat.subscribeRoom(input, context.player, signal, context.isHost === true),
     ),
   },
   launch: {
