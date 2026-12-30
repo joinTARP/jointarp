@@ -39,7 +39,9 @@ export function AgentDetails({ run }: { run: AgentRun }) {
   // 房间推送的运行快照变化（新消息、首次工具调用、用量）时刷新细节，按最短间隔合并。
   const { refetch, dataUpdatedAt } = details;
   const updatedAt = useRef(dataUpdatedAt);
-  updatedAt.current = dataUpdatedAt;
+  useEffect(() => {
+    updatedAt.current = dataUpdatedAt;
+  }, [dataUpdatedAt]);
   const seenRun = useRef(run);
   useEffect(() => {
     if (seenRun.current === run) return;

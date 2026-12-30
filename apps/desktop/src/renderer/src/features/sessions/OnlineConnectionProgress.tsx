@@ -91,6 +91,31 @@ export function nextElapsedTickDelay(startedAt: number, now: number): number {
   return 1000 - (elapsedMs % 1000) + 20;
 }
 
+/** 持续读取主进程推送的进度；推送流中断时退避重连，直到 signal 取消。 */
+async function watchProgress(
+  target: string,
+  signal: AbortSignal,
+  onProgress: (progress: OnlineProgress | null) => void,
+  onError: (failed: boolean) => void,
+) {
+  let attempt = 0;
+  while (!signal.aborted) {
+    try {
+      const stream = await desktopRpc.lan.watchProgress({ target }, { signal });
+      for await (const next of stream) {
+        if (signal.aborted) return;
+        attempt = 0;
+        onError(false);
+        onProgress(next.progress);
+      }
+    } catch {
+      if (signal.aborted) return;
+      onError(true);
+    }
+    await reconnectDelay(signal, Math.min(1000 * 2 ** attempt++, 5000));
+  }
+}
+
 /** 订阅主进程推送的入房或开房进度并写入查询缓存；推送流中断时退避重连。 */
 export function useJoinProgress(target: string) {
   const client = useQueryClient();
@@ -102,25 +127,12 @@ export function useJoinProgress(target: string) {
   const [error, setError] = useState(false);
   useEffect(() => {
     const controller = new AbortController();
-    const { signal } = controller;
-    void (async () => {
-      let attempt = 0;
-      while (!signal.aborted) {
-        try {
-          const stream = await desktopRpc.lan.watchProgress({ target }, { signal });
-          for await (const next of stream) {
-            if (signal.aborted) return;
-            attempt = 0;
-            setError(false);
-            client.setQueryData(["online-progress", target], next.progress);
-          }
-        } catch {
-          if (signal.aborted) return;
-          setError(true);
-        }
-        await reconnectDelay(signal, Math.min(1000 * 2 ** attempt++, 5000));
-      }
-    })();
+    void watchProgress(
+      target,
+      controller.signal,
+      (next) => client.setQueryData(["online-progress", target], next),
+      setError,
+    );
     return () => controller.abort();
   }, [client, target]);
   return { data: progress.data, error };
