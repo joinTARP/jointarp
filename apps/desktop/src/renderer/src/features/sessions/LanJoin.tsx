@@ -67,6 +67,13 @@ export function LanJoin({ className }: { className?: string }) {
   );
 }
 
+function cancelJoin(target: string) {
+  const cancelled = isRoomCode(target)
+    ? desktopRpc.lan.cancelOnlineJoin({ code: target })
+    : desktopRpc.lan.cancelJoin({ address: target });
+  void cancelled.catch(() => undefined);
+}
+
 export function JoinForm({
   target = "",
   roomId,
@@ -126,10 +133,8 @@ export function JoinForm({
     void navigate({ to: "/game/$roomId", params: { roomId: connectedRoomId } });
   }, [join.data, client, navigate]);
   useEffect(() => {
-    if (!isRoomCode(submitted)) return;
-    return () => {
-      void desktopRpc.lan.cancelOnlineJoin({ code: submitted }).catch(() => undefined);
-    };
+    if (!submitted) return;
+    return () => cancelJoin(submitted);
   }, [submitted]);
   const waiting = Boolean(submitted) && !join.error && join.data?.status !== "rejected";
   return (
@@ -185,8 +190,7 @@ export function JoinForm({
             type="button"
             variant="outline"
             onClick={() => {
-              if (isRoomCode(submitted))
-                void desktopRpc.lan.cancelOnlineJoin({ code: submitted }).catch(() => undefined);
+              cancelJoin(submitted);
               setSubmitted("");
             }}
           >

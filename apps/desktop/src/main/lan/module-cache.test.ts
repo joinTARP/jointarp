@@ -46,7 +46,11 @@ async function fixture() {
     hostname: "127.0.0.1",
     port: 0,
     async fetch(request) {
-      const response = await publisher.handle(request);
+      const url = new URL(request.url);
+      const response = await publisher.handle(url.pathname + url.search, {
+        etag: request.headers.get("If-None-Match") ?? undefined,
+        gzip: /\bgzip\b/.test(request.headers.get("Accept-Encoding") ?? ""),
+      });
       bodyBytes += (await response.clone().arrayBuffer()).byteLength;
       requests.push({ path: new URL(request.url).pathname, status: response.status });
       return response;
@@ -100,11 +104,9 @@ test("完整模组持久缓存：首次压缩、重启命中、文件增删差�
       );
     const markdown = initial.files.find((file) => file.path.endsWith("开始.json"))!;
     const tag = initial.version;
-    const compressed = await f.publisher.handle(
-      new Request(`http://local/module/blob/${markdown.hash}?version=${tag}`, {
-        headers: { "Accept-Encoding": "gzip" },
-      }),
-    );
+    const compressed = await f.publisher.handle(`/module/blob/${markdown.hash}?version=${tag}`, {
+      gzip: true,
+    });
     assert.equal(compressed.headers.get("Content-Encoding"), "gzip");
     const zipped = new Uint8Array(await compressed.arrayBuffer());
     assert(zipped.length < markdown.size / 4);
@@ -113,11 +115,9 @@ test("完整模组持久缓存：首次压缩、重启命中、文件增删差�
       await readFile(join(f.module, markdown.path)),
     );
     const picture = initial.files.find((file) => file.path === "cover.webp")!;
-    const imageResponse = await f.publisher.handle(
-      new Request(`http://local/module/blob/${picture.hash}?version=${tag}`, {
-        headers: { "Accept-Encoding": "gzip" },
-      }),
-    );
+    const imageResponse = await f.publisher.handle(`/module/blob/${picture.hash}?version=${tag}`, {
+      gzip: true,
+    });
     assert.equal(imageResponse.headers.get("Content-Encoding"), null);
 
     assert.deepEqual(
@@ -170,7 +170,7 @@ test("完整模组持久缓存：首次压缩、重启命中、文件增删差�
     const transferred: string[] = [];
     await restored.sync(second.id, async (path, headers) => {
       transferred.push(path);
-      return publisher.handle(new Request(`http://local${path}`, { headers }));
+      return publisher.handle(path, { etag: headers?.["If-None-Match"] });
     });
     assert.equal(
       transferred.filter((path) => path.includes("/blob/")).length,
@@ -270,10 +270,7 @@ test("清单校验与发布边界：拒绝跨房、越界、伪造版本、符�
     assert(!(await readdir(join(f.cacheRoot, "blobs"))).some((path) => path.endsWith(".tmp")));
     await writeFile(join(f.root, "outside.txt"), "外部秘密");
     await symlink(join(f.root, "outside.txt"), join(f.module, "escape.txt"));
-    await assert.rejects(
-      f.publisher.handle(new Request("http://local/module/manifest")),
-      /符号链接|不允许|无效/,
-    );
+    await assert.rejects(f.publisher.handle("/module/manifest"), /符号链接|不允许|无效/);
   } finally {
     await f.close();
   }
@@ -450,7 +447,7 @@ test("forgetRoom 与 pruneUnused 清理孤儿 blob、保留共享 blob 且与并
       async () => (await readRoomState(f.sessions, second.id)).state.room,
     );
     const requestSecond = (path: string, headers?: Record<string, string>) =>
-      secondPublisher.handle(new Request(`http://local${path}`, { headers }));
+      secondPublisher.handle(path, { etag: headers?.["If-None-Match"] });
     await f.cache.sync(second.id, requestSecond);
     const manifest2 = JSON.parse(
       await readFile(join(f.cacheRoot, "rooms", `${second.id}.json`), "utf8"),

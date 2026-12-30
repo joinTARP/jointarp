@@ -41,7 +41,7 @@ export const lanRouter = {
     .handler(({ context, input }) => service(context).online.progress(input.target)),
   onlineHost: procedure
     .input(room)
-    .handler(({ context, input }) => service(context).online.host(input.roomId)),
+    .handler(({ context, input }) => service(context).onlineHost(input.roomId)),
   onlineJoin: procedure
     .input(
       z.object({ code: z.string().regex(/^\d{6}$/), expectedRoomId: z.string().uuid().optional() }),
@@ -110,6 +110,9 @@ export const lanRouter = {
     .handler(({ context, input, signal }) =>
       service(context).join(input.address, signal, input.expectedRoomId),
     ),
+  cancelJoin: procedure
+    .input(z.object({ address: z.string().max(80) }))
+    .handler(({ context, input }) => service(context).cancelJoin(input.address)),
   decide: procedure
     .input(room.extend({ id: z.string(), approve: z.boolean() }))
     .handler(({ context, input }) =>

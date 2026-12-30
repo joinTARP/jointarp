@@ -53,6 +53,8 @@ const diagnosticSummaries: Record<OnlineErrorCode, string> = {
   HOST_NEGOTIATION_TIMEOUT: "未收到房主响应，请让房主重新开放房间后再加入。",
   COORDINATOR_TIMEOUT: "连接联机服务超时，请检查网络后重试。",
   PEER_DISCONNECTED: "与对方的连接已断开，请重新加入房间。",
+  HOST_IDENTITY_MISMATCH:
+    "房主身份与上次加入时不同，可能有人冒充房主。若确认房主换了电脑，请先在最近加入中移除该房间再加入。",
 };
 
 function isOnlineErrorCode(code: unknown): code is OnlineErrorCode {

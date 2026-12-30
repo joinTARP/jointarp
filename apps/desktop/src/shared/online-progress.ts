@@ -25,7 +25,8 @@ export type OnlineErrorCode =
   | "HANDSHAKE_TIMEOUT"
   | "HOST_NEGOTIATION_TIMEOUT"
   | "COORDINATOR_TIMEOUT"
-  | "PEER_DISCONNECTED";
+  | "PEER_DISCONNECTED"
+  | "HOST_IDENTITY_MISMATCH";
 
 export type OnlineDiagnosticData = {
   code: OnlineErrorCode;

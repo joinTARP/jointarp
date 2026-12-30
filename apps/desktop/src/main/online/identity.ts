@@ -4,6 +4,7 @@ import {
   createPublicKey,
   generateKeyPairSync,
   randomBytes,
+  type KeyObject,
   sign,
   verify,
 } from "node:crypto";
@@ -37,29 +38,55 @@ function message(player: Player, challenge: IdentityChallenge, binding: string) 
     JSON.stringify(["tarp-room-auth", 1, player.id, challenge.roomId, challenge.nonce, binding]),
   );
 }
+/** 返回公钥 SPKI 的 SHA-256 指纹；公钥或签名无效时抛错。 */
+function verifySignature(publicKey: string, data: Buffer, signature: string) {
+  const key = createPublicKey({
+    key: Buffer.from(publicKey, "base64"),
+    format: "der",
+    type: "spki",
+  });
+  if (
+    key.asymmetricKeyType !== "ed25519" ||
+    !verify(null, data, key, Buffer.from(signature, "base64"))
+  )
+    throw Error("invalid proof");
+  return createHash("sha256")
+    .update(key.export({ format: "der", type: "spki" }))
+    .digest("hex");
+}
 export function verifyProof(input: IdentityProof, challenge: IdentityChallenge, binding: string) {
   if (input.nonce !== challenge.nonce) throw Error("身份挑战不匹配");
   try {
-    const key = createPublicKey({
-      key: Buffer.from(input.publicKey, "base64"),
-      format: "der",
-      type: "spki",
-    });
-    if (
-      key.asymmetricKeyType !== "ed25519" ||
-      !verify(
-        null,
-        message(input.player, challenge, binding),
-        key,
-        Buffer.from(input.signature, "base64"),
-      )
-    )
-      throw Error("invalid proof");
-    return createHash("sha256")
-      .update(key.export({ format: "der", type: "spki" }))
-      .digest("hex");
+    return verifySignature(
+      input.publicKey,
+      message(input.player, challenge, binding),
+      input.signature,
+    );
   } catch {
     throw Error("玩家身份签名无效");
+  }
+}
+
+export const hostNonceSchema = challengeSchema.shape.nonce;
+export const hostProofSchema = z.object({
+  roomId: z.string().uuid(),
+  publicKey: z.string().min(1).max(128),
+  signature: z.string().min(1).max(128),
+});
+export type HostProof = z.infer<typeof hostProofSchema>;
+function hostMessage(roomId: string, nonce: string, binding: string) {
+  return Buffer.from(JSON.stringify(["tarp-host-auth", 1, roomId, nonce, binding]));
+}
+/** 验证房主对访客随机挑战的签名，返回房主公钥指纹。 */
+export function verifyHostProof(input: HostProof, nonce: string, binding: string) {
+  try {
+    return verifySignature(
+      input.publicKey,
+      hostMessage(input.roomId, nonce, binding),
+      input.signature,
+    );
+  } catch {
+    throw Error("房主身份签名无效");
   }
 }
 const identitySchema = z.object({ privateKey: z.string().max(4096) });
@@ -102,19 +129,32 @@ export function roomIdentity(directory: string) {
       await writeFileAtomic(path, `${JSON.stringify(identity, null, 2)}\n`, { mode: 0o600 });
       return identity;
     });
+  const privateKey = async () => {
+    const key = createPrivateKey((await loadOrCreate()).privateKey);
+    if (key.asymmetricKeyType !== "ed25519") throw Error("本机联机身份密钥无效");
+    return key;
+  };
+  const publicKey = (key: KeyObject) =>
+    createPublicKey(key).export({ format: "der", type: "spki" }).toString("base64");
   return {
+    async proveHost(roomId: string, nonce: string, binding: string): Promise<HostProof> {
+      const key = await privateKey();
+      return {
+        roomId,
+        publicKey: publicKey(key),
+        signature: sign(null, hostMessage(roomId, nonce, binding), key).toString("base64"),
+      };
+    },
     async prove(
       player: Player,
       challenge: IdentityChallenge,
       binding: string,
     ): Promise<IdentityProof> {
-      const identity = await loadOrCreate();
-      const key = createPrivateKey(identity.privateKey);
-      if (key.asymmetricKeyType !== "ed25519") throw Error("本机联机身份密钥无效");
+      const key = await privateKey();
       return {
         player,
         nonce: challenge.nonce,
-        publicKey: createPublicKey(key).export({ format: "der", type: "spki" }).toString("base64"),
+        publicKey: publicKey(key),
         signature: sign(null, message(player, challenge, binding), key).toString("base64"),
       };
     },

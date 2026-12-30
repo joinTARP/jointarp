@@ -1,4 +1,4 @@
-import { test } from "bun:test";
+import { afterAll, test } from "bun:test";
 import { strict as assert } from "node:assert";
 import { randomUUID } from "node:crypto";
 import { mkdir, mkdtemp, readdir, rm, symlink } from "node:fs/promises";
@@ -15,6 +15,7 @@ import { createORPCClient } from "@orpc/client";
 import { RPCLink as PortLink } from "@orpc/client/message-port";
 import { os, type RouterClient } from "@orpc/server";
 import { RPCHandler as PortHandler } from "@orpc/server/message-port";
+import native from "node-datachannel";
 import { z } from "zod";
 
 import { RoomStateStore } from "../../renderer/src/features/sessions/room-state-store";
@@ -25,7 +26,22 @@ import { loadLocalSessionModuleResources } from "../sessions/local-room-resource
 import { roomNotesRouter } from "../sessions/room-notes-router";
 import { lanForwarder } from "./forwarder";
 import { lanRouter } from "./router";
-import { LanService, lanAddress } from "./service";
+import { LanService } from "./service";
+import { lanAddress, LanSignalServer } from "./signal-server";
+
+afterAll(() => native.cleanup());
+
+/** 内网房主信令入口的回环地址；访客仍经过真实 HTTP 信令与原生加密数据通道。 */
+function lanTarget(service: LanService) {
+  const hosted = (service as unknown as { hosted: { server: LanSignalServer } }).hosted;
+  return `127.0.0.1:${hosted.server.port}`;
+}
+function guestPeer(service: LanService, roomId: string) {
+  const guest = service.guest as unknown as {
+    peers: WeakMap<object, import("../online/native-peer").NativePeer>;
+  };
+  return guest.peers.get(service.remote(roomId)!)!;
+}
 
 const procedure = os.$context<DesktopRpcContext>();
 const router = {
@@ -48,7 +64,7 @@ const router = {
   },
 };
 
-test("完全离线：开局前入房、审批、双向聊天与订阅、私有笔记、图片、重连及关闭权限", async () => {
+test("完全离线：内网加密通道入房、审批、双向聊天与订阅、私有笔记、图片、身份冒用及关闭权限", async () => {
   const root = await mkdtemp(join(tmpdir(), "tarp-lan-"));
   const hostDir = join(root, "host");
   const sessionsRoot = join(hostDir, "sessions");
@@ -112,31 +128,21 @@ test("完全离线：开局前入房、审批、双向聊天与订阅、私有�
   const ports = new MessageChannel();
   try {
     await host.host(room.id);
-    // 回环地址仍经过真实 HTTP / WebSocket，不需要路由器或公网。
-    const address = `127.0.0.1:${(host as unknown as { hosted: { server: { port: number } } }).hosted.server.port}`;
+    // 回环地址仍经过真实 HTTP 信令与原生数据通道，不需要路由器或公网。
+    const address = lanTarget(host);
     const base = `http://${address}`;
-    assert.equal((await fetch(`${base}/rpc`)).status, 403);
-    assert.equal((await fetch(`${base}/module/manifest`)).status, 403);
-    assert.equal(
-      (await fetch(`${base}/join`, { method: "POST", headers: { Origin: "https://example.com" } }))
-        .status,
-      403,
-    );
+    // 明文 HTTP 只剩信令入口，游戏、模组与图片都不再暴露为 HTTP 端点。
+    for (const path of ["/rpc", "/challenge", "/module/manifest", `/media/room:${room.id}`])
+      assert.equal((await fetch(`${base}${path}`)).status, 404);
     assert.equal((await guest.join(address)).status, "pending");
     assert.equal(guest.remote(room.id), undefined);
     const request = host.status(room.id).pending[0]!;
-    assert.equal(
-      (
-        await fetch(`${base}/module/manifest`, {
-          headers: { Authorization: `Bearer ${request.id}` },
-        })
-      ).status,
-      403,
-    );
     assert.equal(request.nickname, "访客");
     await host.decide(room.id, request.id, true);
     assert.equal((await guest.join(address)).status, "approved");
     const remote = guest.remote(room.id)!;
+    // 内网同样走 DTLS 数据通道，只使用本机候选。
+    assert.equal(guestPeer(guest, room.id).selectedCandidatePair()?.local.type, "host");
     const direct: RouterClient<typeof router> = createORPCClient(remote.link);
     new PortHandler(router, { clientInterceptors: [lanForwarder] }).upgrade(ports.port1, {
       context: { ...context, player: guestPlayer, lan: guest },
@@ -321,54 +327,51 @@ test("完全离线：开局前入房、审批、双向聊天与订阅、私有�
     await symlink(join(root, "outside.png"), join(sessionsRoot, room.id, "game", "escape.png"));
     assert.equal((await fetch(image.replace("test.png", "escape.png"))).status, 404);
     assert.equal((await fetch(image.replace("test.png", "../../outside.png"))).status, 404);
-    const auth = { Authorization: `Bearer ${remote.token}` };
-    const hostImage = `${base}/media/${encodeURIComponent(`room:${room.id}`)}?path=&image=test.png`;
-    const originalImage = await fetch(hostImage, { headers: auth });
+    const hostImage = `/media/${encodeURIComponent(`room:${room.id}`)}?path=&image=test.png`;
+    const originalImage = await remote.fetchResource(hostImage, {});
     const etag = originalImage.headers.get("ETag");
     assert(etag);
-    const conditional = await fetch(hostImage, { headers: { ...auth, "If-None-Match": etag } });
+    await originalImage.body?.cancel();
+    const conditional = await remote.fetchResource(hostImage, {
+      headers: { "If-None-Match": etag },
+    });
     assert.equal(conditional.status, 304);
     assert.equal((await conditional.arrayBuffer()).byteLength, 0);
     await writeFile(join(sessionsRoot, room.id, "game", "test.png"), "updated image");
-    const overridden = await fetch(hostImage, { headers: { ...auth, "If-None-Match": etag } });
+    const overridden = await remote.fetchResource(hostImage, {
+      headers: { "If-None-Match": etag },
+    });
     assert.equal(overridden.status, 200);
     assert.equal(await overridden.text(), "updated image");
     assert.equal(await (await fetch(image)).text(), "updated image");
     assert.equal(
       (
-        await fetch(
-          `${base}/media/${encodeURIComponent(`room:${randomUUID()}`)}?path=&image=test.png`,
-          { headers: auth },
+        await remote.fetchResource(
+          `/media/${encodeURIComponent(`room:${randomUUID()}`)}?path=&image=test.png`,
+          {},
         )
       ).status,
       403,
     );
-    remote.socket?.close();
-    await Bun.sleep(20);
-    assert.equal((await client.game.steering.get({ roomId: room.id })).isHost, false);
-    assert.equal(
-      (await client.game.launch.get({ roomId: room.id }))?.progress.characterId,
-      guestCharacter,
-    );
-    const { roomIdentity, challengeSchema } = await import("../online/identity");
-    const impostor = roomIdentity(join(root, "impostor"));
+    // 同一玩家 ID 换用另一把身份密钥，或冒充房主本人，均不能入房。
     for (const player of [guestPlayer, hostPlayer]) {
-      const challenge = challengeSchema.parse(await (await fetch(`${base}/challenge`)).json());
-      const proof = await impostor.prove(player, challenge, "lan");
-      const response = await fetch(`${base}/join`, { method: "POST", body: JSON.stringify(proof) });
-      assert.equal(response.status, 403);
+      const impostorDir = join(root, `impostor-${player.nickname}`);
+      await mkdir(join(impostorDir, "sessions"), { recursive: true });
+      const impostor = new LanService(
+        impostorDir,
+        async () => ({ ...context, sessionsRoot: join(impostorDir, "sessions"), player }),
+        router,
+      );
+      try {
+        await assert.rejects(impostor.join(address), { code: "FORBIDDEN" });
+      } finally {
+        impostor.close();
+      }
     }
+    assert.deepEqual(host.status(room.id).pending, []);
     controller.abort();
     guest.stop(room.id);
-    await Bun.sleep(30);
-    assert.equal(
-      (
-        await fetch(`${base}/media/${encodeURIComponent(`room:${room.id}`)}?path=&image=test.png`, {
-          headers: auth,
-        })
-      ).status,
-      403,
-    );
+    await assert.rejects(remote.fetchResource(hostImage, {}));
     assert.equal((await guest.join(address)).status, "approved");
     assert.equal(
       (await chat.companionSettings(room.id)).members.find((member) => member.id === guestPlayer.id)
@@ -388,7 +391,7 @@ test("完全离线：开局前入房、审批、双向聊天与订阅、私有�
     );
     try {
       await host.host(room.id);
-      const reopened = `127.0.0.1:${(host as unknown as { hosted: { server: { port: number } } }).hosted.server.port}`;
+      const reopened = lanTarget(host);
       assert.equal((await restored.recent())[0]?.roomId, room.id);
       await assert.rejects(restored.join(reopened, undefined, randomUUID()), /另一个房间/);
       assert.equal((await restored.join(reopened, undefined, room.id)).status, "approved");
@@ -523,8 +526,7 @@ test("LAN 房主关房与踢人触发断线原因识别，lanForwarder 返回结
   const ports = new MessageChannel();
   try {
     await fixture.host.host(fixture.room.id);
-    const getAddress = () =>
-      `127.0.0.1:${(fixture.host as unknown as { hosted: { server: { port: number } } }).hosted.server.port}`;
+    const getAddress = () => lanTarget(fixture.host);
 
     assert.equal((await fixture.guest.join(getAddress())).status, "pending");
     const pending = fixture.host.status(fixture.room.id).pending[0]!;
@@ -584,11 +586,11 @@ test("LAN 房主关房与踢人触发断线原因识别，lanForwarder 返回结
   }
 });
 
-test("LAN 成员断开连接超时后回收槽位且白名单仍可免审重连，forgetRecent 清理孤儿模组缓存", async () => {
+test("LAN 断线后房主释放成员槽位，已批准身份免审重连，forgetRecent 清理孤儿模组缓存", async () => {
   const fixture = await createMinimalLanFixture();
   try {
     await fixture.host.host(fixture.room.id);
-    const address = `127.0.0.1:${(fixture.host as unknown as { hosted: { server: { port: number } } }).hosted.server.port}`;
+    const address = lanTarget(fixture.host);
     assert.equal((await fixture.guest.join(address)).status, "pending");
     await fixture.host.decide(
       fixture.room.id,
@@ -604,26 +606,19 @@ test("LAN 成员断开连接超时后回收槽位且白名单仍可免审重连�
     assert((await readdir(cacheRoomsDir)).includes(`${fixture.room.id}.json`));
     assert((await readdir(cacheBlobsDir)).length > 0);
 
-    // 验证 WS 建立后断开，设置 idleExpires 并可在过期后由 prune() 回收槽位
-    const hosted = (
-      fixture.host as unknown as {
-        hosted: {
-          members: Map<string, { idleExpires?: number }>;
-          sockets: Set<unknown>;
-        };
-      }
-    ).hosted;
-    await waitFor(() => hosted.sockets.size === 1);
-    fixture.guest.remote(fixture.room.id)!.socket?.close();
-    await waitFor(() => hosted.sockets.size === 0);
-    const [member] = hosted.members.values();
-    assert(member && typeof member.idleExpires === "number");
-    member.idleExpires = Date.now() - 1;
-    fixture.host.status(fixture.room.id);
-    assert.equal(hosted.members.size, 0);
+    // 加密连接意外断开：访客显示网络断线，房主立即回收成员槽位。
+    const members = (
+      fixture.host as unknown as { hosted: { room: { members: Map<string, unknown> } } }
+    ).hosted.room.members;
+    assert.equal(members.size, 1);
+    guestPeer(fixture.guest, fixture.room.id).close();
+    assert.equal(fixture.guest.status(fixture.room.id).connection, "disconnected");
+    assert.equal(fixture.guest.status(fixture.room.id).disconnectReason, "network");
+    await waitFor(() => members.size === 0);
 
     // 白名单持久化仍在，再次加入自动免审通过
     assert.equal((await fixture.guest.join(address)).status, "approved");
+    assert.equal(fixture.guest.status(fixture.room.id).connection, "connected");
 
     // 仍在连接时 forgetRecent 不删除缓存；断开后 forgetRecent 清理孤儿缓存
     await fixture.guest.forgetRecent(fixture.room.id);
@@ -637,15 +632,102 @@ test("LAN 成员断开连接超时后回收槽位且白名单仍可免审重连�
   }
 });
 
+test("访客固定房主公钥：房主身份变化时先于提交玩家签名拒绝，移除最近加入后重新信任", async () => {
+  const fixture = await createMinimalLanFixture();
+  try {
+    await fixture.host.host(fixture.room.id);
+    const address = lanTarget(fixture.host);
+    assert.equal((await fixture.guest.join(address)).status, "pending");
+    await fixture.host.decide(
+      fixture.room.id,
+      fixture.host.status(fixture.room.id).pending[0]!.id,
+      true,
+    );
+    assert.equal((await fixture.guest.join(address)).status, "approved");
+    fixture.guest.stop(fixture.room.id);
+    // 最近加入记录不向界面暴露房主指纹。
+    assert.deepEqual(Object.keys((await fixture.guest.recent())[0]!).sort(), [
+      "joinedAt",
+      "name",
+      "roomId",
+      "target",
+    ]);
+
+    // 房主换了身份密钥（换机器或冒充者），即使冒险 ID 相同也拒绝。
+    await rm(join(fixture.hostDir, "room-identity.json"));
+    // 访客提交玩家签名后房主才会登记成员并通知界面；拒绝发生在此之前。
+    let admitted = 0;
+    const unsubscribe = fixture.host.subscribe(fixture.room.id, () => admitted++);
+    await assert.rejects(fixture.guest.join(address), (error: unknown) => {
+      assert(error instanceof OnlineError);
+      assert.equal(error.code, "HOST_IDENTITY_MISMATCH");
+      assert.match(error.message, /最近加入中移除/);
+      return true;
+    });
+    assert.equal(fixture.guest.remote(fixture.room.id), undefined);
+    await Bun.sleep(50);
+    unsubscribe();
+    assert.equal(admitted, 0);
+
+    // 用户确认后移除最近加入，再次加入按首次信任记录新公钥。
+    await fixture.guest.forgetRecent(fixture.room.id);
+    assert.equal((await fixture.guest.join(address)).status, "approved");
+    fixture.guest.stop(fixture.room.id);
+    assert.equal((await fixture.guest.join(address)).status, "approved");
+  } finally {
+    await fixture.cleanup();
+  }
+});
+
+test("内网信令入口拒绝浏览器来源、超大请求体、超量握手与过快请求", async () => {
+  const { NativePeer } = await import("../online/native-peer");
+  const accepted: InstanceType<typeof NativePeer>[] = [];
+  const offers: InstanceType<typeof NativePeer>[] = [];
+  const server = new LanSignalServer(
+    (peer) => accepted.push(peer),
+    () => 0,
+    16,
+  );
+  const base = `http://127.0.0.1:${server.port}/signal`;
+  const post = (body: string, headers: Record<string, string> = {}) =>
+    fetch(base, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", ...headers },
+      body,
+    });
+  async function offer() {
+    const peer = new NativePeer({ initiator: true, iceServers: [], onSignal: () => {} });
+    offers.push(peer);
+    return JSON.stringify({ protocolVersion: 1, description: await peer.gatheredDescription() });
+  }
+  try {
+    const valid = await offer();
+    assert.equal((await post(valid, { Origin: "https://example.com" })).status, 403);
+    assert.equal((await fetch(base)).status, 405);
+    assert([400, 413].includes((await post("x".repeat(256 * 1024))).status));
+    assert.equal((await post(JSON.stringify({ protocolVersion: 1 }))).status, 400);
+    assert.equal(accepted.length, 0);
+    // 访客不完成握手时，房主最多同时保留 8 个握手中的连接。
+    for (let i = 0; i < 8; i++) assert.equal((await post(await offer())).status, 200);
+    assert.equal(accepted.length, 8);
+    assert.equal((await post(await offer())).status, 429);
+    for (const peer of accepted) peer.close();
+    // 每分钟请求总数有上限，无效请求同样计数。
+    let limited = false;
+    for (let i = 0; i < 64 && !limited; i++) limited = (await post("{}")).status === 429;
+    assert(limited);
+  } finally {
+    server.stop();
+    for (const peer of [...accepted, ...offers]) peer.close();
+  }
+}, 15_000);
+
 test("P2P 图片未读取就中断和模组清单失败都不会占住后续下载名额", async () => {
   const fixture = await createMinimalLanFixture();
   const { guest, room } = fixture;
   const streams: ReadableStreamDefaultController<Uint8Array>[] = [];
   let cancelled = 0;
-  guest.attachRemote(room.id, {
-    transport: "p2p",
-    base: "p2p:012345",
-    token: "test",
+  guest.guest.attachRemote(room.id, {
     link: {
       call: async () => {
         throw Error("测试不应调用游戏接口");
@@ -653,7 +735,8 @@ test("P2P 图片未读取就中断和模组清单失败都不会占住后续下�
     },
     controller: new AbortController(),
     closed: false,
-    request: async (path) =>
+    close: () => {},
+    fetchResource: async (path) =>
       new Response(
         new ReadableStream<Uint8Array>({
           start(controller) {
@@ -714,7 +797,7 @@ test("watchStatus 实时推送房间状态并在取消时干净退出，lanRoute
     assert.equal(afterHost.value.hosting, true);
 
     // 新加入申请触发推送
-    const address = `127.0.0.1:${(fixture.host as unknown as { hosted: { server: { port: number } } }).hosted.server.port}`;
+    const address = lanTarget(fixture.host);
     assert.equal((await fixture.guest.join(address)).status, "pending");
     const afterJoin = await stream.next();
     assert.equal(afterJoin.done, false);

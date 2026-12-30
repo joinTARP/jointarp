@@ -1,26 +1,16 @@
 import { createHash } from "node:crypto";
 
 import { PeerConnection, type DataChannel } from "node-datachannel";
-import { z } from "zod";
 
 import { OnlineError } from "./online-error";
+import { signalSchema, type PeerSignal } from "./peer-signal";
 import { StreamPort, type ByteStream } from "./stream-port";
 
-const signalSchema = z.discriminatedUnion("kind", [
-  z.object({
-    kind: z.literal("description"),
-    type: z.enum(["offer", "answer"]),
-    sdp: z.string().min(1).max(64_000),
-  }),
-  z.object({
-    kind: z.literal("candidate"),
-    candidate: z.string().min(1).max(4096),
-    mid: z.string().max(256),
-  }),
-]);
-export type PeerSignal = z.infer<typeof signalSchema>;
+export type { PeerSignal };
 
 const DRAIN_THRESHOLD = 256 * 1024;
+/** 互联网资源通道默认限速；内网入口按局域网带宽单独传入。 */
+export const DEFAULT_RESOURCE_RATE = 2 * 1024 * 1024;
 
 export class NativeChannelStream extends EventTarget implements ByteStream {
   maxReadBufferLength = 2 * 1024 * 1024;
@@ -35,6 +25,7 @@ export class NativeChannelStream extends EventTarget implements ByteStream {
   constructor(
     private readonly channel: DataChannel,
     private readonly resource = false,
+    private readonly resourceRate = DEFAULT_RESOURCE_RATE,
   ) {
     super();
     this.lowBufferEvents =
@@ -91,7 +82,7 @@ export class NativeChannelStream extends EventTarget implements ByteStream {
     this.channel.sendMessageBinary(data);
     if (this.resource)
       this.nextSend =
-        Math.max(performance.now(), this.nextSend) + (data.length / (2 * 1024 * 1024)) * 1000;
+        Math.max(performance.now(), this.nextSend) + (data.length / this.resourceRate) * 1000;
     return !this.resource && this.channel.bufferedAmount() < DRAIN_THRESHOLD;
   }
   async onDrain({ signal }: { signal: AbortSignal }) {
@@ -140,6 +131,10 @@ export class NativeChannelStream extends EventTarget implements ByteStream {
 export class NativePeer extends EventTarget {
   readonly ready: Promise<StreamPort>;
   readonly resourcesReady: Promise<StreamPort>;
+  /** 本机候选收集完成；非逐条交换信令的入口据此一次性发送全部候选。 */
+  readonly gathered: Promise<void>;
+  private resolveGathered!: () => void;
+  private readonly resourceRate: number;
   private resourcePort?: StreamPort;
   private resolveResources!: (port: StreamPort) => void;
   private rejectResources!: (error: Error) => void;
@@ -167,9 +162,14 @@ export class NativePeer extends EventTarget {
     iceServers: string[];
     onSignal: (signal: PeerSignal) => void;
     disconnectGraceMs?: number;
+    resourceRate?: number;
     createPeer?: (iceServers: string[]) => PeerConnection;
   }) {
     super();
+    this.resourceRate = options.resourceRate ?? DEFAULT_RESOURCE_RATE;
+    this.gathered = new Promise((resolve) => {
+      this.resolveGathered = resolve;
+    });
     this.resourcesReady = new Promise((resolve, reject) => {
       this.resolveResources = resolve;
       this.rejectResources = reject;
@@ -218,6 +218,7 @@ export class NativePeer extends EventTarget {
     });
     this.peer.onGatheringStateChange((state) => {
       this.gatheringState = state;
+      if (state === "complete") this.resolveGathered();
     });
     this.peer.onStateChange((state) => {
       this.state = state;
@@ -258,7 +259,7 @@ export class NativePeer extends EventTarget {
       channel.close();
       return;
     }
-    const port = new StreamPort(new NativeChannelStream(channel, resource));
+    const port = new StreamPort(new NativeChannelStream(channel, resource, this.resourceRate));
     if (resource) this.resourcePort = port;
     else this.port = port;
     if (resource) {
@@ -299,6 +300,15 @@ export class NativePeer extends EventTarget {
       this.remoteCandidates++;
       this.candidates.push(signal);
     }
+  }
+  /** 候选收集完成后的完整本机描述，SDP 已内含全部候选，用于一次性交换的信令入口。 */
+  async gatheredDescription(): Promise<Extract<PeerSignal, { kind: "description" }>> {
+    await this.gathered;
+    if (this.closed) throw Error("联机连接已关闭");
+    const description = this.peer.localDescription();
+    if (!description || (description.type !== "offer" && description.type !== "answer"))
+      throw Error("本机连接描述不可用");
+    return { kind: "description", type: description.type, sdp: description.sdp };
   }
   identityBinding() {
     const identity = (sdp: string | undefined) => {

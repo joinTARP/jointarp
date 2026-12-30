@@ -13,15 +13,19 @@ const resourceInput = z.object({
   path: z.string().min(1).max(4096),
   method: z.enum(["GET", "HEAD"]),
   etag: z.string().max(256).optional(),
+  gzip: z.boolean().optional(),
 });
 const handleInput = z.object({ id: z.string().uuid() });
 const procedure = os.$context<object>();
 
+/** 房主侧按路径分派的资源处理函数；路径含查询串，结果沿用 HTTP 状态码与响应头语义。 */
+export type ResourceHandler = (
+  path: string,
+  options: { method: "GET" | "HEAD"; etag?: string; gzip?: boolean },
+) => Promise<Response>;
+
 /** 按客户端读取节奏发送资源，避免大文件一次灌满 RPC 队列。 */
-export function resourceRouter(
-  request: (request: Request) => Promise<Response | undefined>,
-  authorize: () => string,
-) {
+export function resourceRouter(handle: ResourceHandler, authorize: () => void) {
   type Handle = {
     reader: ReadableStreamDefaultReader<Uint8Array>;
     pending: Uint8Array;
@@ -42,7 +46,7 @@ export function resourceRouter(
   };
   const router = {
     open: procedure.input(resourceInput).handler(async ({ input }) => {
-      const token = authorize();
+      authorize();
       if (stopped) throw new ORPCError("PRECONDITION_FAILED");
       if (
         !/^\/(module|media)\//.test(input.path) ||
@@ -53,24 +57,21 @@ export function resourceRouter(
       if (handles.size + opening >= MAX_OPEN_HANDLES) throw new ORPCError("TOO_MANY_REQUESTS");
       opening++;
       try {
-        const response = await request(
-          new Request(`http://room.invalid${input.path}`, {
-            method: input.method,
-            headers: {
-              Authorization: `Bearer ${token}`,
-              ...(input.etag ? { "If-None-Match": input.etag } : {}),
-            },
-          }),
-        );
-        if (!response) throw new ORPCError("NOT_FOUND");
+        const response = await handle(input.path, {
+          method: input.method,
+          etag: input.etag,
+          gzip: input.gzip,
+        });
         if (stopped) {
           await response.body?.cancel();
           throw new ORPCError("PRECONDITION_FAILED");
         }
         const id = randomUUID();
-        if (response.body) {
+        const body = input.method === "HEAD" ? null : response.body;
+        if (!body) await response.body?.cancel();
+        if (body) {
           const handle: Handle = {
-            reader: response.body.getReader(),
+            reader: body.getReader(),
             pending: new Uint8Array(),
             timer: setTimeout(() => close(id), HANDLE_IDLE_TIMEOUT_MS),
             reads: 0,
@@ -80,7 +81,7 @@ export function resourceRouter(
           handles.set(id, handle);
         }
         return {
-          id: response.body ? id : null,
+          id: body ? id : null,
           status: response.status,
           headers: Object.fromEntries(response.headers),
         };
@@ -157,12 +158,25 @@ export async function fetchResource(
   signal?.throwIfAborted();
   const method = options.method ?? "GET";
   if (method !== "GET" && method !== "HEAD") throw Error("资源请求方法无效");
+  const requestHeaders = new Headers(options.headers);
   const response = await client.open(
-    { path, method, etag: new Headers(options.headers).get("If-None-Match") ?? undefined },
+    {
+      path,
+      method,
+      etag: requestHeaders.get("If-None-Match") ?? undefined,
+      gzip: /\bgzip\b/.test(requestHeaders.get("Accept-Encoding") ?? ""),
+    },
     { signal },
   );
   const id = response.id;
-  if (!id) return new Response(null, { status: response.status, headers: response.headers });
+  const headers = new Headers(response.headers);
+  const compressed = headers.get("Content-Encoding") === "gzip";
+  // 与 HTTP 客户端一致：调用方拿到解压后的正文，容量与哈希按原文校验。
+  if (compressed) {
+    headers.delete("Content-Encoding");
+    headers.delete("Content-Length");
+  }
+  if (!id) return new Response(null, { status: response.status, headers });
   let ended = false;
   let eof = false;
   type Chunk = Awaited<ReturnType<ResourceClient["read"]>>;
@@ -230,5 +244,11 @@ export async function fetchResource(
     },
     { highWaterMark: 0 },
   );
-  return new Response(body, { status: response.status, headers: response.headers });
+  const decoded = compressed
+    ? (body as ReadableStream<Uint8Array<ArrayBuffer>>).pipeThrough(new DecompressionStream("gzip"))
+    : body;
+  return new Response(decoded, {
+    status: response.status,
+    headers,
+  });
 }
