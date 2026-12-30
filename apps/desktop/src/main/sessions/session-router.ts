@@ -109,7 +109,18 @@ export const sessionRouter = {
       ),
     get: remoteProcedure
       .input(z.object({ roomId: z.string().uuid() }))
-      .handler(({ context, input }) => context.chat.companionSettings(input.roomId)),
+      .handler(async ({ context, input }) => {
+        const settings = await context.chat.companionSettings(input.roomId);
+        // 扮演指令可能来自模组为 AI 队友预设的主持资料，只给房主；界面不展示该字段。
+        return {
+          ...settings,
+          seats: settings.seats.map((seat) => {
+            if (!seat.companion || context.isHost === true) return seat;
+            const { personality: _personality, ...companion } = seat.companion;
+            return { ...seat, companion };
+          }),
+        };
+      }),
     save: hostProcedure
       .input(
         z.object({
@@ -196,6 +207,8 @@ export const sessionRouter = {
   details: remoteProcedure
     .input(z.object({ roomId: z.string().uuid(), messageId: z.string().uuid() }))
     .handler(async ({ context, input }) => {
+      // 推理与执行细节可能引用主持资料，只对房主本机开放；访客一律得到空列表，界面不显示入口。
+      if (context.isHost !== true) return [];
       const settings = await roomDisplaySettings(context.sessionsRoot, input.roomId);
       return settings.showReasoning ? context.chat.details(input.roomId, input.messageId) : [];
     }),

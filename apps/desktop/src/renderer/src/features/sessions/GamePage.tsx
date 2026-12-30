@@ -428,7 +428,9 @@ export function GamePage() {
                           session={session.data}
                           characters={characters}
                           statusSlot={chatStatusSlot}
-                          showReasoning={display.data?.showReasoning ?? false}
+                          showReasoning={
+                            lan.data?.remote === false && display.data?.showReasoning === true
+                          }
                           onOpenRoomSettings={openRoomSettings}
                           hostReady={!launch.data || ready}
                           module={session.data.module}
