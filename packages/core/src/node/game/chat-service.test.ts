@@ -38,6 +38,7 @@ import { inputBatchCustomType } from "../agent/input-batch";
 import { PiHistory } from "../agent/pi-history";
 import { createIdentityId } from "../identity";
 import { updateGameDocument } from "../sessions/game-state";
+import { guestModuleResources } from "../sessions/guest-resources";
 import {
   readLaunchProgress,
   readLaunchRoom,
@@ -209,6 +210,7 @@ async function* roomChatEvents(
     },
     player,
     signal,
+    true,
   );
   yield* chatEvents(stream, (delivery) =>
     service.acknowledgeRoom(
@@ -1683,6 +1685,8 @@ describe("房间聊天业务", () => {
           afterChatStreamId: old.streamId,
         },
         player,
+        undefined,
+        true,
       );
       assert.equal((await stale.next()).value?.type, "state");
       await assert.rejects(
@@ -2105,7 +2109,10 @@ describe("房间聊天业务", () => {
         (await host.steering.setEnabled({ roomId: f.room.id, enabled: true })).enabled,
         true,
       );
-      const { baseline } = await loadSessionModuleResources(f.sessions, f.room.id);
+      // 甲、乙不是房主，订阅按访客基线校验。
+      const { baseline } = guestModuleResources(
+        await loadSessionModuleResources(f.sessions, f.room.id),
+      );
       const subscribe = async (
         client: ContractRouterClient<typeof gameContract>,
         afterChatCursor: number,

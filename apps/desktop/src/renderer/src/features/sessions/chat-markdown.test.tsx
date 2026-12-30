@@ -106,3 +106,20 @@ test("聊天流式渲染补全加粗与链接，完成后保留原文，资料�
     assert.ok(!renderChat("<script>alert(1)</script>", streaming).includes("<script"));
   }
 });
+
+test("访客缺少主持资料时，聊天里指向主持资料的引用不显示路径也不生成原始链接", () => {
+  const html = renderToStaticMarkup(
+    <DocumentReferences
+      documents={[]}
+      types={[{ id: "主持", name: "主持资料", displayWhen: "false", fields: [] }]}
+      view="game"
+    >
+      <ChatMarkdown>
+        {"线索指向[[主持/幕后]]，另见[密信](主持/密信.json)。查看[[规则/缺失]]。"}
+      </ChatMarkdown>
+    </DocumentReferences>,
+  );
+  assert.ok(!html.includes("主持/"), html);
+  assert.ok(!html.includes("密信"), html);
+  assert.ok(html.includes("规则/缺失"), "普通失效引用仍保留原文");
+});

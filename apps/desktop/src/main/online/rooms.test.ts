@@ -28,7 +28,7 @@ const router = {
     module: {
       resources: os
         .$context<DesktopRpcContext>()
-        .meta(routeAccess("remote"))
+        .meta(routeAccess("local"))
         .input(z.object({ roomId: z.string().uuid() }))
         .handler(({ context, input }) =>
           loadLocalSessionModuleResources(context.sessionsRoot, input.roomId),
@@ -415,8 +415,8 @@ test("房主回收只建立加密通道而不认证的玩家，轮询不能延�
     await Bun.sleep(20);
     assert.equal(room.members.size, 1);
     assert.equal(
-      (await replaced.game.sessions.module.resources({ roomId: session.id })).room.id,
-      session.id,
+      await replaced.game.sessions.notes.get({ roomId: session.id, playerId: approved.id }),
+      "",
     );
   } finally {
     useRealTimers();

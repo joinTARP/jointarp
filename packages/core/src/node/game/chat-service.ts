@@ -707,8 +707,10 @@ export class ChatService {
     },
     player: Player,
     signal?: AbortSignal,
+    /** 房主本机订阅完整基线；缺省按远端访客裁剪主持资料。 */
+    isHost = false,
   ) {
-    yield* this.sync.subscribeRoom(input, player, signal);
+    yield* this.sync.subscribeRoom(input, player, signal, isHost);
   }
 
   acknowledgeRoom(

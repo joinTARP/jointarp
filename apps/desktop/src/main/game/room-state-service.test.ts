@@ -25,6 +25,7 @@ import {
   updateGameDocument,
   writeGameDocument,
 } from "@jointarp/core/node/sessions/game-state";
+import { guestModuleResources } from "@jointarp/core/node/sessions/guest-resources";
 import { launchState } from "@jointarp/core/node/sessions/launch-store";
 import { notifyRoomChanged } from "@jointarp/core/node/sessions/room-changes";
 import { roomDirectoryForDatabase } from "@jointarp/core/node/sessions/session-paths";
@@ -37,7 +38,7 @@ import {
 import { documentRevision } from "@jointarp/core/node/sessions/state-version";
 import type { gameContract, RoomNotification } from "@jointarp/core/shared/game";
 import type { LaunchAction } from "@jointarp/core/shared/launch";
-import { ROOM_PROTOCOL_VERSION } from "@jointarp/core/shared/room-state";
+import { ROOM_PROTOCOL_VERSION, type RoomEntity } from "@jointarp/core/shared/room-state";
 import { RoomStateSchema } from "@jointarp/core/shared/room-state-schema";
 import { createLaunchTestModule } from "@jointarp/core/testing/launch-module";
 import type { WorkbenchView } from "@jointarp/module/creation-workbench";
@@ -60,7 +61,7 @@ import { NativeMessagePort } from "../../shared/native-bridge";
 import { resolveMediaRequestFile } from "../media-path";
 import { registerRoomMedia } from "../sessions/local-room-resources";
 
-async function fixture(computedBody = false, uppercase = false) {
+async function fixture(computedBody = false, uppercase = false, hostOnly = false) {
   const root = await mkdtemp(join(tmpdir(), "tarp-room-sync-"));
   const module = join(root, "module");
   await mkdir(join(module, ".types"), { recursive: true });
@@ -99,6 +100,16 @@ async function fixture(computedBody = false, uppercase = false) {
       [computedBody ? "source_body" : "body"]: "完整正文只在详情接口返回",
     }),
   );
+  if (hostOnly) {
+    await writeFile(
+      join(module, ".types/主持.fields.json"),
+      JSON.stringify({ displayWhen: "false", fields: { note: { type: "text", mutable: true } } }),
+    );
+    await writeFile(
+      join(module, "主持/幕后.json"),
+      JSON.stringify({ name: "幕后", note: "HOST_ONLY_BASELINE" }),
+    );
+  }
   if (uppercase) await rename(join(module, "怪物/卫兵.json"), join(module, "怪物/卫兵.JSON"));
   const sessions = join(root, "sessions");
   const room = await createSession(sessions, module, "同步测试");
@@ -136,12 +147,12 @@ async function nextState(
   throw new Error("没有状态帧");
 }
 
-test("两个原生 JSON 桥客户端同步全部实体；二进制帧、字段更改、失败和重连", async () => {
-  const f = await fixture();
+test("房主与访客两个原生 JSON 桥客户端：访客基线与覆盖不含主持资料；二进制帧、字段更改、失败和重连", async () => {
+  const f = await fixture(false, false, true);
   const ports: NativeMessagePort[] = [];
   const abort = new AbortController();
   try {
-    const connect = (nickname: string) => {
+    const connect = (nickname: string, isHost: boolean) => {
       const port1 = new NativeMessagePort((packet) =>
         queueMicrotask(() => port2.receive(JSON.parse(JSON.stringify(packet)))),
       );
@@ -150,14 +161,23 @@ test("两个原生 JSON 桥客户端同步全部实体；二进制帧、字段�
       );
       ports.push(port1, port2);
       const handler = new RPCHandler(gameRouter);
-      handler.upgrade(port2, { context: { player: { id: randomUUID(), nickname }, chat: f.chat } });
+      handler.upgrade(port2, {
+        context: { player: { id: randomUUID(), nickname }, chat: f.chat, isHost },
+      });
       return createORPCClient<ContractRouterClient<typeof gameContract>>(
         new RPCLink({ port: port1 }),
       );
     };
-    const a = connect("甲");
-    const b = connect("乙");
-    const { baseline } = await loadSessionModuleResources(f.sessions, f.room.id);
+    // 甲是房主本机，乙是远端访客。
+    const a = connect("甲", true);
+    const b = connect("乙", false);
+    const resources = await loadSessionModuleResources(f.sessions, f.room.id);
+    const { baseline } = resources;
+    const guestBaseline = guestModuleResources(resources).baseline;
+    const hostDocuments = (entities: Record<string, RoomEntity>) =>
+      Object.values(entities).filter((item) => item.document.docType === "主持");
+    assert.equal(hostDocuments({ ...baseline.entities }).length, 1);
+    assert.equal(hostDocuments({ ...guestBaseline.entities }).length, 0);
     const input = {
       baselineVersion: baseline.version,
       roomId: f.room.id,
@@ -165,14 +185,21 @@ test("两个原生 JSON 桥客户端同步全部实体；二进制帧、字段�
       afterChatCursor: 0,
       afterChatStreamId: (await f.chat.history({ roomId: f.room.id, limit: 1 })).streamId,
     } as const;
+    const guestInput = { ...input, baselineVersion: guestBaseline.version };
+    // 访客按身份校验访客基线，拿完整基线订阅会被拒绝。
+    await assert.rejects(
+      async () =>
+        (await b.room.subscribe(input, { signal: abort.signal }))[Symbol.asyncIterator]().next(),
+      { code: "PRECONDITION_FAILED" },
+    );
     const streamA = (await a.room.subscribe(input, { signal: abort.signal }))[
       Symbol.asyncIterator
     ]();
-    const streamB = (await b.room.subscribe(input, { signal: abort.signal }))[
+    const streamB = (await b.room.subscribe(guestInput, { signal: abort.signal }))[
       Symbol.asyncIterator
     ]();
     const storeA = new RoomStateStore(baseline);
-    const storeB = new RoomStateStore(baseline);
+    const storeB = new RoomStateStore(guestBaseline);
     const ackA = (delivery: { id: string; seq: number }) =>
       a.room.acknowledge({
         roomId: f.room.id,
@@ -191,7 +218,9 @@ test("两个原生 JSON 桥客户端同步全部实体；二进制帧、字段�
     wire.decode(Buffer.from(initialA.payload, "base64"));
     assert.equal(wire.state.entities.size, 0);
     assert.notEqual(initialA.streamId, initialB.streamId);
-    const entity = Object.values(storeA.getSnapshot()!.entities)[0];
+    const entity = Object.values(storeA.getSnapshot()!.entities).find(
+      (item) => item.document.path === "怪物/卫兵.json",
+    )!;
     assert.equal(entity.document.values.hp, 10);
     assert.equal(entity.document.values.hint, undefined);
     assert.equal(entity.document.values?.secret, "幕后内容");
@@ -238,7 +267,27 @@ test("两个原生 JSON 桥客户端同步全部实体；二进制帧、字段�
       baseline,
       "本局新增不影响冻结基线",
     );
-    assert.equal(Object.keys(storeA.getSnapshot()!.entities).length, 2);
+    // 本局修改基线里的主持资料、AI 新建主持资料：房主照常同步，访客覆盖里都没有。
+    await updateGameDocument(f.db, gameDirectoryForDatabase(f.db), {
+      path: "主持/幕后.json",
+      changes: [{ op: "set", path: "/note", value: "HOST_ONLY_CHANGED" }],
+    });
+    await writeGameDocument(f.db, gameDirectoryForDatabase(f.db), {
+      path: "主持/新线索.json",
+      content: { name: "新线索", note: "HOST_ONLY_CREATED" },
+    });
+    await nextState(streamA, storeA, ackA);
+    await nextState(streamB, storeB, ackB);
+    assert.deepEqual(
+      hostDocuments({ ...storeA.getSnapshot()!.entities })
+        .map((item) => item.document.values.note)
+        .sort(),
+      ["HOST_ONLY_CHANGED", "HOST_ONLY_CREATED"],
+    );
+    assert.equal(Object.keys(storeA.getSnapshot()!.entities).length, 4);
+    assert.equal(Object.keys(storeB.getSnapshot()!.entities).length, 2);
+    assert(!JSON.stringify(storeB.getSnapshot()).includes("HOST_ONLY"));
+    assert.equal(storeB.getSnapshot()!.entities[entity.id].document.values.hp, 0);
     assert.equal(storeA.getSnapshot()!.entities[entity.id].document.values.hp, 0);
     const reconnect = (await a.room.subscribe(input, { signal: abort.signal }))[
       Symbol.asyncIterator
@@ -247,7 +296,7 @@ test("两个原生 JSON 桥客户端同步全部实体；二进制帧、字段�
     const fresh = await nextState(reconnect, storeA, ackA);
     assert.equal(fresh.kind, "snapshot");
     assert.notEqual(fresh.streamId, initialA.streamId);
-    assert.equal(Object.keys(storeA.getSnapshot()!.entities).length, 2);
+    assert.equal(Object.keys(storeA.getSnapshot()!.entities).length, 4);
   } finally {
     abort.abort();
     for (const port of ports) port.close();
@@ -275,6 +324,7 @@ test("同一通知流在状态快照后重放聊天，慢消费者合并状态�
       },
       player,
       abort.signal,
+      true,
     );
     const store = new RoomStateStore(baseline);
     await nextState(stream, store);
@@ -324,6 +374,7 @@ test("重建主机后仍用原始模组基线，只发送已存档的覆盖，�
       },
       player,
       abort.signal,
+      true,
     );
     await assert.rejects(
       bad.next(),
@@ -340,6 +391,7 @@ test("重建主机后仍用原始模组基线，只发送已存档的覆盖，�
       },
       player,
       abort.signal,
+      true,
     );
     const store = new RoomStateStore(baseline);
     const frame = await nextState(stream, store);
@@ -374,7 +426,7 @@ test("只消费房间流即可完成准备、选角、绑定及预写开场，�
         return next();
       },
     ],
-  }).upgrade(port2, { context: { chat, player } });
+  }).upgrade(port2, { context: { chat, player, isHost: true } });
   port1.start();
   port2.start();
   const client = createORPCClient<ContractRouterClient<typeof gameContract>>(
@@ -690,6 +742,7 @@ test("协议版本校验且文档准入在落盘前拒绝单文档和累计超�
       },
       { id: randomUUID(), nickname: "协议不匹配客户端" },
       abort.signal,
+      true,
     );
     await assert.rejects(
       stream.next(),

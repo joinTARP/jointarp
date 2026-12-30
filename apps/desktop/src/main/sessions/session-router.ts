@@ -41,7 +41,7 @@ const moduleProcedure = hostProcedure.use(async ({ next }) => {
   }
 });
 
-// 成员可读的房间资源与展示设置按 `roomId` 转发到房主；其余房间配置与生命周期仅房主本机可用。
+// 成员可读的展示设置等按 `roomId` 转发到房主；其余房间配置与生命周期仅房主本机可用。
 export const sessionRouter = {
   settings: {
     get: hostProcedure
@@ -77,7 +77,8 @@ export const sessionRouter = {
     sync: moduleProcedure
       .input(z.object({ roomId: z.string().uuid() }))
       .handler(({ context, input }) => context.chat.syncModule(input.roomId)),
-    resources: remoteProcedure
+    // 完整资源含主持资料，只供本机；访客由转发层改走本地模组同步，房主只向远端发布访客资源。
+    resources: localProcedure
       .input(z.object({ roomId: z.string().uuid() }))
       .handler(({ context, input }) =>
         loadLocalSessionModuleResources(context.sessionsRoot, input.roomId),

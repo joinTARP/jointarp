@@ -36,6 +36,7 @@ test("桌面路由逐个声明访问级别，远端可用与仅房主清单固�
 });
 
 // 修改以下清单即改变远端权限：远端可用的过程由房主对已审批成员开放，仅房主过程对远端一律拒绝。
+// `sessions.module.resources` 含主持资料，仅本机可用；访客改由转发层同步房主发布的访客资源。
 const REMOTE_ROUTES = [
   "game.chat.convertToChat",
   "game.chat.get",
@@ -57,7 +58,6 @@ const REMOTE_ROUTES = [
   "sessions.companion.reclaim",
   "sessions.details",
   "sessions.display.get",
-  "sessions.module.resources",
   "sessions.notes.get",
   "sessions.notes.save",
 ];

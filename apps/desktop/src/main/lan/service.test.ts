@@ -56,8 +56,9 @@ const router = {
   sessions: {
     notes: roomNotesRouter,
     module: {
+      // 与桌面路由一致：完整资源仅本机，访客本机经转发层改走本地模组同步。
       resources: procedure
-        .meta(routeAccess("remote"))
+        .meta(routeAccess("local"))
         .input(z.object({ roomId: z.string().uuid() }))
         .handler(({ context, input }) =>
           loadLocalSessionModuleResources(context.sessionsRoot, input.roomId),
@@ -81,6 +82,7 @@ test("完全离线：内网加密通道入房、审批、双向聊天与订阅�
     JSON.stringify({
       name: "内网测试",
       description: "离线连接测试",
+      hostPrompt: "HOST_PROMPT_SECRET",
       gameStarts: [
         {
           id: "start",
@@ -96,6 +98,11 @@ test("完全离线：内网加密通道入房、审批、双向聊天与订阅�
   );
   await writeFile(join(module, ".types", "规则.fields.json"), "{}");
   await writeFile(join(module, "规则", "开始.md"), "一起开始冒险");
+  await writeFile(
+    join(module, ".types", "主持.fields.json"),
+    JSON.stringify({ displayWhen: "false", fields: {} }),
+  );
+  await writeFile(join(module, "主持", "幕后.md"), "HOST_DOCUMENT_SECRET");
   await writeFile(join(module, "test.png"), "local image");
   await writeFile(
     join(module, ".types", "角色.fields.json"),
@@ -112,6 +119,19 @@ test("完全离线：内网加密通道入房、审批、双向聊天与订阅�
       height: 100,
       grid: { type: "none", pixelsPerUnit: 1, unit: "米" },
       starts: [{ id: "入口", name: "入口", at: [50, 50] }],
+      doors: [{ id: "SECRET_DOOR_ID", from: [90, 0], to: [90, 10], secret: true }],
+      regions: [
+        {
+          id: "暗室",
+          points: [
+            [80, 0],
+            [100, 0],
+            [100, 20],
+          ],
+          secret: true,
+          note: "SECRET_REGION_NOTE",
+        },
+      ],
     }),
   );
   const room = await createSession(sessionsRoot, module, "离线联机");
@@ -172,8 +192,39 @@ test("完全离线：内网加密通道入房、审批、双向聊天与订阅�
     });
     const beforeOpening = (await client.game.launch.get({ roomId: room.id }))!;
     assert.notEqual(beforeOpening.room.opening, "complete");
+    // 完整资源仅房主本机可读；访客本机的同名调用由转发层改走本地模组同步。
+    await assert.rejects(direct.sessions.module.resources({ roomId: room.id }), {
+      code: "FORBIDDEN",
+    });
     const earlyResources = await client.sessions.module.resources({ roomId: room.id });
     assert.equal(earlyResources.room.id, room.id);
+    assert(
+      !Object.values(earlyResources.baseline.entities).some(
+        (entity) => entity.document.docType === "主持",
+      ),
+    );
+    assert(
+      Object.values(earlyResources.baseline.entities).some(
+        (entity) => entity.document.docType === "规则",
+      ),
+    );
+    // 访客缓存只有图片与访客资源：模组原文件、地图源文件与主持资料都不落盘。
+    const cached = join(guestDir, "cache", "room-modules");
+    const manifest = await Bun.file(join(cached, "rooms", `${room.id}.json`)).json();
+    assert.deepEqual(
+      manifest.files.map((file: { path: string }) => file.path),
+      ["test.png"],
+    );
+    for (const blob of await readdir(join(cached, "blobs"))) {
+      const text = await Bun.file(join(cached, "blobs", blob)).text();
+      for (const secret of [
+        "HOST_PROMPT_SECRET",
+        "HOST_DOCUMENT_SECRET",
+        "SECRET_DOOR_ID",
+        "SECRET_REGION_NOTE",
+      ])
+        assert(!text.includes(secret), `访客缓存不应包含 ${secret}`);
+    }
     await assert.rejects(client.game.launch.open({ roomId: room.id }), { code: "FORBIDDEN" });
     // 玩家已经入房，房主再完成开局，原连接持续可用。
     const arrived = await chat.history({ roomId: room.id, limit: 20 }, hostPlayer, true);

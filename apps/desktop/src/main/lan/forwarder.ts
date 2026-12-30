@@ -12,12 +12,16 @@ const DISCONNECT_MESSAGES: Record<DisconnectReason, string> = {
   network: "房间连接已断开，请重新加入",
 };
 
-/** 访客本机按过程声明的访问级别决定：`local` 本机执行，`remote` 转发给远端房主，`host` 对远端房间直接拒绝。 */
+/**
+ * 访客本机按过程声明的访问级别决定：`local` 本机执行，`remote` 转发给远端房主，`host` 对远端房间直接拒绝。
+ * 模组资料是例外：过程本身仅本机可用，远端房间的调用改由本地缓存从房主同步访客资源。
+ */
 export const lanForwarder: NonNullable<
   RPCHandlerOptions<DesktopRpcContext>["clientInterceptors"]
 >[number] = ({ context, path, procedure, input, signal, lastEventId, next }) => {
   const access = resolveRouteAccess(procedure);
-  if (access === "local") return next();
+  const moduleResources = path.join(".") === "sessions.module.resources";
+  if (access === "local" && !moduleResources) return next();
   const roomId = inputRoomId(input);
   const remote = roomId ? context.lan?.remote(roomId) : undefined;
   if (!remote || !roomId) return next();
@@ -35,7 +39,6 @@ export const lanForwarder: NonNullable<
       message: "正在重新连接房间…",
       data: { reason: "ROOM_RECONNECTING", attempt: remote.reconnecting.attempt },
     });
-  if (path.join(".") === "sessions.module.resources")
-    return context.lan!.moduleResources(roomId, signal);
+  if (moduleResources) return context.lan!.moduleResources(roomId, signal);
   return remote.link.call(path, input, { context: {}, signal, lastEventId });
 };
