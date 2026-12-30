@@ -1,5 +1,5 @@
 import type { OnlineProgress, OnlineStage } from "../../shared/online-progress";
-import { Coordinator } from "./coordinator";
+import { Coordinator, CoordinatorError } from "./coordinator";
 import { type NativePeer } from "./native-peer";
 import { OnlineError } from "./online-error";
 import type { GuestTransport, RoomGuest } from "./room-guest";
@@ -23,7 +23,7 @@ export class OnlineRooms {
   constructor(
     private readonly hosts: HostSlot,
     private readonly guest: RoomGuest,
-    options?: { coordinatorUrl: string; iceServers?: string[] },
+    options?: { coordinatorUrl?: string; iceServers?: string[] },
   ) {
     this.base =
       options?.coordinatorUrl ??
@@ -146,6 +146,11 @@ export class OnlineRooms {
       signal,
       expectedRoomId,
       wrongRoom: "房间码属于另一个房间，请输入原房间的新房间码",
+      // 房主重新开房会换码，旧房间码在协调服务失效后自动重连不再重试。
+      terminal: (error) =>
+        error instanceof CoordinatorError &&
+        error.status !== undefined &&
+        [401, 403, 404, 410].includes(error.status),
       onStage: (stage) => {
         if (this.attempt?.target === code) this.attempt.progress.stage = stage;
       },

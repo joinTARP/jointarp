@@ -40,10 +40,14 @@ const router = {
 afterAll(() => native.cleanup());
 
 function activePeer(service: LanService, roomId: string) {
-  const guest = service.guest as unknown as {
-    peers: WeakMap<object, import("./native-peer").NativePeer>;
-  };
-  return guest.peers.get(service.remote(roomId)!)!;
+  return (service.remote(roomId) as unknown as { peer: import("./native-peer").NativePeer }).peer;
+}
+async function until(predicate: () => boolean, timeoutMs = 5000) {
+  const deadline = Date.now() + timeoutMs;
+  while (!predicate()) {
+    if (Date.now() > deadline) throw Error("等待条件超时");
+    await Bun.sleep(10);
+  }
 }
 
 test("六位码原生房间：审批与权限、模组图片、身份恢复，协调服务断开后聊天与订阅继续", async () => {
@@ -56,7 +60,11 @@ test("六位码原生房间：审批与权限、模组图片、身份恢复，�
       return release.promise;
     },
   });
-  const options = { coordinatorUrl: coordinator.base, iceServers: [] };
+  const options = {
+    coordinatorUrl: coordinator.base,
+    iceServers: [],
+    reconnect: { delaysMs: [20, 40] },
+  };
   const metadata = await Bun.file(join(fixture.modulePath, "module.json")).json();
   delete metadata.gameStarts;
   delete metadata.preludeFlow;
@@ -202,19 +210,21 @@ test("六位码原生房间：审批与权限、模组图片、身份恢复，�
     guest = new LanService(guestDirectory, async () => guestContext, router, options);
     assert.equal((await guest.online.join(coordinator.code)).status, "approved");
     assert.equal((await guest.recent())[0]?.roomId, room.id);
-    let restored = createORPCClient<RouterClient<typeof router>>(guest.remote(room.id)!.link);
+    const restored = createORPCClient<RouterClient<typeof router>>(guest.remote(room.id)!.link);
     assert.equal(
       await restored.sessions.notes.get({ roomId: room.id, playerId: guestPlayer.id }),
       "原生连接笔记",
     );
+    // 网络断开后经协调服务重新信令并自动入房，远端对象与已创建的客户端继续可用。
     const previousRemote = guest.remote(room.id)!;
-    activePeer(guest, room.id).close();
-    assert.equal(guest.status(room.id).connection, "disconnected");
-    assert(previousRemote.controller.signal.aborted);
-    assert.equal((await guest.online.join(coordinator.code)).status, "approved");
-    assert.equal((await guest.recent())[0]?.roomId, room.id);
-    assert.notEqual(guest.remote(room.id), previousRemote);
-    restored = createORPCClient<RouterClient<typeof router>>(guest.remote(room.id)!.link);
+    const previousPeer = activePeer(guest, room.id);
+    previousPeer.close();
+    assert.equal(guest.status(room.id).connection, "reconnecting");
+    await until(() => guest.status(room.id).connection === "connected");
+    assert.equal(guest.remote(room.id), previousRemote);
+    assert.notEqual(activePeer(guest, room.id), previousPeer);
+    assert(!previousRemote.controller.signal.aborted);
+    assert.equal(host.status(room.id).pending.length, 0);
     const history = await restored.game.chat.history({ roomId: room.id, limit: 10 });
     const subscription = await restored.game.room.subscribe(
       {
@@ -323,7 +333,8 @@ test("房主回收只建立加密通道而不认证的玩家，轮询不能延�
       context: {
         sessionsRoot: fixture.sessions,
         player: { id: randomUUID(), nickname: "房主" },
-      } as DesktopRpcContext,
+        chat: { registerMember: async () => {} },
+      } as unknown as DesktopRpcContext,
       directory: join(fixture.root, "host"),
       router,
       onChange: () => changes++,
@@ -374,6 +385,39 @@ test("房主回收只建立加密通道而不认证的玩家，轮询不能延�
     await advanceTimersByTimeAsync(60_001);
     assert(waiting.host.isClosed);
     assert.equal(room.members.size, 0);
+    useRealTimers();
+
+    // 已批准身份在旧连接尚未关闭时重连：新连接替换旧连接，旧连接关闭不撤销新连接授权。
+    const approved = { id: randomUUID(), nickname: "重连玩家" };
+    const signIn = async (connection: Awaited<ReturnType<typeof pair>>) => {
+      room!.attach(connection.host);
+      const link = new RPCLink({ port: await connection.player.ready });
+      const contract = createORPCClient<Contract>(link);
+      const proof = await identity.prove(
+        approved,
+        await contract.connection.challenge(),
+        connection.player.identityBinding(),
+      );
+      return {
+        reply: await contract.connection.join(proof),
+        game: createORPCClient<RouterClient<typeof router>>(link),
+      };
+    };
+    const before = await pair();
+    const after = await pair();
+    peers.push(before, after);
+    assert.equal((await signIn(before)).reply.status, "pending");
+    await room.decide(room.pending()[0]!.id, true);
+    const replaced = await signIn(after);
+    assert.equal(replaced.reply.status, "approved");
+    for (let i = 0; i < 100 && !before.host.isClosed; i++) await Bun.sleep(5);
+    assert(before.host.isClosed);
+    await Bun.sleep(20);
+    assert.equal(room.members.size, 1);
+    assert.equal(
+      (await replaced.game.sessions.module.resources({ roomId: session.id })).room.id,
+      session.id,
+    );
   } finally {
     useRealTimers();
     room?.stop();
@@ -416,7 +460,11 @@ test("P2P 并发超过 4 张图全部 200 成功、三种断线原因准确传�
       }
     },
   });
-  const options = { coordinatorUrl: coordinator.base, iceServers: [] };
+  const options = {
+    coordinatorUrl: coordinator.base,
+    iceServers: [],
+    reconnect: { delaysMs: [20, 40] },
+  };
   const metadata = await Bun.file(join(fixture.modulePath, "module.json")).json();
   delete metadata.gameStarts;
   delete metadata.preludeFlow;
@@ -508,13 +556,16 @@ test("P2P 并发超过 4 张图全部 200 成功、三种断线原因准确传�
     await waitUntil(() => guest.status(room.id).connection === "disconnected");
     assert.equal(guest.status(room.id).disconnectReason, "kicked");
 
-    // 6. 重新入房，断线原因二：网络断开 -> network
+    // 6. 重新入房，断线原因二：网络断开后房间码已失效（协调服务返回 404）-> 停止重连，network
     assert.equal((await guest.online.join(coordinator.code)).status, "pending");
     await host.decide(room.id, host.status(room.id).pending[0]!.id, true);
     assert.equal((await guest.online.join(coordinator.code)).status, "approved");
+    coordinator.expireCode(true);
     activePeer(guest, room.id).close();
+    assert.equal(guest.status(room.id).connection, "reconnecting");
     await waitUntil(() => guest.status(room.id).connection === "disconnected");
     assert.equal(guest.status(room.id).disconnectReason, "network");
+    coordinator.expireCode(false);
 
     // 7. 重新入房，验证 Coordinator 掉线进入重连态触发 subscribe 通知、保留房间码，恢复后清除重连态，且房主关闭 -> host_closed
     assert.equal((await guest.online.join(coordinator.code)).status, "approved");

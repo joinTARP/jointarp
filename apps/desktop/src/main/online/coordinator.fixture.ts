@@ -20,6 +20,7 @@ export function coordinatorFixture(
   const decisions: Array<{ peerId: string; approve: boolean }> = [];
   let unavailable = false;
   let closed = false;
+  let expired = false;
   let replyPong = options.replyPong ?? true;
   let socketStatus: number | undefined;
   let iceRequests = 0;
@@ -44,6 +45,7 @@ export function coordinatorFixture(
         approved.clear();
         return Response.json({ code, roomId, hostToken, expiresAt: Date.now() + 180_000 });
       }
+      if (path === `/v1/rooms/${code}/join` && expired) return new Response(null, { status: 404 });
       if (path === `/v1/rooms/${code}/join` && !closed) {
         const peerId = randomUUID();
         const guestToken = randomBytes(32).toString("hex");
@@ -133,6 +135,10 @@ export function coordinatorFixture(
     dropHost(status?: number) {
       socketStatus = status;
       sockets.get("host")?.close();
+    },
+    /** 模拟房间码失效：新访客加入返回 404，已连接的房主不受影响。 */
+    expireCode(value: boolean) {
+      expired = value;
     },
     restore() {
       unavailable = false;

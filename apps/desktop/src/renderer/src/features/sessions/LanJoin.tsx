@@ -120,6 +120,7 @@ export function JoinForm({
         remote: true,
         connection: "connected",
         disconnectReason: null,
+        reconnect: null,
         syncProgress: null,
         hosting: false,
         online: null,

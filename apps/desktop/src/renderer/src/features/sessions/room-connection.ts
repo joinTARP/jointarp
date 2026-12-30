@@ -40,7 +40,7 @@ function baselineMismatch(error: unknown): boolean {
   );
 }
 
-function roomDisconnected(error: unknown): boolean {
+function roomConnectionError(error: unknown, reason: "ROOM_DISCONNECTED" | "ROOM_RECONNECTING") {
   if (!error || typeof error !== "object" || !("code" in error)) return false;
   return (
     error.code === "PRECONDITION_FAILED" &&
@@ -48,9 +48,14 @@ function roomDisconnected(error: unknown): boolean {
     !!error.data &&
     typeof error.data === "object" &&
     "reason" in error.data &&
-    error.data.reason === "ROOM_DISCONNECTED"
+    error.data.reason === reason
   );
 }
+/** 联机终态断开：停止自动重试，等待用户重新加入。 */
+const roomDisconnected = (error: unknown) => roomConnectionError(error, "ROOM_DISCONNECTED");
+/** 主进程正在替换底层连接：继续重试，间隔封顶较短以便恢复后尽快续传。 */
+const roomReconnecting = (error: unknown) => roomConnectionError(error, "ROOM_RECONNECTING");
+const RECONNECTING_RETRY_MAX_MS = 2000;
 
 export interface LocalRoomModuleLoader {
   resources(roomId: string, signal: AbortSignal): Promise<SessionModuleResources>;
@@ -350,12 +355,14 @@ export class RoomConnection {
     let attempt = 0;
     let refreshChat = false;
     while (!signal.aborted) {
+      let retryMax = 15000;
       try {
         if (!this.state.resources) {
           let resources: SessionModuleResources;
           try {
             resources = await this.localModule.resources(this.roomId, signal);
           } catch (cause) {
+            if (roomReconnecting(cause)) throw cause;
             throw Object.assign(
               new Error(
                 `本地冻结模组读取失败：${cause instanceof Error ? cause.message : String(cause)}`,
@@ -465,6 +472,7 @@ export class RoomConnection {
           refreshChat = true;
           continue;
         }
+        if (roomReconnecting(error)) retryMax = RECONNECTING_RETRY_MAX_MS;
         if (
           baselineMismatch(error) ||
           roomDisconnected(error) ||
@@ -482,7 +490,7 @@ export class RoomConnection {
         )
           return;
       }
-      await reconnectDelay(signal, Math.min(1000 * 2 ** attempt++, 15000));
+      await reconnectDelay(signal, Math.min(1000 * 2 ** attempt++, retryMax));
     }
   }
 }

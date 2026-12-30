@@ -29,6 +29,12 @@ export const lanForwarder: NonNullable<
     });
   }
   if (access === "host") throw new ORPCError("FORBIDDEN", { message: "此操作仅限房主使用" });
+  // 底层连接正在替换；渲染端据此继续退避重试，重连成功后自然续传。
+  if (remote.reconnecting)
+    throw new ORPCError("PRECONDITION_FAILED", {
+      message: "正在重新连接房间…",
+      data: { reason: "ROOM_RECONNECTING", attempt: remote.reconnecting.attempt },
+    });
   if (path.join(".") === "sessions.module.resources")
     return context.lan!.moduleResources(roomId, signal);
   return remote.link.call(path, input, { context: {}, signal, lastEventId });

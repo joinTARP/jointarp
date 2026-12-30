@@ -12,6 +12,7 @@ import type {
   DisconnectReason,
   ModuleSyncProgress,
   OnlineStage,
+  ReconnectStatus,
 } from "../../shared/online-progress";
 import type { DesktopRpcContext } from "../desktop-rpc-context";
 import { ModuleCache } from "../lan/module-cache";
@@ -24,21 +25,39 @@ import { joinReplySchema, type JoinReply, type RoomHost } from "./room-host";
 
 const RESOURCE_CONCURRENCY = 3;
 const APPROVAL_WAIT_MS = 120_000;
+/** 断线后按 1、2、4、8、15 秒退避重建连接，5 分钟仍未恢复即标记断线。 */
+const RECONNECT_DELAYS_MS = [1_000, 2_000, 4_000, 8_000, 15_000];
+const RECONNECT_LIMIT_MS = 5 * 60_000;
+/** 单次重建覆盖信令、30 秒加密握手与双向认证。 */
+const RECONNECT_ATTEMPT_MS = 45_000;
+
+export type ReconnectTiming = { delaysMs?: number[]; limitMs?: number; attemptMs?: number };
 
 type PeerClient = RouterClient<ReturnType<RoomHost["attach"]>>;
 
-/** 访客侧的远端房间；内网与互联网建连后都产出同一种对象。 */
+/** 访客侧的远端房间；内网与互联网建连后都产出同一种对象，自动重连时对象不变、底层连接被替换。 */
 export type Remote = {
   link: Pick<RPCLink<object>, "call">;
   fetchResource: (path: string, init: RequestInit) => Promise<Response>;
   closed: boolean;
   disconnectReason?: DisconnectReason;
+  /** 正在自动重连；期间房间请求返回 `ROOM_RECONNECTING`。 */
+  reconnecting?: ReconnectStatus | null;
   controller: AbortController;
   close: () => void;
 };
 
 /** 建连方式产出的加密连接；`close` 释放该方式额外持有的资源（如协调连接）。 */
 export type GuestTransport = { peer: NativePeer; close: () => void };
+type Open = (signal: AbortSignal) => Promise<GuestTransport>;
+
+/** 自动重连复用的建连方式；`terminal` 判定建连错误不再重试，例如房间码已失效。 */
+type Dialer = {
+  target: string;
+  open: Open;
+  wrongRoom: string;
+  terminal?: (error: unknown) => boolean;
+};
 
 type Connection = {
   target: string;
@@ -48,10 +67,42 @@ type Connection = {
   resources: PeerClient["resources"];
   approved: boolean;
   host?: { roomId: string; key: string };
-  roomId?: string;
-  disconnectReason?: DisconnectReason;
-  timer: ReturnType<typeof setTimeout>;
+  timer?: ReturnType<typeof setTimeout>;
 };
+
+type ReconnectRun = {
+  abort: AbortController;
+  attempt: number;
+  timer?: ReturnType<typeof setTimeout>;
+  deadline: ReturnType<typeof setTimeout>;
+};
+
+/** 已批准的远端房间：稳定的调用入口包住可替换的加密连接。 */
+class GuestRemote implements Remote {
+  closed = false;
+  disconnectReason?: DisconnectReason;
+  reconnecting: ReconnectStatus | null = null;
+  readonly controller = new AbortController();
+  readonly link: Pick<RPCLink<object>, "call">;
+  run?: ReconnectRun;
+  binding?: AbortController;
+  constructor(
+    public connection: Connection,
+    readonly dialer: Dialer,
+    private readonly release: (remote: GuestRemote) => void,
+  ) {
+    this.link = { call: (path, input, options) => this.connection.link.call(path, input, options) };
+  }
+  get peer() {
+    return this.connection.transport.peer;
+  }
+  fetchResource = (path: string, init: RequestInit) =>
+    fetchResource(this.connection.resources, path, init);
+  close = () => this.release(this);
+}
+
+/** 房主身份、房间归属等无法靠重试恢复的入房失败。 */
+class JoinRefusedError extends Error {}
 
 const recentSchema = z.array(
   z.object({
@@ -73,14 +124,23 @@ const mismatch = () =>
     "房主身份与上次加入时不同，已拒绝连接。如确认房主更换了电脑或重装了应用，请先在最近加入中移除该房间再重新加入",
   );
 
-/** 访客侧：建连后的双向认证、远端房间表、模组同步、图片代理与最近加入记录。 */
+function cancellation(signal: AbortSignal) {
+  const cancelled = new Promise<never>((_, reject) => {
+    if (signal.aborted) reject(signal.reason);
+    signal.addEventListener("abort", () => reject(signal.reason), { once: true });
+  });
+  void cancelled.catch(() => undefined);
+  return cancelled;
+}
+
+/** 访客侧：建连后的双向认证、远端房间表、自动重连、模组同步、图片代理与最近加入记录。 */
 export class RoomGuest {
   private readonly remotes = new Map<string, Remote>();
-  private readonly peers = new WeakMap<Remote, NativePeer>();
   private readonly syncProgresses = new Map<string, ModuleSyncProgress>();
   private readonly limiters = new WeakMap<Remote, ConcurrencyLimiter>();
   private readonly identity;
   private readonly modules: ModuleCache;
+  private readonly timing: Required<ReconnectTiming>;
   private connection?: Connection;
   private joining?: { target: string; promise: Promise<Connection>; cancel: () => void };
   private generation = 0;
@@ -88,9 +148,15 @@ export class RoomGuest {
     directory: string,
     private readonly context: () => Promise<DesktopRpcContext>,
     private readonly notify: (roomId: string) => void,
+    timing?: ReconnectTiming,
   ) {
     this.identity = roomIdentity(directory);
     this.modules = new ModuleCache(join(directory, "cache", "room-modules"));
+    this.timing = {
+      delaysMs: timing?.delaysMs ?? RECONNECT_DELAYS_MS,
+      limitMs: timing?.limitMs ?? RECONNECT_LIMIT_MS,
+      attemptMs: timing?.attemptMs ?? RECONNECT_ATTEMPT_MS,
+    };
   }
   remote(roomId: string) {
     return this.remotes.get(roomId);
@@ -103,11 +169,29 @@ export class RoomGuest {
     connection.transport.close();
     if (this.connection === connection) this.connection = undefined;
   }
-  /** 同一目标的轮询复用待审批连接；换目标时取消原申请。 */
-  private async connect(
+  /** 等待加密连接的两条数据通道打开，接上入房与资源客户端。 */
+  private async establish(
     target: string,
-    open: (signal: AbortSignal) => Promise<GuestTransport>,
+    transport: GuestTransport,
+    signal: AbortSignal,
   ): Promise<Connection> {
+    const peer = transport.peer;
+    const [port, resourcePort] = await Promise.race([
+      Promise.all([peer.ready, peer.resourcesReady]),
+      cancellation(signal),
+    ]);
+    const link = new RPCLink({ port });
+    return {
+      target,
+      transport,
+      link,
+      client: createORPCClient<PeerClient>(link).connection,
+      resources: createORPCClient<PeerClient>(new RPCLink({ port: resourcePort })).resources,
+      approved: false,
+    };
+  }
+  /** 同一目标的轮询复用待审批连接；换目标时取消原申请。 */
+  private async connect(target: string, open: Open): Promise<Connection> {
     if (this.connection?.transport.peer.isClosed) this.dropConnection(this.connection);
     if (this.connection?.target === target) return this.connection;
     if (this.joining?.target === target) return this.joining.promise;
@@ -118,47 +202,16 @@ export class RoomGuest {
       const transport = await open(abort.signal);
       try {
         if (generation !== this.generation) throw Error("加入房间已取消");
-        const peer = transport.peer;
-        const cancelled = new Promise<never>((_, reject) => {
-          if (abort.signal.aborted) reject(abort.signal.reason);
-          abort.signal.addEventListener("abort", () => reject(abort.signal.reason), {
-            once: true,
-          });
-        });
-        void cancelled.catch(() => undefined);
-        const [port, resourcePort] = await Promise.race([
-          Promise.all([peer.ready, peer.resourcesReady]),
-          cancelled,
-        ]);
+        const connection: Connection = await this.establish(target, transport, abort.signal);
         if (generation !== this.generation) throw Error("加入房间已取消");
-        const link = new RPCLink({ port });
-        const connection: Connection = {
-          target,
-          transport,
-          link,
-          client: createORPCClient<PeerClient>(link).connection,
-          resources: createORPCClient<PeerClient>(new RPCLink({ port: resourcePort })).resources,
-          approved: false,
-          timer: setTimeout(() => {
-            if (!connection.approved) this.cancelJoin(target);
-          }, APPROVAL_WAIT_MS),
-        };
+        connection.timer = setTimeout(() => {
+          if (!connection.approved) this.cancelJoin(target);
+        }, APPROVAL_WAIT_MS);
         this.connection = connection;
-        peer.addEventListener(
-          "close",
-          () => {
-            this.dropConnection(connection);
-            if (!connection.roomId) return;
-            const remote = this.remotes.get(connection.roomId);
-            if (remote && this.peers.get(remote) === peer)
-              this.markDisconnected(
-                connection.roomId,
-                remote,
-                connection.disconnectReason ?? "network",
-              );
-          },
-          { once: true },
-        );
+        // 获批后的断线由远端房间处理，这里只回收待审批连接。
+        transport.peer.addEventListener("close", () => this.dropConnection(connection), {
+          once: true,
+        });
         return connection;
       } catch (error) {
         transport.close();
@@ -187,7 +240,7 @@ export class RoomGuest {
     const nonce = randomBytes(32).toString("hex");
     const proof = hostProofSchema.parse(await connection.client.hostProof({ nonce }, { signal }));
     const key = verifyHostProof(proof, nonce, connection.transport.peer.identityBinding());
-    if (expectedRoomId && proof.roomId !== expectedRoomId) throw new Error(wrongRoom);
+    if (expectedRoomId && proof.roomId !== expectedRoomId) throw new JoinRefusedError(wrongRoom);
     const context = await this.context();
     const known = (await this.recentFile(context.sessionsRoot).read()).find(
       (record) => record.roomId === proof.roomId,
@@ -196,17 +249,40 @@ export class RoomGuest {
     connection.host = { roomId: proof.roomId, key };
     return connection.host;
   }
+  /** 双向认证并提交入房申请；首次加入与自动重连共用。 */
+  private async authenticate(
+    connection: Connection,
+    expectedRoomId: string | undefined,
+    wrongRoom: string,
+    signal?: AbortSignal,
+  ) {
+    const host = await this.verifyHost(connection, expectedRoomId, wrongRoom, signal);
+    const challenge = challengeSchema.parse(
+      await connection.client.challenge(undefined, { signal }),
+    );
+    if (challenge.roomId !== host.roomId) throw new JoinRefusedError("房间身份不一致，不能加入");
+    const context = await this.context();
+    const proof = await this.identity.prove(
+      context.player,
+      challenge,
+      connection.transport.peer.identityBinding(),
+    );
+    const reply = joinReplySchema.parse(await connection.client.join(proof, { signal }));
+    if (reply.roomId !== host.roomId) throw new JoinRefusedError("房间身份不一致，不能加入");
+    return { reply, host, context };
+  }
   /**
    * 通过给定建连方式申请加入；待审批时重复调用复用同一连接。
-   * `open` 只在需要新连接时调用，并须在 `signal` 取消时释放自身资源。
+   * `open` 只在需要新连接时调用，并须在 `signal` 取消时释放自身资源；获批后断线时用同一方式自动重连。
    */
   async join(
     target: string,
-    open: (signal: AbortSignal) => Promise<GuestTransport>,
+    open: Open,
     options: {
       signal?: AbortSignal;
       expectedRoomId?: string;
       wrongRoom: string;
+      terminal?: (error: unknown) => boolean;
       onStage?: (stage: OnlineStage) => void;
     },
   ): Promise<JoinReply> {
@@ -222,27 +298,19 @@ export class RoomGuest {
     }
     signal?.throwIfAborted();
     options.onStage?.("authenticating");
-    let reply: JoinReply;
-    let host: { roomId: string; key: string };
-    let context: DesktopRpcContext;
+    let result: Awaited<ReturnType<RoomGuest["authenticate"]>>;
     try {
-      host = await this.verifyHost(connection, options.expectedRoomId, options.wrongRoom, signal);
-      const challenge = challengeSchema.parse(
-        await connection.client.challenge(undefined, { signal }),
+      result = await this.authenticate(
+        connection,
+        options.expectedRoomId,
+        options.wrongRoom,
+        signal,
       );
-      if (challenge.roomId !== host.roomId) throw Error("房间身份不一致，不能加入");
-      context = await this.context();
-      const proof = await this.identity.prove(
-        context.player,
-        challenge,
-        connection.transport.peer.identityBinding(),
-      );
-      reply = joinReplySchema.parse(await connection.client.join(proof, { signal }));
-      if (reply.roomId !== host.roomId) throw Error("房间身份不一致，不能加入");
     } catch (error) {
       if (!signal?.aborted && !connection.approved) this.cancelJoin(target);
       throw error;
     }
+    const { reply, host, context } = result;
     signal?.throwIfAborted();
     if (reply.status === "rejected") {
       this.cancelJoin(target);
@@ -256,33 +324,145 @@ export class RoomGuest {
     }
     if (!connection.approved) {
       connection.approved = true;
-      connection.roomId = reply.roomId;
       clearTimeout(connection.timer);
+      connection.timer = undefined;
       // 已批准的连接转为远端房间，不再占用待审批位置。
       if (this.connection === connection) this.connection = undefined;
-      const peer = connection.transport.peer;
-      const remote: Remote = {
-        link: connection.link,
-        closed: false,
-        controller: new AbortController(),
-        fetchResource: (path, init) => fetchResource(connection.resources, path, init),
-        close: () => connection.transport.close(),
-      };
-      this.peers.set(remote, peer);
+      const remote = new GuestRemote(
+        connection,
+        { target, open, wrongRoom: options.wrongRoom, terminal: options.terminal },
+        (closing) => {
+          this.stopReconnect(closing);
+          closing.binding?.abort();
+          closing.connection.transport.close();
+        },
+      );
       this.attachRemote(reply.roomId, remote);
-      void connection.client
-        .waitDisconnect(undefined, { signal: remote.controller.signal })
-        .then((reason) => {
-          connection.disconnectReason = reason;
-          this.markDisconnected(reply.roomId, remote, reason);
-          peer.close();
-        })
-        .catch(() => undefined);
-      if (peer.isClosed)
-        this.markDisconnected(reply.roomId, remote, connection.disconnectReason ?? "network");
+      this.bind(reply.roomId, remote, connection);
     }
     await this.remember(reply.roomId, target, host.key);
     return reply;
+  }
+  /** 接上当前连接的断线通知：房主告知原因则终止，否则按网络断开自动重连。 */
+  private bind(roomId: string, remote: GuestRemote, connection: Connection) {
+    remote.binding?.abort();
+    const binding = new AbortController();
+    remote.binding = binding;
+    const peer = connection.transport.peer;
+    void connection.client
+      .waitDisconnect(undefined, { signal: binding.signal })
+      .then((reason) => {
+        if (remote.connection !== connection) return;
+        this.markDisconnected(roomId, remote, reason);
+        peer.close();
+      })
+      .catch(() => undefined);
+    const lost = () => {
+      if (remote.connection === connection && this.remotes.get(roomId) === remote)
+        this.reconnect(roomId, remote);
+    };
+    peer.addEventListener("close", lost, { once: true });
+    if (peer.isClosed) lost();
+  }
+  private reconnect(roomId: string, remote: GuestRemote) {
+    if (remote.closed || remote.run) return;
+    const { limitMs } = this.timing;
+    const run: ReconnectRun = {
+      abort: new AbortController(),
+      attempt: 0,
+      deadline: setTimeout(() => {
+        if (remote.run === run) this.markDisconnected(roomId, remote, "network");
+      }, limitMs),
+    };
+    remote.run = run;
+    remote.reconnecting = { attempt: 0, nextAttemptAt: null, giveUpAt: Date.now() + limitMs };
+    this.schedule(roomId, remote, run);
+  }
+  private schedule(roomId: string, remote: GuestRemote, run: ReconnectRun) {
+    const delays = this.timing.delaysMs;
+    const delay = delays[Math.min(run.attempt, delays.length - 1)] ?? 15_000;
+    run.timer = setTimeout(() => void this.attempt(roomId, remote, run), delay);
+    remote.reconnecting = { ...remote.reconnecting!, nextAttemptAt: Date.now() + delay };
+    this.notify(roomId);
+  }
+  private async attempt(roomId: string, remote: GuestRemote, run: ReconnectRun) {
+    run.timer = undefined;
+    if (remote.run !== run) return;
+    run.attempt++;
+    remote.reconnecting = { ...remote.reconnecting!, attempt: run.attempt, nextAttemptAt: null };
+    this.notify(roomId);
+    const attempt = new AbortController();
+    const abort = () => attempt.abort(run.abort.signal.reason);
+    run.abort.signal.addEventListener("abort", abort, { once: true });
+    const timeout = setTimeout(() => attempt.abort(Error("重新连接超时")), this.timing.attemptMs);
+    try {
+      const connection = await this.redial(roomId, remote.dialer, attempt.signal);
+      if (remote.run !== run) {
+        connection.transport.close();
+        return;
+      }
+      this.stopReconnect(remote);
+      const previous = remote.connection;
+      remote.connection = connection;
+      previous.transport.close();
+      this.bind(roomId, remote, connection);
+      this.notify(roomId);
+    } catch (error) {
+      if (remote.run !== run) return;
+      if (this.terminal(error, remote.dialer)) this.markDisconnected(roomId, remote, "network");
+      else this.schedule(roomId, remote, run);
+    } finally {
+      clearTimeout(timeout);
+      run.abort.signal.removeEventListener("abort", abort);
+    }
+  }
+  /** 用记住的目标重新信令、校验房主身份并入房；白名单身份由房主自动批准。 */
+  private async redial(roomId: string, dialer: Dialer, signal: AbortSignal) {
+    const transport = await dialer.open(signal);
+    try {
+      const connection = await this.establish(dialer.target, transport, signal);
+      const { reply } = await Promise.race([
+        this.authenticate(connection, roomId, dialer.wrongRoom, signal),
+        cancellation(signal),
+      ]);
+      // 待审批说明房主已清除白名单，与拒绝一样不再自动重试。
+      if (reply.status !== "approved") throw new JoinRefusedError("房主未自动批准重新连接");
+      connection.approved = true;
+      return connection;
+    } catch (error) {
+      transport.close();
+      throw error;
+    }
+  }
+  private terminal(error: unknown, dialer: Dialer) {
+    if (error instanceof JoinRefusedError) return true;
+    if (error instanceof OnlineError && error.code === "HOST_IDENTITY_MISMATCH") return true;
+    // 房主无法验证玩家身份（如身份被替换）时重试也无法通过。
+    if (error && typeof error === "object" && "code" in error && error.code === "FORBIDDEN")
+      return true;
+    return dialer.terminal?.(error) === true;
+  }
+  private stopReconnect(remote: GuestRemote) {
+    const run = remote.run;
+    if (!run) return;
+    remote.run = undefined;
+    remote.reconnecting = null;
+    clearTimeout(run.timer);
+    clearTimeout(run.deadline);
+    run.abort.abort(Error("已停止重新连接"));
+  }
+  /** 跳过当前退避间隔立即尝试；已有尝试进行中时不重复发起。 */
+  retryReconnect(roomId: string) {
+    const remote = this.remotes.get(roomId);
+    if (!(remote instanceof GuestRemote) || !remote.run || remote.run.timer === undefined) return;
+    clearTimeout(remote.run.timer);
+    void this.attempt(roomId, remote, remote.run);
+  }
+  /** 放弃自动重连，进入断线提示。 */
+  cancelReconnect(roomId: string) {
+    const remote = this.remotes.get(roomId);
+    if (remote instanceof GuestRemote && remote.run)
+      this.markDisconnected(roomId, remote, "network");
   }
   cancelJoin(target?: string) {
     if (target && this.connection?.target !== target && this.joining?.target !== target) return;
@@ -298,6 +478,10 @@ export class RoomGuest {
   }
   markDisconnected(roomId: string, remote: Remote, reason: DisconnectReason = "network") {
     if (this.remotes.get(roomId) !== remote || remote.closed) return;
+    if (remote instanceof GuestRemote) {
+      this.stopReconnect(remote);
+      remote.binding?.abort();
+    }
     remote.closed = true;
     remote.disconnectReason = reason;
     remote.controller.abort();
@@ -387,6 +571,8 @@ export class RoomGuest {
     const roomId = scope.replace(/^room(?:-module)?:/, "");
     const remote = this.remotes.get(roomId);
     if (!remote) return undefined;
+    // 重连期间旧连接已失效，直接告知图片暂不可用，界面稍后重新读取。
+    if (remote.reconnecting) return new Response(null, { status: 503 });
     try {
       const target = `/media/${encodeURIComponent(scope)}${url.search}`;
       const candidate = await this.modules.imageCandidate(roomId, url);
@@ -423,8 +609,9 @@ export class RoomGuest {
       ({ hostKey: _hostKey, ...record }) => record,
     );
   }
-  /** 删除最近加入记录，同时忘记该房间的房主公钥。 */
+  /** 删除最近加入记录，同时忘记该房间的房主公钥；进行中的自动重连随之取消。 */
   async forgetRecent(roomId: string) {
+    this.cancelReconnect(roomId);
     const context = await this.context();
     await this.recentFile(context.sessionsRoot).update((records) =>
       records.filter((record) => record.roomId !== roomId),

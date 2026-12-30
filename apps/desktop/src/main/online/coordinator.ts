@@ -72,7 +72,8 @@ const DEFAULT_TIMING = {
   heartbeatMs: 60_000,
   pingIntervalMs: 25_000,
   pongTimeoutMs: 10_000,
-  reconnectWindowMs: 60_000,
+  /** 房主持续退避重连，直到协调房间失效（401/404、room-closed）或停止联机；访客自动重连依赖它。 */
+  reconnectWindowMs: Number.POSITIVE_INFINITY,
   reconnectBackoffMs: [1_000, 2_000, 4_000, 8_000, 15_000],
   connectTimeoutMs: 10_000,
 };

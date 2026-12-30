@@ -1,8 +1,12 @@
 import type { Router } from "@orpc/server";
 
-import type { ModuleSyncProgress, DisconnectReason } from "../../shared/online-progress";
+import type {
+  ModuleSyncProgress,
+  DisconnectReason,
+  ReconnectStatus,
+} from "../../shared/online-progress";
 import type { DesktopRpcContext } from "../desktop-rpc-context";
-import { RoomGuest } from "../online/room-guest";
+import { RoomGuest, type ReconnectTiming } from "../online/room-guest";
 import { MAX_ROOM_CONNECTIONS, memberProofs, RoomHost } from "../online/room-host";
 import { OnlineRooms } from "../online/rooms";
 import { lanAddress, LanSignalServer, openLanPeer } from "./signal-server";
@@ -12,8 +16,9 @@ export type { Remote } from "../online/room-guest";
 export type LanStatus = {
   remote: boolean;
   hosting: boolean;
-  connection: "connected" | "disconnected" | "local";
+  connection: "connected" | "reconnecting" | "disconnected" | "local";
   disconnectReason?: DisconnectReason | null;
+  reconnect?: ReconnectStatus | null;
   syncProgress?: ModuleSyncProgress | null;
   online: {
     code: string | null;
@@ -37,9 +42,14 @@ export class LanService {
     private readonly directory: string,
     private readonly context: () => Promise<DesktopRpcContext>,
     private readonly router: Router<DesktopRpcContext>,
-    onlineOptions?: { coordinatorUrl: string; iceServers?: string[] },
+    options?: { coordinatorUrl?: string; iceServers?: string[]; reconnect?: ReconnectTiming },
   ) {
-    this.guest = new RoomGuest(directory, context, (roomId) => this.notify(roomId));
+    this.guest = new RoomGuest(
+      directory,
+      context,
+      (roomId) => this.notify(roomId),
+      options?.reconnect,
+    );
     this.online = new OnlineRooms(
       {
         prepare: async (roomId) => (await this.prepareHost(roomId, "online")).room,
@@ -47,7 +57,7 @@ export class LanService {
         notify: (roomId) => this.notify(roomId),
       },
       this.guest,
-      onlineOptions,
+      options,
     );
   }
   subscribe(roomId: string, listener: () => void): () => void {
@@ -83,10 +93,13 @@ export class LanService {
       hosting: Boolean(hosted?.server || online),
       connection: remote?.closed
         ? ("disconnected" as const)
-        : remote
-          ? ("connected" as const)
-          : ("local" as const),
+        : remote?.reconnecting
+          ? ("reconnecting" as const)
+          : remote
+            ? ("connected" as const)
+            : ("local" as const),
       disconnectReason: remote?.closed ? (remote.disconnectReason ?? "network") : null,
+      reconnect: (!remote?.closed && remote?.reconnecting) || null,
       syncProgress: this.guest.syncProgress(roomId),
       online,
       addresses: hosted?.server?.addresses() ?? [],
@@ -189,6 +202,14 @@ export class LanService {
   }
   cancelJoin(address: string) {
     this.guest.cancelJoin(address.trim());
+  }
+  retryReconnect(roomId: string) {
+    this.guest.retryReconnect(roomId);
+    return this.status(roomId);
+  }
+  cancelReconnect(roomId: string) {
+    this.guest.cancelReconnect(roomId);
+    return this.status(roomId);
   }
   remote(roomId: string) {
     return this.guest.remote(roomId);

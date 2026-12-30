@@ -516,6 +516,44 @@ test("底层联机断开停止自动重试，显式重连后清除错误并恢�
   }
 });
 
+test("主进程重连中返回 ROOM_RECONNECTING 时继续按退避重试，恢复后重新订阅", async () => {
+  const f = fixture();
+  const originalSubscribe = f.client.room.subscribe;
+  let calls = 0;
+  f.client.room.subscribe = async (input, options) => {
+    calls++;
+    if (calls <= 3)
+      throw Object.assign(new Error("正在重新连接房间…"), {
+        code: "PRECONDITION_FAILED",
+        data: { reason: "ROOM_RECONNECTING", attempt: calls },
+      });
+    return originalSubscribe(input, options);
+  };
+  const connection = new RoomConnection(f.client, f.state.sections.room.id, f.localModule);
+  useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+  const release = connection.retain();
+  const settle = async () => {
+    for (let i = 0; i < 3; i++) await new Promise((resolve) => setImmediate(resolve));
+  };
+  try {
+    await settle();
+    assert.equal(calls, 1);
+    assert.equal(connection.getSnapshot().connected, false);
+    // 退避 1 秒、2 秒，之后封顶 2 秒，不会因重连错误退出循环。
+    for (const delay of [1_000, 2_000, 2_000]) {
+      advanceTimersByTime(delay);
+      await settle();
+    }
+    assert.equal(calls, 4);
+    assert.equal(connection.getSnapshot().connected, true);
+    assert.equal(connection.getSnapshot().error, undefined);
+    assert.equal(f.counts.resources, 1);
+  } finally {
+    release();
+    useRealTimers();
+  }
+});
+
 test("其他可恢复的 PRECONDITION_FAILED 仍继续自动重试", async () => {
   const f = fixture();
   const originalSubscribe = f.client.room.subscribe;

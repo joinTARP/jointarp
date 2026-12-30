@@ -110,6 +110,12 @@ export const lanRouter = {
     .handler(({ context, input, signal }) =>
       service(context).join(input.address, signal, input.expectedRoomId),
     ),
+  retryReconnect: procedure
+    .input(room)
+    .handler(({ context, input }) => service(context).retryReconnect(input.roomId)),
+  cancelReconnect: procedure
+    .input(room)
+    .handler(({ context, input }) => service(context).cancelReconnect(input.roomId)),
   cancelJoin: procedure
     .input(z.object({ address: z.string().max(80) }))
     .handler(({ context, input }) => service(context).cancelJoin(input.address)),

@@ -10,6 +10,11 @@ import { ChatService, gameRouter } from "@jointarp/core/node";
 import { createSession } from "@jointarp/core/node/sessions/session-store";
 import type { RoomStateFrame } from "@jointarp/core/shared/room-state";
 import { routeAccess } from "@jointarp/core/shared/route-access";
+import {
+  advanceTimersByTimeAsync,
+  useFakeTimers,
+  useRealTimers,
+} from "@jointarp/module/testing/async";
 import { writeTestFile as writeFile } from "@jointarp/module/testing/files";
 import { createORPCClient } from "@orpc/client";
 import { RPCLink as PortLink } from "@orpc/client/message-port";
@@ -22,6 +27,7 @@ import { RoomStateStore } from "../../renderer/src/features/sessions/room-state-
 import type { DesktopRpcContext } from "../desktop-rpc-context";
 import { createMediaServer } from "../media-protocol";
 import { OnlineError } from "../online/online-error";
+import { memberProofs, type RoomHost } from "../online/room-host";
 import { loadLocalSessionModuleResources } from "../sessions/local-room-resources";
 import { roomNotesRouter } from "../sessions/room-notes-router";
 import { lanForwarder } from "./forwarder";
@@ -37,10 +43,11 @@ function lanTarget(service: LanService) {
   return `127.0.0.1:${hosted.server.port}`;
 }
 function guestPeer(service: LanService, roomId: string) {
-  const guest = service.guest as unknown as {
-    peers: WeakMap<object, import("../online/native-peer").NativePeer>;
-  };
-  return guest.peers.get(service.remote(roomId)!)!;
+  return (service.remote(roomId) as unknown as { peer: import("../online/native-peer").NativePeer })
+    .peer;
+}
+function hostRoom(service: LanService) {
+  return (service as unknown as { hosted: { room: RoomHost; server: LanSignalServer } }).hosted;
 }
 
 const procedure = os.$context<DesktopRpcContext>();
@@ -491,7 +498,10 @@ async function createMinimalLanFixture() {
     sessionsRoot: join(guestDir, "sessions"),
     player: guestPlayer,
   } as DesktopRpcContext;
-  const guest = new LanService(guestDir, async () => guestContext, router);
+  // 缩短退避便于观察；终态断线若误触发重连会在等待中暴露。
+  const guest = new LanService(guestDir, async () => guestContext, router, {
+    reconnect: { delaysMs: [20, 40] },
+  });
   return {
     root,
     hostDir,
@@ -545,6 +555,9 @@ test("LAN 房主关房与踢人触发断线原因识别，lanForwarder 返回结
     fixture.host.stop(fixture.room.id);
     await waitFor(() => fixture.guest.status(fixture.room.id).connection === "disconnected");
     assert.equal(fixture.guest.status(fixture.room.id).disconnectReason, "host_closed");
+    // 房主告知原因的断线是终态，不进入自动重连。
+    await Bun.sleep(100);
+    assert.equal(fixture.guest.status(fixture.room.id).connection, "disconnected");
     await assert.rejects(
       client.game.steering.get({ roomId: fixture.room.id }),
       (error: unknown) => {
@@ -566,6 +579,8 @@ test("LAN 房主关房与踢人触发断线原因识别，lanForwarder 返回结
     await fixture.host.removeMember(fixture.room.id, fixture.guestPlayer.id);
     await waitFor(() => fixture.guest.status(fixture.room.id).connection === "disconnected");
     assert.equal(fixture.guest.status(fixture.room.id).disconnectReason, "kicked");
+    await Bun.sleep(100);
+    assert.equal(fixture.guest.status(fixture.room.id).connection, "disconnected");
     await assert.rejects(
       client.game.steering.get({ roomId: fixture.room.id }),
       (error: unknown) => {
@@ -586,51 +601,144 @@ test("LAN 房主关房与踢人触发断线原因识别，lanForwarder 返回结
   }
 });
 
-test("LAN 断线后房主释放成员槽位，已批准身份免审重连，forgetRecent 清理孤儿模组缓存", async () => {
-  const fixture = await createMinimalLanFixture();
-  try {
-    await fixture.host.host(fixture.room.id);
-    const address = lanTarget(fixture.host);
-    assert.equal((await fixture.guest.join(address)).status, "pending");
+function assertRoomError(reason: string) {
+  return (error: unknown) => {
+    assert(error && typeof error === "object" && "code" in error);
+    assert.equal(error.code, "PRECONDITION_FAILED");
+    assert.equal((error as { data?: { reason?: string } }).data?.reason, reason);
+    return true;
+  };
+}
+
+async function joinApproved(fixture: Awaited<ReturnType<typeof createMinimalLanFixture>>) {
+  const address = lanTarget(fixture.host);
+  const first = await fixture.guest.join(address);
+  if (first.status === "pending") {
     await fixture.host.decide(
       fixture.room.id,
       fixture.host.status(fixture.room.id).pending[0]!.id,
       true,
     );
     assert.equal((await fixture.guest.join(address)).status, "approved");
+  } else assert.equal(first.status, "approved");
+}
 
-    // 同步一次模组，写入磁盘缓存（rooms/<roomId>.json 与 blobs）
-    await fixture.guest.moduleResources(fixture.room.id);
+test("LAN 网络断开后自动重连：同一远端续用房间 RPC 与资源，重连中返回 ROOM_RECONNECTING，白名单清除后停止", async () => {
+  const fixture = await createMinimalLanFixture();
+  const { room } = fixture;
+  const ports = new MessageChannel();
+  try {
+    await fixture.host.host(room.id);
+    await joinApproved(fixture);
+    await fixture.guest.moduleResources(room.id);
     const cacheRoomsDir = join(fixture.guestDir, "cache", "room-modules", "rooms");
     const cacheBlobsDir = join(fixture.guestDir, "cache", "room-modules", "blobs");
-    assert((await readdir(cacheRoomsDir)).includes(`${fixture.room.id}.json`));
-    assert((await readdir(cacheBlobsDir)).length > 0);
+    assert((await readdir(cacheRoomsDir)).includes(`${room.id}.json`));
+    new PortHandler(router, { clientInterceptors: [lanForwarder] }).upgrade(ports.port1, {
+      context: { ...fixture.guestContext, lan: fixture.guest },
+    });
+    const client: RouterClient<typeof router> = createORPCClient(
+      new PortLink({ port: ports.port2 }),
+    );
+    const remote = fixture.guest.remote(room.id)!;
+    const direct: RouterClient<typeof router> = createORPCClient(remote.link);
+    const members = hostRoom(fixture.host).room.members;
+    const image = `tarp://document/${encodeURIComponent(`room-module:${room.id}`)}?path=&image=cover.png`;
 
-    // 加密连接意外断开：访客显示网络断线，房主立即回收成员槽位。
-    const members = (
-      fixture.host as unknown as { hosted: { room: { members: Map<string, unknown> } } }
-    ).hosted.room.members;
-    assert.equal(members.size, 1);
-    guestPeer(fixture.guest, fixture.room.id).close();
-    assert.equal(fixture.guest.status(fixture.room.id).connection, "disconnected");
-    assert.equal(fixture.guest.status(fixture.room.id).disconnectReason, "network");
-    await waitFor(() => members.size === 0);
+    // 加密连接意外断开：访客进入重连中，房间请求返回可识别的重连错误，图片暂不可用。
+    const lost = guestPeer(fixture.guest, room.id);
+    lost.close();
+    assert.equal(fixture.guest.status(room.id).connection, "reconnecting");
+    assert.equal(fixture.guest.status(room.id).reconnect?.attempt, 0);
+    await assert.rejects(
+      client.game.steering.get({ roomId: room.id }),
+      assertRoomError("ROOM_RECONNECTING"),
+    );
+    assert.equal((await fixture.guest.media(image, "GET"))?.status, 503);
 
-    // 白名单持久化仍在，再次加入自动免审通过
-    assert.equal((await fixture.guest.join(address)).status, "approved");
-    assert.equal(fixture.guest.status(fixture.room.id).connection, "connected");
+    // 房主按白名单免审批，新连接替换旧连接；远端对象与此前创建的客户端继续可用。
+    await waitFor(() => fixture.guest.status(room.id).connection === "connected", 5000);
+    assert.equal(fixture.guest.remote(room.id), remote);
+    assert.notEqual(guestPeer(fixture.guest, room.id), lost);
+    assert.equal(fixture.guest.status(room.id).reconnect, null);
+    assert.equal(fixture.host.status(room.id).pending.length, 0);
+    assert.equal((await client.game.steering.get({ roomId: room.id })).isHost, false);
+    assert.equal((await direct.game.steering.get({ roomId: room.id })).isHost, false);
+    await waitFor(() => members.size === 1);
+    assert.equal((await fixture.guest.media(image, "GET"))?.status, 200);
+    assert.equal((await fixture.guest.moduleResources(room.id)).room.id, room.id);
 
-    // 仍在连接时 forgetRecent 不删除缓存；断开后 forgetRecent 清理孤儿缓存
-    await fixture.guest.forgetRecent(fixture.room.id);
-    assert((await readdir(cacheRoomsDir)).includes(`${fixture.room.id}.json`));
-    fixture.guest.stop(fixture.room.id);
-    await fixture.guest.forgetRecent(fixture.room.id);
+    // 仍在连接时 forgetRecent 不删除缓存。
+    await fixture.guest.forgetRecent(room.id);
+    assert((await readdir(cacheRoomsDir)).includes(`${room.id}.json`));
+
+    // 房主清除白名单后重连只会得到待审批，访客停止重连并显示断线，房主不残留申请。
+    await memberProofs(fixture.hostContext.sessionsRoot, room.id).update((saved) => {
+      delete saved[fixture.guestPlayer.id];
+      return saved;
+    });
+    guestPeer(fixture.guest, room.id).close();
+    await waitFor(() => fixture.guest.status(room.id).connection === "disconnected", 5000);
+    assert.equal(fixture.guest.status(room.id).disconnectReason, "network");
+    await assert.rejects(
+      client.game.steering.get({ roomId: room.id }),
+      assertRoomError("ROOM_DISCONNECTED"),
+    );
+    await waitFor(() => fixture.host.status(room.id).pending.length === 0);
+    await fixture.guest.forgetRecent(room.id);
     assert.deepEqual(await readdir(cacheRoomsDir), []);
     assert.deepEqual(await readdir(cacheBlobsDir), []);
   } finally {
+    ports.port1.close();
+    ports.port2.close();
     await fixture.cleanup();
   }
-});
+}, 15_000);
+
+test("LAN 自动重连遇到房主身份变化即停止，可手动取消，超过总时长后标记断线", async () => {
+  const fixture = await createMinimalLanFixture();
+  const { room } = fixture;
+  try {
+    await fixture.host.host(room.id);
+    await joinApproved(fixture);
+    // 房主身份私钥变化：重连在提交玩家签名前拒绝，不再重试。
+    const identity = join(fixture.hostDir, "room-identity.json");
+    const saved = await Bun.file(identity).bytes();
+    await rm(identity);
+    guestPeer(fixture.guest, room.id).close();
+    await waitFor(() => fixture.guest.status(room.id).connection === "disconnected", 5000);
+    assert.equal(fixture.guest.status(room.id).disconnectReason, "network");
+    assert.equal(fixture.host.status(room.id).pending.length, 0);
+    await Bun.write(identity, saved);
+
+    // 手动取消立即进入断线提示，之后不再尝试。
+    await joinApproved(fixture);
+    guestPeer(fixture.guest, room.id).close();
+    assert.equal(fixture.guest.status(room.id).connection, "reconnecting");
+    assert.equal(fixture.guest.cancelReconnect(room.id).connection, "disconnected");
+    await Bun.sleep(100);
+    assert.equal(fixture.guest.status(room.id).connection, "disconnected");
+
+    // 房主入口不可达时持续退避，5 分钟后放弃。
+    await joinApproved(fixture);
+    hostRoom(fixture.host).server.stop();
+    // 建连前创建的真实计时器（审批、认证期限）可能在推进期间被清除。
+    useFakeTimers({ shouldClearNativeTimers: true });
+    guestPeer(fixture.guest, room.id).close();
+    const status = fixture.guest.status(room.id);
+    assert.equal(status.connection, "reconnecting");
+    assert.equal(status.reconnect!.giveUpAt - Date.now(), 5 * 60_000);
+    await advanceTimersByTimeAsync(5 * 60_000 - 1);
+    assert.equal(fixture.guest.status(room.id).connection, "reconnecting");
+    assert(fixture.guest.status(room.id).reconnect!.attempt >= 1);
+    await advanceTimersByTimeAsync(1);
+    assert.equal(fixture.guest.status(room.id).connection, "disconnected");
+    assert.equal(fixture.guest.status(room.id).disconnectReason, "network");
+  } finally {
+    useRealTimers();
+    await fixture.cleanup();
+  }
+}, 15_000);
 
 test("访客固定房主公钥：房主身份变化时先于提交玩家签名拒绝，移除最近加入后重新信任", async () => {
   const fixture = await createMinimalLanFixture();
